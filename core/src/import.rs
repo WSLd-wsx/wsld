@@ -36,11 +36,71 @@ pub(crate) fn check_destination(name: &str) -> Result<(), String> {
     let root = crate::store::data_root()?;
     crate::candidate::reject_reparse(&root)?;
     let store = crate::store::Store::open(&root)?;
-    check_name(name, &store)
+    check_name(name, &root, &store)
 }
 
 #[cfg(windows)]
-fn check_name(name: &str, store: &crate::store::Store) -> Result<(), String> {
+fn discard_preparation(root: &std::path::Path, item: &crate::store::Instance) -> Result<(), String> {
+    use std::{fs, io::ErrorKind};
+    if !crate::cleanup::safe_id(&item.id)
+        || item.owner_receipt != format!("release-pre-release:{}", item.id)
+            && item.owner_receipt != format!("release-stable:{}", item.id)
+        || item.disk_directory != root.join("instances").join(&item.id)
+    {
+        return Err("Unrecognized pre-import ownership; preparation files retained".into());
+    }
+    crate::candidate::reject_reparse(&item.disk_directory)?;
+    match fs::remove_dir(&item.disk_directory) {
+        Ok(()) => (),
+        Err(error) if error.kind() == ErrorKind::NotFound => (),
+        Err(error) => return Err(format!("Cannot remove pre-import instance directory: {error}")),
+    }
+    let tar = crate::candidate::temporary_root(root)?.join("import-tar").join(format!("{}.tar", item.id));
+    crate::candidate::reject_reparse(&tar)?;
+    match fs::remove_file(&tar) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(format!("Cannot remove pre-import archive: {error}")),
+    }
+}
+
+#[cfg(all(test, windows))]
+#[test]
+fn pre_import_cleanup_refuses_a_populated_disk_directory() {
+    use std::{fs, time::{SystemTime, UNIX_EPOCH}};
+    let local = std::env::temp_dir().join(format!(
+        "wsx-import-recovery-{}-{}", std::process::id(),
+        SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos(),
+    ));
+    let root = local.join("WSX");
+    let id = "install-123-456";
+    let disk = root.join("instances").join(id);
+    let tar = local.join("Temp").join("WSX").join("import-tar").join(format!("{id}.tar"));
+    fs::create_dir_all(&disk).unwrap();
+    fs::create_dir_all(tar.parent().unwrap()).unwrap();
+    fs::write(&tar, b"partial").unwrap();
+    fs::write(disk.join("ext4.vhdx"), b"disk").unwrap();
+    let item = crate::store::Instance {
+        id: id.into(),
+        registration: "WSX-ubuntu-test".into(),
+        distribution: "WSX-ubuntu".into(),
+        image_version: "test".into(),
+        disk_directory: disk.clone(),
+        owner_receipt: format!("release-pre-release:{id}"),
+        phase: "preparing_import".into(),
+    };
+    assert!(discard_preparation(&root, &item).is_err());
+    assert!(tar.is_file());
+    fs::remove_file(disk.join("ext4.vhdx")).unwrap();
+    discard_preparation(&root, &item).unwrap();
+    assert!(!disk.exists());
+    assert!(!tar.exists());
+    discard_preparation(&root, &item).unwrap();
+    fs::remove_dir_all(local).unwrap();
+}
+
+#[cfg(windows)]
+fn check_name(name: &str, root: &std::path::Path, store: &crate::store::Store) -> Result<(), String> {
     let registrations = crate::platform::registration::list()?;
     if registrations
         .iter()
@@ -55,19 +115,24 @@ fn check_name(name: &str, store: &crate::store::Store) -> Result<(), String> {
     let mut index = store.read()?;
     let mut changed = false;
     for item in index.instances.iter_mut().filter(|i| i.phase != "unregistered" && i.registration.eq_ignore_ascii_case(name)) {
-        if item.phase != "imported" {
+        if !matches!(item.phase.as_str(), "imported" | "preparing_import") {
             return Err(format!("An unfinished installation record owns {name}; inspect the previous operation before retrying"));
         }
         let normalize = |p: &std::path::Path| p.to_string_lossy().trim_start_matches("\\\\?\\").trim_end_matches(['\\', '/']).replace('/', "\\").to_lowercase();
         if registrations.iter().any(|r| normalize(&r.disk) == normalize(&item.disk_directory)) {
             return Err("Previous installation disk is still registered under another name; no replacement performed".into());
         }
+        if item.phase == "preparing_import" {
+            discard_preparation(root, item)?;
+            eprintln!("Discarded incomplete preparation for {name}; the verified release cache is available for retry.");
+        } else {
+            eprintln!("Previous completed installation is no longer registered: {name}. History and files retained; a new import will use a new directory.");
+        }
         item.phase = "unregistered".into();
         changed = true;
     }
     if changed {
         store.commit(index)?;
-        eprintln!("Previous completed installation is no longer registered: {name}. History and files retained; a new import will use a new directory.");
     }
     Ok(())
 }
@@ -166,7 +231,7 @@ fn import_image(
             Some(policy) => crate::install::distro_name(tag, policy)?,
             None => format!("WSX-Test-Omarchy-{nonce}-{}", std::process::id()),
         };
-        check_name(&registration, &store)?;
+        check_name(&registration, &root, &store)?;
         // WSL's own list is a second preflight authority before any owned disk exists.
         if crate::platform::registrations(false)?
             .iter()
@@ -215,7 +280,7 @@ fn import_image(
         eprintln!(
             "Decoding verified rootfs to tar for {registration} (limit {max_tar_bytes} bytes)"
         );
-        crate::decode::decode_to_tar(
+        if let Err(error) = crate::decode::decode_to_tar(
             &cache.join(archive),
             &tar,
             max_tar_bytes,
@@ -224,7 +289,16 @@ fn import_image(
                 .ok_or("Missing compressed size")?,
             manifest["sha256"].as_str().ok_or("Missing archive hash")?,
             manifest["unpacked_size"].as_u64().ok_or("Missing estimated unpacked size")?,
-        )?;
+        ) {
+            if channel.is_some() {
+                check_name(&registration, &root, &store)
+                    .map_err(|cleanup| format!("{error}; automatic preparation cleanup failed: {cleanup}"))?;
+                if error == "Decoded tar exceeds output limit; partial file retained" {
+                    return Err(format!("Decoded tar is larger than the available {max_tar_bytes}-byte workspace. Free more disk space and retry; the verified download was retained."));
+                }
+            }
+            return Err(error);
+        }
         // Keep the completed TAR available to WSL and deny deletion or writes
         // while the import runs. An interrupted process still leaves the journal.
         let _tar_guard = hold_import_tar(&tar)?;

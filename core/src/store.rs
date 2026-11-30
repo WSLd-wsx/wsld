@@ -90,8 +90,8 @@ impl Store {
                 return Err("Existing instance disk and ownership cannot be replaced".into());
             }
             if (old.phase == "unregistered" && proposed.phase != "unregistered")
-                || (proposed.phase == "unregistered" && !matches!(old.phase.as_str(), "imported" | "unregistered")) {
-                return Err("Only completed imports may become unregistered history; history cannot be reactivated".into());
+                || (proposed.phase == "unregistered" && !matches!(old.phase.as_str(), "imported" | "preparing_import" | "unregistered")) {
+                return Err("Only completed or pre-import records may become unregistered history; history cannot be reactivated".into());
             }
         }
         index.generation = index
@@ -202,12 +202,18 @@ mod tests {
 
     #[test]
     fn unregistered_history_allows_fresh_identity_without_reusing_disk() {
+        for phase in ["imported", "preparing_import"] {
+            assert_history_allows_fresh_identity(phase);
+        }
+    }
+
+    fn assert_history_allows_fresh_identity(phase: &str) {
         let p = dir();
         let store = Store::open(&p).unwrap();
         let mut index = store.read().unwrap();
         let old = Instance { id: "old".into(), registration: "same-name".into(),
             distribution: "test".into(), image_version: "1".into(), disk_directory: p.join("old"),
-            owner_receipt: "release-pre-release:old".into(), phase: "imported".into() };
+            owner_receipt: "release-pre-release:old".into(), phase: phase.into() };
         index.instances.push(old);
         store.commit(index).unwrap();
         let mut index = store.read().unwrap();
@@ -215,6 +221,15 @@ mod tests {
         new.id = "new".into(); new.disk_directory = p.join("new"); new.owner_receipt = "release-pre-release:new".into();
         index.instances.push(new.clone());
         assert!(store.commit(index).is_err());
+        let mut index = store.read().unwrap();
+        index.instances[0].phase = "importing".into();
+        store.commit(index).unwrap();
+        let mut index = store.read().unwrap();
+        index.instances[0].phase = "unregistered".into();
+        assert!(store.commit(index).is_err());
+        let mut index = store.read().unwrap();
+        index.instances[0].phase = phase.into();
+        store.commit(index).unwrap();
         let mut index = store.read().unwrap();
         index.instances[0].phase = "unregistered".into();
         index.instances.push(new);

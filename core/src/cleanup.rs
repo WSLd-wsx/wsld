@@ -37,7 +37,7 @@ fn old_enough(time: SystemTime, now: u64, age: u64) -> bool {
         .and_then(|v| now.checked_sub(v.as_secs()))
         .is_some_and(|elapsed| elapsed >= age)
 }
-fn safe_id(id: &str) -> bool {
+pub(crate) fn safe_id(id: &str) -> bool {
     let Some(rest) = id.strip_prefix("install-") else {
         return false;
     };
