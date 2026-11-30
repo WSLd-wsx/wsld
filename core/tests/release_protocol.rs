@@ -26,10 +26,10 @@ fn fixture(version: &str) -> Fixture {
         NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
     ));
     fs::create_dir(&root).unwrap();
-    let archive = format!("wsx-omarchy-{version}-x86_64.rootfs.tar.zst");
+    let archive = format!("WSX-omarchy-{version}-x86_64.rootfs.tar.zst");
     let validation = json!({"build":"passed","offline":"passed","wsl_boot":"passed","gpu_first_frame":"passed","desktop":"passed","stability":"not_run"});
     let (upstream, rev) = version.split_once("-r").unwrap();
-    let manifest = json!({"schema_version":1,"distribution_id":"wsx-omarchy","image_version":version,
+    let manifest = json!({"schema_version":1,"distribution_id":"WSX-omarchy","image_version":version,
         "upstream_release":upstream,"wsx_revision":rev.parse::<u64>().unwrap(),"upstream_commit":"a".repeat(40),"build_commit":"b".repeat(40),
         "architecture":"x86_64","archive_format":"tar.zst","asset_name":archive,"sha256":hash(b"synthetic"),"build_identity":"c".repeat(64),
         "compressed_size":9,"unpacked_size":20,"installation_space_required":100,"guest_interface_abi":1,"minimum_wsx_core_version":"0.2.0",
@@ -149,16 +149,16 @@ fn stable_numeric_order_draft_and_explicit_version_isolation() {
     let latest = fixture("4.10.0-r1");
     let draft = fixture("5.0.0-r1");
     let entries = json!([
-        {"tag_name":"wsx-omarchy-4.9.0-r1","draft":false,"prerelease":false,"directory":old.0},
-        {"tag_name":"wsx-omarchy-4.10.0-r1","draft":false,"prerelease":false,"directory":latest.0},
-        {"tag_name":"wsx-omarchy-5.0.0-r1","draft":true,"prerelease":false,"directory":draft.0}]);
+        {"tag_name":"WSX-omarchy-4.9.0-r1","draft":false,"prerelease":false,"directory":old.0},
+        {"tag_name":"WSX-omarchy-4.10.0-r1","draft":false,"prerelease":false,"directory":latest.0},
+        {"tag_name":"WSX-omarchy-5.0.0-r1","draft":true,"prerelease":false,"directory":draft.0}]);
     let index = old.0.join("index.json");
     fs::write(&index, serde_json::to_vec(&entries).unwrap()).unwrap();
-    let resolved = wsx_core::catalog::resolve_file("wsx-omarchy", &index).unwrap();
+    let resolved = wsx_core::catalog::resolve_file("WSX-omarchy", &index).unwrap();
     assert_eq!(resolved["resolved_manifest"]["image_version"], "4.10.0-r1");
     assert_eq!(resolved["installation_admitted"], false);
-    assert!(wsx_core::catalog::resolve_file("wsx-omarchy-5.0.0-r1", &index).is_err());
-    assert!(wsx_core::catalog::resolve_file("wsx-omarchy-4.8.0-r1", &index).is_err());
+    assert!(wsx_core::catalog::resolve_file("WSX-omarchy-5.0.0-r1", &index).is_err());
+    assert!(wsx_core::catalog::resolve_file("WSX-omarchy-4.8.0-r1", &index).is_err());
     assert!(
         wsx_core::catalog::resolve_file("wsx-cachyos-plasma", &index)
             .unwrap_err()
@@ -166,7 +166,7 @@ fn stable_numeric_order_draft_and_explicit_version_isolation() {
     );
     mutate_manifest(&latest.0, |m| m["minimum_wsx_core_version"] = Value::Null);
     assert!(
-        wsx_core::catalog::resolve_file("wsx-omarchy-4.10.0-r1", &index)
+        wsx_core::catalog::resolve_file("WSX-omarchy-4.10.0-r1", &index)
             .unwrap_err()
             .contains("unresolved")
     );
@@ -201,13 +201,13 @@ fn completion_path_traversal_and_duplicate_checksums_rejected() {
 fn shared_cache_rehashes_payload_and_rejects_mutation() {
     let f = fixture("4.0.6-r11");
     let marker = fs::read(f.0.join("completion.json")).unwrap();
-    let verify = || wsx_core::candidate::verify_cached_image(&f.0,"wsx-omarchy-4.0.6-r11",&marker);
+    let verify = || wsx_core::candidate::verify_cached_image(&f.0,"WSX-omarchy-4.0.6-r11",&marker);
     assert!(verify().is_ok());
     assert!(verify().is_ok());
-    assert!(wsx_core::candidate::verify_cached_image(&f.0,"wsx-omarchy-4.0.6-r10",&marker).is_err());
-    assert!(wsx_core::candidate::verify_cached_image(&f.0,"wsx-omarchy-4.0.6-r11",b"changed").is_err());
-    fs::write(f.0.join("wsx-omarchy-4.0.6-r11-x86_64.rootfs.tar.zst"),b"corrupted").unwrap();
+    assert!(wsx_core::candidate::verify_cached_image(&f.0,"WSX-omarchy-4.0.6-r10",&marker).is_err());
+    assert!(wsx_core::candidate::verify_cached_image(&f.0,"WSX-omarchy-4.0.6-r11",b"changed").is_err());
+    fs::write(f.0.join("WSX-omarchy-4.0.6-r11-x86_64.rootfs.tar.zst"),b"corrupted").unwrap();
     assert!(verify().unwrap_err().contains("SHA-256"));
-    fs::write(f.0.join("wsx-omarchy-4.0.6-r11-x86_64.rootfs.tar.zst"),b"short").unwrap();
+    fs::write(f.0.join("WSX-omarchy-4.0.6-r11-x86_64.rootfs.tar.zst"),b"short").unwrap();
     assert!(verify().is_err());
 }

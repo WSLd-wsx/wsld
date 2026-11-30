@@ -1,6 +1,6 @@
 param([string]$Toolchain, [Parameter(Mandatory=$true)][string]$Evidence, [switch]$Acceptance,
       [Parameter(Mandatory=$true)][string[]]$GraphicsReference,
-      [string]$GuestAdapterCatalog, [string]$HyprlandAdapter, [string]$PlasmaAdapter,
+      [string]$GuestAdapterCatalog, [string]$HyprlandAdapter, [string]$PlasmaAdapter, [string]$MutterAdapter,
       [string]$GuestAdapterNotices, [string]$GraphicsProductDirectory, [string]$GraphicsRuntimeCatalog,
       [switch]$DiagnosticSimulateOpaqueUnavailable)
 $ErrorActionPreference = 'Stop'
@@ -12,6 +12,7 @@ try {
     . "$PSScriptRoot\msvc-env.ps1" -Toolchain $Toolchain
     Set-Location $RepoRoot
     $guestBundles = @{}
+    $guestFiles = @{}
     $graphicsProduct = @{}
     if ($GuestAdapterCatalog) {
         if (-not $GraphicsProductDirectory -or -not $GraphicsRuntimeCatalog) { throw 'Guest v2 requires two catalogued Native runtime bundles' }
@@ -43,17 +44,23 @@ try {
         $GuestAdapterNotices = (Resolve-Path -LiteralPath $GuestAdapterNotices).ProviderPath
         $noticeDirectory = Get-Item -LiteralPath $GuestAdapterNotices -Force
         if (-not $noticeDirectory.PSIsContainer -or ($noticeDirectory.Attributes -band [IO.FileAttributes]::ReparsePoint)) { throw 'Unsafe Guest adapter notices directory' }
-        foreach ($file in @('LICENSE-MAP.md','OUTPUT-LICENSES.md','WSX-MIT.txt')) {
+        $guestNoticeFiles = @('LICENSE-MAP.md','OUTPUT-LICENSES.md','WSX-MIT.txt')
+        if ($MutterAdapter) { $guestNoticeFiles += 'POLYFORM-NONCOMMERCIAL.txt' }
+        foreach ($file in $guestNoticeFiles) {
             $notice = Get-Item -LiteralPath (Join-Path $GuestAdapterNotices $file) -Force
             if ($notice.PSIsContainer -or ($notice.Attributes -band [IO.FileAttributes]::ReparsePoint) -or $notice.Length -lt 1 -or $notice.Length -gt 1048576) { throw "Invalid Guest adapter notice: $file" }
         }
         $catalogPath = (Resolve-Path -LiteralPath $GuestAdapterCatalog).ProviderPath
         $catalog = Get-Content -LiteralPath $catalogPath -Raw | ConvertFrom-Json
-        if ($catalog.schema_version -ne 1 -or @($catalog.adapters).Count -eq 0 -or @($catalog.adapters).Count -gt 2) { throw 'Invalid Guest adapter catalog' }
+        if ($catalog.schema_version -ne 1 -or @($catalog.adapters).Count -eq 0 -or @($catalog.adapters).Count -gt 3) { throw 'Invalid Guest adapter catalog' }
         foreach ($entry in $catalog.adapters) {
             $name = $entry.implementation
-            if ($name -notin @('hyprland','plasma') -or $guestBundles.ContainsKey($name) -or $entry.manifest_sha256 -cnotmatch '^[0-9a-f]{64}$') { throw 'Invalid Guest adapter catalog entry' }
-            $source = if ($name -eq 'hyprland') { $HyprlandAdapter } else { $PlasmaAdapter }
+            if ($name -cnotin @('hyprland','plasma','mutter') -or $guestBundles.ContainsKey($name) -or $entry.manifest_sha256 -cnotmatch '^[0-9a-f]{64}$') { throw 'Invalid Guest adapter catalog entry' }
+            $source = switch -CaseSensitive ($name) {
+                'hyprland' { $HyprlandAdapter }
+                'plasma' { $PlasmaAdapter }
+                'mutter' { $MutterAdapter }
+            }
             if (-not $source) { throw "Missing Guest adapter bundle: $name" }
             $source = (Resolve-Path -LiteralPath $source).ProviderPath
             $item = Get-Item -LiteralPath $source -Force
@@ -62,7 +69,11 @@ try {
             $item = Get-Item -LiteralPath $manifest -Force
             if ($item.PSIsContainer -or ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) -or $item.Length -gt 65536 -or (Get-FileHash -LiteralPath $manifest -Algorithm SHA256).Hash.ToLowerInvariant() -cne $entry.manifest_sha256) { throw "Guest adapter manifest rejected: $name" }
             $declaration = Get-Content -LiteralPath $manifest -Raw | ConvertFrom-Json
-            $expectedFiles = if ($declaration.schema_version -eq 2) { @('wsx-guest') } else { throw "Product builds require a native Guest adapter: $name" }
+            $expectedFiles = if ($name -ceq 'mutter' -and $declaration.schema_version -eq 1) {
+                @('device-view.py','drm-access.py','mutter-display.py','native-session.py','protocol.py','retirement.py','session-unit.py','wsx-guest.py')
+            } elseif ($name -cne 'mutter' -and $declaration.schema_version -eq 2) {
+                @('wsx-guest')
+            } else { throw "Unsupported Guest adapter delivery schema: $name" }
             if ($declaration.kind -cne 'wsx-guest-adapter' -or $declaration.protocol_major -ne 2 -or $declaration.implementation -cne $name -or @($declaration.files.PSObject.Properties).Count -ne $expectedFiles.Count) { throw "Invalid Guest adapter declaration: $name" }
             foreach ($file in $expectedFiles) {
                 $record = $declaration.files.$file
@@ -71,10 +82,11 @@ try {
                 if ($null -eq $record -or $payloadItem.PSIsContainer -or ($payloadItem.Attributes -band [IO.FileAttributes]::ReparsePoint) -or $payloadItem.Length -lt 1 -or $payloadItem.Length -gt 16777216 -or $payloadItem.Length -ne $record.bytes -or (Get-FileHash -LiteralPath $payload -Algorithm SHA256).Hash.ToLowerInvariant() -cne $record.sha256) { throw "Guest adapter payload rejected: $name/$file" }
             }
             $guestBundles[$name] = $source
+            $guestFiles[$name] = $expectedFiles
         }
-        if (($HyprlandAdapter -and -not $guestBundles.ContainsKey('hyprland')) -or ($PlasmaAdapter -and -not $guestBundles.ContainsKey('plasma'))) { throw 'Adapter bundle is absent from the catalog' }
+        if (($HyprlandAdapter -and -not $guestBundles.ContainsKey('hyprland')) -or ($PlasmaAdapter -and -not $guestBundles.ContainsKey('plasma')) -or ($MutterAdapter -and -not $guestBundles.ContainsKey('mutter'))) { throw 'Adapter bundle is absent from the catalog' }
         $env:WSX_GUEST_ADAPTER_CATALOG = $catalogPath
-    } elseif ($HyprlandAdapter -or $PlasmaAdapter -or $GuestAdapterNotices -or $env:WSX_GUEST_ADAPTER_CATALOG) {
+    } elseif ($HyprlandAdapter -or $PlasmaAdapter -or $MutterAdapter -or $GuestAdapterNotices -or $env:WSX_GUEST_ADAPTER_CATALOG) {
         throw 'Guest adapter bundles require an explicit catalog build argument'
     }
     $licenseInventory = Get-Content 'licenses\dependency-inventory.json' -Raw | ConvertFrom-Json
@@ -114,8 +126,7 @@ try {
     foreach ($name in @('wsx','wsld','wsxdesk')) { Copy-Item "$bin\wsx-host.exe" "$package\$name.exe" }
     foreach ($name in $guestBundles.Keys) {
         $destination = New-Item -ItemType Directory -Force (Join-Path $package "guest-adapters\$name")
-        $sourceDeclaration = Get-Content -LiteralPath (Join-Path $guestBundles[$name] 'manifest.json') -Raw | ConvertFrom-Json
-        $expectedFiles = if ($sourceDeclaration.schema_version -eq 2) { @('wsx-guest') } else { throw "Product builds require a native Guest adapter: $name" }
+        $expectedFiles = $guestFiles[$name]
         foreach ($file in @('manifest.json') + $expectedFiles) {
             $source = Join-Path $guestBundles[$name] $file
             $item = Get-Item -LiteralPath $source -Force
@@ -134,7 +145,7 @@ try {
     }
     if ($GuestAdapterCatalog) {
         $notices = New-Item -ItemType Directory -Force (Join-Path $package 'licenses\guest-adapters')
-        foreach ($file in @('LICENSE-MAP.md','OUTPUT-LICENSES.md','WSX-MIT.txt')) {
+        foreach ($file in $guestNoticeFiles) {
             Copy-Item -LiteralPath (Join-Path $GuestAdapterNotices $file) -Destination (Join-Path $notices $file)
         }
         $rustNotices = Join-Path $GuestAdapterNotices 'rust-dependencies'

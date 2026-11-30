@@ -46,6 +46,13 @@ def assemble(package, runtime, kernel, source, output, service_image_directory=N
             for name in ('manifest.json', 'wsx-guest'):
                 relative = f'guest-adapters/{mode}/{name}'
                 checks[relative] = 'runtime/' + relative
+        adapter_prefix = 'guest-adapters/'
+        for origin in component_names:
+            if origin.startswith('runtime/' + adapter_prefix + 'mutter/'):
+                checks[origin.removeprefix('runtime/')] = origin
+        if {name for name in product_set if name.startswith(adapter_prefix)} != {
+                name for name in checks if name.startswith(adapter_prefix)}:
+            raise ValueError('Guest adapter file set differs from the runtime')
         for name in component_names:
             if name.startswith(('runtime/licenses/native-host/', 'runtime/licenses/guest-adapters/')):
                 checks[name.removeprefix('runtime/')] = name

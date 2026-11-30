@@ -165,6 +165,24 @@ pub(crate) fn tar_budget(free: u64, installation: u64) -> Result<u64, String> {
 mod tests {
     use super::*;
     #[test]
+    fn ubuntu_pre_release_admits_the_official_image_digest() {
+        let mut release: Value = serde_json::from_str(include_str!("../tests/fixtures/protocol-omarchy-r12.json")).unwrap();
+        release["distribution_id"] = "WSX-ubuntu".into();
+        release["image_version"] = "26.04.1-r3".into();
+        release["upstream_release"] = "26.04.1".into();
+        release["wsx_revision"] = 3.into();
+        release["asset_name"] = "WSX-ubuntu-26.04.1-r3-x86_64.rootfs.tar.zst".into();
+        release["upstream_image_sha256"] = "a".repeat(64).into();
+        release.as_object_mut().unwrap().remove("upstream_commit");
+        release["desktop_compatibility"]["guest_bootstrap_major"] = 2.into();
+        let tag = "WSX-ubuntu-26.04.1-r3";
+        assert_eq!(distro_name(tag, Channel::PreRelease).unwrap(), tag);
+        assert!(admit_new_manifest(tag, Channel::PreRelease, &release).is_ok());
+        release["upstream_image_sha256"] = "invalid".into();
+        assert!(admit_new_manifest(tag, Channel::PreRelease, &release).is_err());
+    }
+
+    #[test]
     fn launch_follows_import_unless_suppressed_and_preserves_partial_success() {
         let imported = serde_json::json!({"distro_name":"test","registration_guid":"guid","phase":"imported"});
         let result = complete_install(imported.clone(), true, |_, _| panic!("no launch expected")).unwrap();

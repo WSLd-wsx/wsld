@@ -505,7 +505,7 @@ pub(crate) fn execute_bound(distro: &str, command: DesktopCommand, expected_guid
         if selected.join("verified-files.json").try_exists().map_err(|e| e.to_string())?
             && !root.join("config").join("graphics-runtime.json").try_exists().map_err(|e| e.to_string())?
         {
-            ensure_initialized(&item.registration, &dir, plan["source"] == "release-declaration", if plan["contract"]["guest_bootstrap_major"] == 2 { Some((&item.distribution, &registration_id)) } else { None })?;
+            ensure_initialized(&item.registration, &dir, &plan)?;
             for receipt in crate::compatibility::automatic_host_updates(&plan) {
                 let Some(candidate) = crate::compatibility::ensure_packaged_update(&root, &plan, &receipt)? else { continue; };
                 match start_with_registration(&item.id, &candidate, false, true, Some(&registration_id)) {
@@ -551,7 +551,7 @@ pub(crate) fn execute_bound(distro: &str, command: DesktopCommand, expected_guid
         verify_import_binding(&item, &registration_id)?;
         crate::graphics::verify_start_runtime(&runtime)?;
         if !check {
-            ensure_initialized(&item.registration, &dir, plan["source"] == "release-declaration", if plan["contract"]["guest_bootstrap_major"] == 2 { Some((&item.distribution, &registration_id)) } else { None })?;
+            ensure_initialized(&item.registration, &dir, &plan)?;
         }
         let mut result =
             start_with_registration(&item.id, &runtime, reload, check, Some(&registration_id))?;
@@ -623,12 +623,8 @@ pub(crate) fn initialize_owned(distro: &str, expected_registration: Option<&str>
     if current.guid != registration.guid || current.disk != registration.disk {
         return Err("WSL registration changed before first launch".into());
     }
-    let protocol = if item.owner_receipt.starts_with("candidate-test:") { false } else {
-        read_json(&item.disk_directory.join("wsx-import.json"))?["release_manifest"].get("desktop_compatibility").is_some()
-    };
     let plan = import_compatibility(&item, &registration.guid)?;
-    let v2 = if plan["contract"]["guest_bootstrap_major"] == 2 { Some((item.distribution.as_str(), registration.guid.as_str())) } else { None };
-    ensure_initialized(&registration.name, &dir, protocol, v2)?;
+    ensure_initialized(&registration.name, &dir, &plan)?;
     let current = find()?;
     if current.guid != registration.guid || current.disk != registration.disk {
         return Err("WSL registration changed during initialization; inspect retained diagnostics".into());
@@ -655,9 +651,11 @@ fn account(distro: &str, dir: &Path, protocol: bool) -> Result<Value, String> {
     .map_err(|e| format!("Invalid Guest account observation: {e}"))
 }
 
-fn ensure_initialized(distro: &str, dir: &Path, protocol: bool, v2: Option<(&str, &str)>) -> Result<(), String> {
+fn ensure_initialized(distro: &str, dir: &Path, plan: &Value) -> Result<(), String> {
+    let protocol = plan["source"] == "release-declaration";
+    let v2 = plan["contract"]["guest_bootstrap_major"] == 2;
     // Account observation does not require an active desktop session pin.
-    let state = account(distro, dir, protocol && v2.is_none())?;
+    let state = account(distro, dir, protocol && !v2)?;
     if state["initialized"] == true {
         return validate_account(&state);
     }
@@ -684,12 +682,9 @@ fn ensure_initialized(distro: &str, dir: &Path, protocol: bool, v2: Option<(&str
     // console directly; Core never captures, stores, or logs this input stream.
     let mut command = std::process::Command::new(system("wsl.exe")?);
     command.args(["-d", distro, "-u", "root", "--cd", "/", "--exec"]);
-    if let Some((distribution, _registration)) = v2 {
-        let implementation = match distribution {
-            "WSX-omarchy" => "hyprland",
-            "WSX-cachyos-plasma" => "plasma",
-            _ => return Err("Unsupported Guest adapter implementation".into()),
-        };
+    if v2 {
+        let implementation = guest_adapter_implementation(distro, dir, plan)?;
+        let implementation = implementation.as_str();
         let exe = std::env::current_exe().map_err(|e| format!("Locate product executable: {e}"))?;
         let bundle = exe.parent().ok_or("Product executable has no directory")?.join("guest-adapters").join(implementation);
         let (manifest, files) = crate::guest_adapter::load_admitted_bundle(&bundle, implementation)?;
@@ -716,7 +711,7 @@ fn ensure_initialized(distro: &str, dir: &Path, protocol: bool, v2: Option<(&str
             "Guest initialization failed ({status}); partial state retained for diagnosis"
         ));
     }
-    let actual = account(distro, dir, protocol && v2.is_none())?;
+    let actual = account(distro, dir, protocol && !v2)?;
     validate_account(&actual)?;
     if actual["user"] != user || actual["timezone"] != timezone {
         return Err("Guest initialization result differs from requested account/timezone".into());

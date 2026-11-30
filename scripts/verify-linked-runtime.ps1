@@ -37,17 +37,24 @@ foreach ($entry in $runtime.bundles) {
     Verify-Files $dir $manifest.files @('wsx-native-host.exe','wsx-input-host.exe','libvirglrenderer-1.dll','libepoxy-0.dll')
 }
 $adapters = Get-Content -LiteralPath $GuestAdapterCatalog -Raw | ConvertFrom-Json
-if ($adapters.schema_version -ne 1 -or @($adapters.adapters).Count -ne 2) { throw 'Invalid Guest adapter catalog' }
+if ($adapters.schema_version -ne 1 -or @($adapters.adapters).Count -notin @(2,3)) { throw 'Invalid Guest adapter catalog' }
 $seen = @{}
 foreach ($entry in $adapters.adapters) {
     $implementation = $entry.implementation
-    if ($implementation -notin @('hyprland','plasma') -or $seen.ContainsKey($implementation) -or $entry.manifest_sha256 -cnotmatch '^[0-9a-f]{64}$') { throw 'Invalid Guest adapter catalog entry' }
+    if ($implementation -cnotin @('hyprland','plasma','mutter') -or $seen.ContainsKey($implementation) -or $entry.manifest_sha256 -cnotmatch '^[0-9a-f]{64}$') { throw 'Invalid Guest adapter catalog entry' }
     $seen[$implementation] = $true
     $dir = Join-Path $RuntimePackage "guest-adapters\$implementation"
     $manifest = Verify-Manifest $dir 'manifest.json' $entry.manifest_sha256
-    $files = if ($manifest.schema_version -eq 2) { @('wsx-guest') } else { throw 'Product builds require a native Guest adapter' }
+    $files = if ($implementation -ceq 'mutter' -and $manifest.schema_version -eq 1) {
+        @('device-view.py','drm-access.py','mutter-display.py','native-session.py','protocol.py','retirement.py','session-unit.py','wsx-guest.py')
+    } elseif ($implementation -cne 'mutter' -and $manifest.schema_version -eq 2) {
+        @('wsx-guest')
+    } else { throw 'Unsupported Guest adapter delivery schema' }
     if (-not (Test-Path -LiteralPath (Join-Path $RuntimePackage 'licenses\guest-adapters\rust-dependencies\DEPENDENCIES.txt') -PathType Leaf)) { throw 'Rust Guest dependency notices are missing' }
     if ($manifest.kind -cne 'wsx-guest-adapter' -or $manifest.protocol_major -ne 2 -or $manifest.implementation -cne $implementation) { throw 'Invalid Guest adapter declaration' }
+    $actual = @((Get-ChildItem -LiteralPath $dir -Force).Name | Sort-Object)
+    if (($actual -join '|') -cne ((@('manifest.json') + $files | Sort-Object) -join '|')) { throw 'Unexpected Guest adapter payload' }
     Verify-Files $dir $manifest.files $files
 }
+if (-not $seen.ContainsKey('hyprland') -or -not $seen.ContainsKey('plasma')) { throw 'Missing existing Guest adapters' }
 Write-Output 'Native and Guest runtime catalogs and component bytes verified'

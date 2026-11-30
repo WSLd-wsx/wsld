@@ -7,6 +7,45 @@ use std::io::Read;
 use std::path::Path;
 
 const FILES: [&str; 6] = ["protocol.py", "desktop.py", "display.py", "retirement.py", "device-view.py", "wsx-guest.py"];
+const MUTTER_FILES: &[&str] = &[
+    "device-view.py", "drm-access.py", "mutter-display.py", "native-session.py",
+    "protocol.py", "retirement.py", "session-unit.py", "wsx-guest.py",
+];
+
+fn adapter_files(implementation: &str, schema: u32) -> Result<&'static [&'static str], String> {
+    match (implementation, schema) {
+        ("hyprland" | "plasma", 1) => Ok(&FILES),
+        ("hyprland" | "plasma", 2) => Ok(&NATIVE_FILES),
+        ("mutter", 1) => Ok(MUTTER_FILES),
+        _ => Err("Unsupported adapter contract".into()),
+    }
+}
+
+fn valid_implementation(value: &str) -> bool {
+    !value.is_empty() && value.len() <= 64
+        && value.as_bytes()[0].is_ascii_lowercase()
+        && value.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+}
+
+/// Resolve the adapter only from the exact profile pinned by the imported release.
+pub fn implementation_from_profile(raw: &[u8], expected_digest: &str) -> Result<String, String> {
+    #[derive(Deserialize)]
+    struct Profile {
+        schema_version: u32,
+        implementation: String,
+    }
+    if raw.len() > MAX_MANIFEST || !valid_digest(expected_digest) || digest(raw) != expected_digest {
+        return Err("Guest profile differs from the verified release".into());
+    }
+    let profile: Profile = serde_json::from_slice(raw)
+        .map_err(|e| format!("Invalid Guest profile: {e}"))?;
+    if profile.schema_version != 1 {
+        return Err("Unsupported Guest profile schema".into());
+    }
+    adapter_files(&profile.implementation, 1)?;
+    Ok(profile.implementation)
+}
+
 const NATIVE_FILES: [&str; 1] = ["wsx-guest"];
 const MAX_MANIFEST: usize = 65_536;
 const MAX_FILE: u64 = 16 * 1024 * 1024;
@@ -67,7 +106,7 @@ fn catalog_allows(raw: &[u8], implementation: &str, manifest_digest: &str) -> Re
     }
     let mut unique = BTreeSet::new();
     for entry in &catalog.adapters {
-        if !matches!(entry.implementation.as_str(), "hyprland" | "plasma") || !valid_digest(&entry.manifest_sha256)
+        if !valid_implementation(&entry.implementation) || !valid_digest(&entry.manifest_sha256)
             || !unique.insert((&entry.implementation, &entry.manifest_sha256)) {
             return Err("Invalid or duplicate trusted Guest adapter entry".into());
         }
@@ -93,7 +132,7 @@ pub fn load_admitted_bundle(directory: &Path, implementation: &str) -> Result<(V
 }
 
 fn load_bundle(directory: &Path, implementation: &str, catalog: &[u8]) -> Result<(Vec<u8>, BTreeMap<String, Vec<u8>>), String> {
-    if !matches!(implementation, "hyprland" | "plasma") { return Err("Unsupported Guest adapter implementation".into()); }
+    if !valid_implementation(implementation) { return Err("Invalid Guest adapter implementation".into()); }
     #[cfg(windows)]
     crate::candidate::reject_reparse(directory)?;
     let metadata = std::fs::symlink_metadata(directory).map_err(|e| format!("Inspect Guest adapter directory: {e}"))?;
@@ -116,11 +155,7 @@ fn load_bundle(directory: &Path, implementation: &str, catalog: &[u8]) -> Result
     let pin = digest(&manifest);
     catalog_allows(catalog, implementation, &pin)?;
     let declaration: Manifest = serde_json::from_slice(&manifest).map_err(|e| format!("Invalid adapter manifest: {e}"))?;
-    let names: &[&str] = match declaration.schema_version {
-        1 => &FILES,
-        2 => &NATIVE_FILES,
-        _ => return Err("Unsupported adapter contract".into()),
-    };
+    let names = adapter_files(implementation, declaration.schema_version)?;
     let mut files = BTreeMap::new();
     for &name in names { files.insert(name.to_owned(), read(name, MAX_FILE)?); }
     verify(&manifest, &pin, implementation, &files)?;
@@ -133,15 +168,12 @@ pub fn verify(manifest_bytes: &[u8], expected_digest: &str, implementation: &str
         return Err("Adapter manifest differs from the trusted catalog".into());
     }
     let manifest: Manifest = serde_json::from_slice(manifest_bytes).map_err(|e| format!("Invalid adapter manifest: {e}"))?;
-    if !matches!(manifest.schema_version, 1 | 2) || manifest.kind != "wsx-guest-adapter" || manifest.protocol_major != 2 ||
-        !matches!(manifest.implementation.as_str(), "hyprland" | "plasma") || manifest.implementation != implementation {
+    if manifest.kind != "wsx-guest-adapter" || manifest.protocol_major != 2 ||
+        manifest.implementation != implementation {
         return Err("Unsupported adapter contract".into());
     }
-    let required: BTreeSet<&str> = match manifest.schema_version {
-        1 => FILES.into_iter().collect(),
-        2 => NATIVE_FILES.into_iter().collect(),
-        _ => return Err("Unsupported adapter contract".into()),
-    };
+    let required: BTreeSet<&str> = adapter_files(implementation, manifest.schema_version)?
+        .iter().copied().collect();
     if manifest.files.keys().map(String::as_str).collect::<BTreeSet<_>>() != required ||
         files.keys().map(String::as_str).collect::<BTreeSet<_>>() != required {
         return Err("Invalid adapter file set".into());
@@ -218,6 +250,43 @@ pub fn bootstrap_response(request: &serde_json::Value, response: &serde_json::Va
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn adapter_selection_is_bound_to_verified_profile_bytes() {
+        for name in ["mutter", "hyprland", "plasma"] {
+            let raw = format!("{{\"schema_version\":1,\"implementation\":\"{name}\"}}\n");
+            let sha = digest(raw.as_bytes());
+            assert_eq!(implementation_from_profile(raw.as_bytes(), &sha).unwrap(), name);
+            assert!(implementation_from_profile(raw.trim_end().as_bytes(), &sha).is_err());
+        }
+        for raw in [
+            br#"{"schema_version":2,"implementation":"mutter"}"#.as_slice(),
+            br#"{"schema_version":1,"implementation":"../mutter"}"#.as_slice(),
+            br#"{"schema_version":1,"implementation":"hyprland","implementation":"mutter"}"#.as_slice(),
+        ] {
+            assert!(implementation_from_profile(raw, &digest(raw)).is_err());
+        }
+    }
+
+    #[test]
+    fn mixed_catalog_accepts_mutter_schema_one_and_ignores_unselected_implementations() {
+        let files: BTreeMap<_, _> = MUTTER_FILES.iter()
+            .map(|name| ((*name).to_owned(), b"source".to_vec())).collect();
+        let entries: BTreeMap<_, _> = files.iter()
+            .map(|(name, bytes)| (name, serde_json::json!({"sha256": digest(bytes), "bytes": bytes.len()}))).collect();
+        let raw = serde_json::to_vec(&serde_json::json!({
+            "schema_version":1,"kind":"wsx-guest-adapter","protocol_major":2,"implementation":"mutter","files":entries
+        })).unwrap();
+        let pin = digest(&raw);
+        let catalog = serde_json::to_vec(&serde_json::json!({"schema_version":1,"adapters":[
+            {"implementation":"mutter","manifest_sha256":pin},
+            {"implementation":"future-desktop","manifest_sha256":pin}
+        ]})).unwrap();
+        assert!(catalog_allows(&catalog, "mutter", &pin).is_ok());
+        assert!(verify(&raw, &pin, "mutter", &files).is_ok());
+        assert!(adapter_files("mutter", 2).is_err());
+        assert!(adapter_files("future-desktop", 1).is_err());
+    }
+
     #[test]
     fn bootstrap_envelope_rejects_wrong_identity_and_unbounded_operations() {
         let request = bootstrap_request("r-1", "capabilities", serde_json::json!({})).unwrap();

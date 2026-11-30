@@ -144,13 +144,36 @@ fn wsl(reg: &str) -> Result<Command, String> {
     c.creation_flags(0x08000000);
     Ok(c)
 }
+fn guest_adapter_implementation(reg: &str, dir: &Path, plan: &Value) -> Result<String, String> {
+    let digest = field(&plan["contract"], "guest_profile_sha256")?;
+    let mut command = wsl(reg)?;
+    command.args(["/usr/bin/head", "-c", "65537", "--", "/usr/lib/wsx/guest-profile.json"]);
+    let raw = captured_bytes(command, dir, "guest-profile", None, 15)?;
+    crate::guest_adapter::implementation_from_profile(&raw, digest)
+}
+
 fn captured(
-    mut c: Command,
+    c: Command,
     dir: &Path,
     label: &str,
     input: Option<&[u8]>,
     timeout: u64,
 ) -> Result<String, String> {
+    let data = captured_bytes(c, dir, label, input, timeout)?;
+    Ok(String::from_utf8(data)
+        .map_err(|_| format!("{label} output is not UTF-8"))?
+        .trim_start_matches('\u{feff}')
+        .trim()
+        .into())
+}
+
+fn captured_bytes(
+    mut c: Command,
+    dir: &Path,
+    label: &str,
+    input: Option<&[u8]>,
+    timeout: u64,
+) -> Result<Vec<u8>, String> {
     let nonce = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_err(|e| e.to_string())?
@@ -219,11 +242,7 @@ fn captured(
     if data.len() > 8 * 1024 * 1024 {
         return Err(format!("{label} output exceeds limit"));
     }
-    Ok(String::from_utf8(data)
-        .map_err(|_| format!("{label} output is not UTF-8"))?
-        .trim_start_matches('\u{feff}')
-        .trim()
-        .into())
+    Ok(data)
 }
 
 // The executable is compiled into the public PE and extracted into the owned
@@ -931,11 +950,8 @@ fn start_inner(
     let pinned_instance = field(&observed, "instance")?.trim_matches(['{', '}']).to_ascii_lowercase();
     if use_v2 {
         if check_only { return Err("Guest v2 restart-check does not stage or pin adapters; use normal startup after reviewing diagnostics".into()); }
-        let implementation = match item.distribution.as_str() {
-            "WSX-omarchy" => "hyprland",
-            "WSX-cachyos-plasma" => "plasma",
-            _ => return Err("Unsupported Guest adapter implementation".into()),
-        };
+        let implementation = guest_adapter_implementation(reg, dir, &compatibility)?;
+        let implementation = implementation.as_str();
         let executable = std::env::current_exe().map_err(|e| format!("Locate product executable: {e}"))?;
         let base = executable.parent().ok_or("Product executable has no directory")?;
         let bundle = base.join("guest-adapters").join(implementation);

@@ -8,7 +8,7 @@ use std::{
     io::Read,
     path::{Component, Path},
 };
-const DISTROS: [&str; 2] = ["WSX-cachyos-plasma", "WSX-omarchy"];
+pub(crate) const DISTROS: [&str; 3] = ["WSX-cachyos-plasma", "WSX-omarchy", "WSX-ubuntu"];
 #[derive(Debug, PartialEq, Eq)]
 pub struct Request {
     pub distribution: String,
@@ -26,7 +26,7 @@ impl Request {
             if input.get(..distro.len()).is_some_and(|prefix| prefix.eq_ignore_ascii_case(distro))
                 && input.as_bytes().get(distro.len()) == Some(&b'-') {
                 let version = input[distro.len()+1..].to_ascii_lowercase();
-                order(&version)?;
+                order_for(distro, &version)?;
                 return Ok(Self {
                     distribution: distro.into(),
                     version: Some(version),
@@ -62,6 +62,24 @@ pub(crate) fn order(value: &str) -> Result<[u64; 4], String> {
         return Err("Revision must be positive".into());
     }
     Ok([v[0], v[1], v[2], r])
+}
+pub(crate) fn order_for(distro: &str, value: &str) -> Result<[u64; 4], String> {
+    if distro != "WSX-ubuntu" {
+        return order(value);
+    }
+    let (base, revision) = value.split_once("-r").ok_or("Expected Ubuntu VERSION-rREVISION")?;
+    let [year, month, point]: [&str; 3] = base.split('.').collect::<Vec<_>>().try_into()
+        .map_err(|_| "Expected Ubuntu YY.MM.POINT")?;
+    let month = match month {
+        "04" => 4,
+        "10" => 10,
+        _ => return Err("Expected Ubuntu release month 04 or 10".into()),
+    };
+    let revision = numeric(revision)?;
+    if year.len() != 2 || revision == 0 {
+        return Err("Invalid Ubuntu release year or revision".into());
+    }
+    Ok([numeric(year)?, month, numeric(point)?, revision])
 }
 fn field<'a>(v: &'a Value, key: &str) -> Result<&'a str, String> {
     v.get(key)
@@ -112,10 +130,10 @@ pub(crate) fn validate_manifest(m: &Value) -> Result<(), String> {
         return Err("Unknown manifest distribution".into());
     }
     let version = field(m, "image_version")?;
-    let v = order(version)?;
+    let v = order_for(distro, version)?;
     if m["wsx_revision"].as_u64() != Some(v[3])
         || field(m, "upstream_release")?.trim_start_matches('v')
-            != format!("{}.{}.{}", v[0], v[1], v[2])
+            != version.split_once("-r").ok_or("Missing image revision")?.0
     {
         return Err("Manifest version components disagree".into());
     }
@@ -130,10 +148,15 @@ pub(crate) fn validate_manifest(m: &Value) -> Result<(), String> {
             return Err(format!("Invalid digest: {key}"));
         }
     }
-    for key in ["build_commit", "upstream_commit"] {
-        if !hex(field(m, key)?, 40) {
-            return Err(format!("Invalid commit: {key}"));
+    if !hex(field(m, "build_commit")?, 40) {
+        return Err("Invalid commit: build_commit".into());
+    }
+    if distro == "WSX-ubuntu" {
+        if !hex(field(m, "upstream_image_sha256")?, 64) {
+            return Err("Invalid Ubuntu upstream image digest".into());
         }
+    } else if !hex(field(m, "upstream_commit")?, 40) {
+        return Err("Invalid commit: upstream_commit".into());
     }
     size(m, "compressed_size")?;
     if size(m, "installation_space_required")? < size(m, "unpacked_size")? {
@@ -416,7 +439,8 @@ fn verify_directory_inner(directory: &Path, skip_source_archives: bool) -> Resul
 pub fn distributions() -> Value {
     json!([
         {"id":"WSX-omarchy","ordering":"numeric major.minor.patch-rREVISION","installation":"requires verified public compatibility"},
-        {"id":"WSX-cachyos-plasma","ordering":null,"installation":"latest blocked: rolling version policy unresolved"}
+        {"id":"WSX-cachyos-plasma","ordering":null,"installation":"latest blocked: rolling version policy unresolved"},
+        {"id":"WSX-ubuntu","ordering":"Ubuntu YY.MM.POINT-rREVISION","installation":"requires verified public compatibility"}
     ])
 }
 #[derive(Deserialize)]
@@ -479,12 +503,23 @@ pub fn resolve_file(input: &str, index: &Path) -> Result<Value, String> {
             Err(e) => reasons.push(format!("{}: {e}", release.tag_name)),
         }
     }
-    choices.sort_by_key(|m| order(m["image_version"].as_str().unwrap()).unwrap());
+    choices.sort_by_key(|m| order_for(&request.distribution, m["image_version"].as_str().unwrap()).unwrap());
     choices.pop().map(|m| json!({"resolved_manifest":m,"installation_admitted":false,"blocker":"Paired Windows host/kernel component admission is not established"})).ok_or_else(||format!("No admissible release; explicit versions never fall back. {}",reasons.join("; ")))
 }
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn ubuntu_tags_preserve_the_zero_padded_release_month() {
+        let request = Request::parse("WSX-ubuntu-26.04.1-r3").unwrap();
+        assert_eq!(request.version.as_deref(), Some("26.04.1-r3"));
+        assert!(Request::parse("WSX-ubuntu-26.4.1-r3").is_err());
+        assert!(Request::parse("WSX-ubuntu-26.05.1-r3").is_err());
+        assert!(Request::parse("WSX-omarchy-26.04.1-r3").is_err());
+        assert!(order_for("WSX-ubuntu", "26.10.0-r1").unwrap()
+            > order_for("WSX-ubuntu", "26.04.1-r3").unwrap());
+    }
+
     #[test]
     fn full_distribution_and_explicit_version() {
         assert_eq!(

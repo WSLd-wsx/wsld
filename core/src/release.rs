@@ -24,7 +24,7 @@ pub fn validate_request(input: &str, channel: Channel) -> Result<Request, String
                 "Pre-release installation requires an exact version; latest is not allowed".into(),
             );
         }
-        if request.distribution != "WSX-omarchy" {
+        if request.distribution == "WSX-cachyos-plasma" {
             return Err("CachyOS latest ordering is unresolved; specify an exact version".into());
         }
     }
@@ -61,7 +61,7 @@ pub(crate) fn choices(
             return Err("Duplicate release tag in catalog; retry resolution".into());
         }
         found.push((
-            catalog::order(parsed.version.as_deref().unwrap())?,
+            catalog::order_for(&parsed.distribution, parsed.version.as_deref().unwrap())?,
             release.clone(),
         ));
     }

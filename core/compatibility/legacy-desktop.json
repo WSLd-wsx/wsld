@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "profiles": {
-    "wsx-omarchy": {
+    "WSX-omarchy": {
       "graphics_components": [
         {
           "name": "mesa",
@@ -30,7 +30,7 @@
         "venus": "26.2.4"
       }
     },
-    "wsx-cachyos-plasma": {
+    "WSX-cachyos-plasma": {
       "graphics_components": [
         {
           "name": "mesa",
@@ -58,12 +58,12 @@
   },
   "imports_without_manifest": [
     {
-      "distribution": "wsx-omarchy",
+      "distribution": "WSX-omarchy",
       "version": "4.0.6-r11",
       "archive_sha256": "d27ba2a61818b8a6c3ed51ad44ca31279659c99e7d5deacc2603d1ba3d1ea841"
     },
     {
-      "distribution": "wsx-cachyos-plasma",
+      "distribution": "WSX-cachyos-plasma",
       "version": "2026.11.4-r1",
       "archive_sha256": "9db257a2353f6ac484808fca3ed4cc12cbf4df5b55239536f55147cb0e080d1f"
     }

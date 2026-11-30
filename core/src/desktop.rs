@@ -93,11 +93,11 @@ pub fn validate_owned(instance: &crate::store::Instance) -> Result<(), String> {
     let release = ["pre-release", "stable"].iter().any(|channel|
         instance.owner_receipt == format!("release-{channel}:{}", instance.id))
         && instance.phase == "imported"
-        && ["WSX-omarchy", "WSX-cachyos-plasma"].contains(&instance.distribution.as_str())
+        && crate::catalog::DISTROS.contains(&instance.distribution.as_str())
         && !instance.image_version.is_empty();
     if instance.id.is_empty() || !instance.id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
         || instance.phase == "unregistered" || !((legacy && instance.distribution == "WSX-omarchy") || release) {
-        return Err("Desktop admission requires an owned, admitted Omarchy or CachyOS image".into());
+        return Err("Desktop admission requires an owned, admitted release image".into());
     }
     Ok(())
 }
