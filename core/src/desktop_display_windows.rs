@@ -60,6 +60,18 @@ fn retry_initial_display_query<T>(mut attempt: impl FnMut() -> Result<T, String>
 pub(super) fn fit(reg: &str, native: &Value, dir: &Path) -> Result<Value, String> {
     retry_stale_query(|| fit_once(reg, native, dir))
 }
+
+pub(super) fn observe_initial_fit(reg: &str, native: &Value, width: u32, height: u32) -> Result<Value, String> {
+    let pid = native["pid"].as_u64().and_then(|v| u32::try_from(v).ok()).ok_or("Invalid Native PID")?;
+    let window = Window::open(pid, field(native, "creation_filetime")?)?;
+    window.set_title(reg)?;
+    let geometry = window.geometry()?;
+    if (geometry.client_width, geometry.client_height) != (width, height) {
+        return Err(format!("Initial Guest frame resized the Host window from {width}x{height} to {}x{}",
+            geometry.client_width, geometry.client_height));
+    }
+    Ok(json!({"distro_name":reg,"display_fitted":true,"fitted_before_first_frame":true,"windows":geometry}))
+}
 fn fit_once(reg: &str, native: &Value, dir: &Path) -> Result<Value, String> {
     let pid = native["pid"]
         .as_u64()

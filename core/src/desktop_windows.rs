@@ -1421,6 +1421,7 @@ fn start_inner(
     )?;
     phase(dir, "awaiting_frame", native.clone())?;
     let deadline = Instant::now() + Duration::from_secs(90);
+    let mut initial_output = None;
     loop {
         if let Some(status) = session.try_wait().map_err(|e| e.to_string())? {
             return Err(format!(
@@ -1429,11 +1430,21 @@ fn start_inner(
             ));
         }
         let text = log_tail(log);
+        if initial_output.is_none() {
+            initial_output = text.lines().find_map(|line| {
+                let (_, extent) = line.split_once("WSX_INITIAL_OUTPUT: work-area client ")?;
+                let (width, height) = extent.split_once('x')?;
+                Some((width.parse::<u32>().ok()?, height.trim().parse::<u32>().ok()?))
+            });
+        }
         if text
             .lines()
             .any(|l| l.contains("WSX_PRESENT_FRAME:") && l.ends_with("result=0"))
         {
-            let display = display::fit(reg, &native, dir).map_err(|e| format!("Desktop started, but display fitting failed: {e}. Host retained; use desktop fit to retry"))?;
+            let display = match initial_output {
+                Some((width, height)) => display::observe_initial_fit(reg, &native, width, height),
+                None => display::fit(reg, &native, dir),
+            }.map_err(|e| format!("Desktop started, but display fitting failed: {e}. Host retained; use desktop fit to retry"))?;
             let result = json!({"display":display,"phase":"first_frame_observed","id":item.id,"registration":reg,"native":native,"diagnostics":dir,"sharing_path":owner_rendering_path.as_str(),"kernel_crc_verified":true,"input_apps_and_retirement_validated":false,"audio":audio_status});
             phase(dir, "first_frame_observed", result.clone())?;
             return Ok(result);
