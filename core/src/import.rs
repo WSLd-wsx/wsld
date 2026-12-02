@@ -23,12 +23,12 @@ fn import_tar_guard_allows_read_but_prevents_cleanup() {
 
 pub fn candidate_test(tag: &str, max_tar_bytes: u64) -> Result<Value, String> {
     let canonical = crate::candidate::canonical_tag(tag)?;
-    import_image(&canonical, Some(max_tar_bytes), None, None)
+    import_image(&canonical, Some(max_tar_bytes), None, None, None)
 }
 
 #[cfg(windows)]
 pub(crate) fn release_image(tag: &str, channel: crate::release::Channel, cache: &std::path::Path) -> Result<Value, String> {
-    import_image(tag, None, Some(channel), Some(cache))
+    import_image(tag, None, Some(channel), Some(cache), None)
 }
 
 #[cfg(windows)]
@@ -137,19 +137,32 @@ fn check_name(name: &str, root: &std::path::Path, store: &crate::store::Store) -
     Ok(())
 }
 
+/// Import an exact local Ubuntu build whose manifest the operator has pinned.
+pub fn local_ubuntu_image(tag: &str, directory: &std::path::Path, manifest_sha256: &str) -> Result<Value, String> {
+    let request = crate::catalog::Request::parse(tag)?;
+    if request.distribution != "WSX-ubuntu" || request.version.is_none()
+        || manifest_sha256.len() != 64
+        || !manifest_sha256.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    {
+        return Err("Expected an exact Ubuntu tag and lowercase manifest SHA-256".into());
+    }
+    import_image(tag, None, None, Some(directory), Some(manifest_sha256))
+}
+
 fn import_image(
     tag: &str,
     explicit_tar_limit: Option<u64>,
     channel: Option<crate::release::Channel>,
     acquired_cache: Option<&std::path::Path>,
+    local_pin: Option<&str>,
 ) -> Result<Value, String> {
     let request = crate::catalog::Request::parse(tag)?;
-    if (channel.is_none() && request.distribution != "WSX-omarchy") || request.version.is_none() {
+    if (channel.is_none() && local_pin.is_none() && request.distribution != "WSX-omarchy") || request.version.is_none() {
         return Err("An exact Omarchy candidate version is required".into());
     }
     #[cfg(not(windows))]
     {
-        let _ = (explicit_tar_limit, acquired_cache);
+        let _ = (explicit_tar_limit, acquired_cache, local_pin);
         Err("Candidate import requires Windows WSL 2".into())
     }
     #[cfg(windows)]
@@ -177,7 +190,9 @@ fn import_image(
             return Err("WSL import requires a local fixed volume".into());
         }
         let store = crate::store::Store::open(&root)?;
-        let cache = if let Some(path) = acquired_cache {
+        let cache = if local_pin.is_some() {
+            acquired_cache.ok_or("Missing local bundle directory")?.to_path_buf()
+        } else if let Some(path) = acquired_cache {
             let temporary = crate::candidate::temporary_root(&root)?.join("releases").join(tag);
             let legacy = root.join("cache").join("releases").join(tag);
             if path != temporary && path != legacy { return Err("Acquired cache path is outside the admitted release directories".into()); }
@@ -198,10 +213,28 @@ fn import_image(
         if manifest["guest_interface_abi"] != 1 {
             return Err("Unsupported or unknown Guest ABI".into());
         }
-        if let Some(policy) = channel {
+        if let Some(pin) = local_pin {
+            let path = cache.join("manifest.json");
+            use std::io::Read;
+            let mut raw = Vec::new();
+            fs::File::open(&path).and_then(|file| file.take(1024 * 1024 + 1).read_to_end(&mut raw))
+                .map_err(|e| format!("Read pinned manifest: {e}"))?;
+            use sha2::{Digest, Sha256};
+            if raw.len() > 1024 * 1024 || format!("{:x}", Sha256::digest(&raw)) != pin
+                || serde_json::from_slice::<Value>(&raw).map_err(|e| e.to_string())? != manifest
+                || !crate::compatibility::local_ubuntu_manifest(&manifest)
+            {
+                return Err("Local stock Ubuntu manifest differs from the pinned build".into());
+            }
+            crate::install::admit_new_manifest(tag, crate::release::Channel::PreRelease, &manifest)?;
+        } else if let Some(policy) = channel {
             crate::install::admit_manifest(tag, policy, &manifest)?;
         }
-        if let Err(error) = crate::cleanup::record_cache_use(&cache, tag) {
+        let owned = channel.is_some() || local_pin.is_some();
+        let label = if local_pin.is_some() { "local-ubuntu" } else {
+            channel.map(|p| p.label()).unwrap_or("legacy-candidate")
+        };
+        if let Some(error) = local_pin.is_none().then(|| crate::cleanup::record_cache_use(&cache, tag).err()).flatten() {
             eprintln!("Cache maintenance tracking unavailable: {error}");
         }
         let required = manifest["installation_space_required"]
@@ -220,16 +253,20 @@ fn import_image(
             .as_nanos();
         let id = format!(
             "{}-{}-{nonce}",
-            if channel.is_some() {
+            if owned {
                 "install"
             } else {
                 "candidate"
             },
             std::process::id()
         );
-        let registration = match channel {
-            Some(policy) => crate::install::distro_name(tag, policy)?,
-            None => format!("WSX-Test-Omarchy-{nonce}-{}", std::process::id()),
+        let registration = if local_pin.is_some() {
+            format!("WSX-Local-{tag}")
+        } else {
+            match channel {
+                Some(policy) => crate::install::distro_name(tag, policy)?,
+                None => format!("WSX-Test-Omarchy-{nonce}-{}", std::process::id()),
+            }
         };
         check_name(&registration, &root, &store)?;
         // WSL's own list is a second preflight authority before any owned disk exists.
@@ -261,9 +298,10 @@ fn import_image(
             disk_directory: disk.clone(),
             owner_receipt: match channel {
                 Some(policy) => format!("release-{}:{id}", policy.label()),
+                None if local_pin.is_some() => format!("local-ubuntu:{id}"),
                 None => format!("candidate-test:{id}"),
             },
-            phase: if channel.is_some() {
+            phase: if owned {
                 "preparing_import"
             } else {
                 "preparing_test_import"
@@ -290,7 +328,7 @@ fn import_image(
             manifest["sha256"].as_str().ok_or("Missing archive hash")?,
             manifest["unpacked_size"].as_u64().ok_or("Missing estimated unpacked size")?,
         ) {
-            if channel.is_some() {
+            if owned {
                 check_name(&registration, &root, &store)
                     .map_err(|cleanup| format!("{error}; automatic preparation cleanup failed: {cleanup}"))?;
                 if error == "Decoded tar exceeds output limit; partial file retained" {
@@ -308,7 +346,7 @@ fn import_image(
             .iter_mut()
             .find(|i| i.id == id)
             .ok_or("Missing import ownership")?
-            .phase = if channel.is_some() {
+            .phase = if owned {
             "importing"
         } else {
             "importing_test"
@@ -387,7 +425,7 @@ fn import_image(
         }
         let receipt = serde_json::json!({"schema_version":1,"installation_id":id,"distro_name":registration,
             "registration_guid":registered[0].guid,"disk":disk,"tag":tag,
-            "channel":channel.map(|p|p.label()).unwrap_or("legacy-candidate"),"archive_sha256":manifest["sha256"],
+            "channel":label,"archive_sha256":manifest["sha256"],
             "release_manifest_sha256":crate::compatibility::manifest_digest(&manifest)?,"release_manifest":manifest});
         use std::io::Write;
         let mut receipt_file = OpenOptions::new()
@@ -400,7 +438,7 @@ fn import_image(
             .and_then(|_| receipt_file.sync_all())
             .map_err(|e| format!("Commit import receipt: {e}"))?;
         let mut index = store.read()?;
-        let imported_phase = if channel.is_some() {
+        let imported_phase = if owned {
             "imported"
         } else {
             "imported_test_path_unverified"
@@ -413,11 +451,11 @@ fn import_image(
             .phase = imported_phase.into();
         store.commit(index)?;
         let mut result = serde_json::json!({"installation_id":id,"distro_name":registration,"registration_guid":registered[0].guid,
-            "disk":disk,"tar":tar,"phase":"imported","channel":channel.map(|p|p.label()).unwrap_or("legacy-candidate"),
+            "disk":disk,"tar":tar,"phase":"imported","channel":label,
             "tag":tag,"initialized":false,"desktop":"not_started","registration_path_verified":true,
             "minimum_core_version":manifest["minimum_wsx_core_version"],
             "scope":"Verified rootfs imported into an owned WSL 2 registration; account and graphics runtime require separate admission"});
-        if channel.is_none() {
+        if !owned {
             result["id"] = serde_json::json!(id);
             result["registration"] = serde_json::json!(registration);
         }

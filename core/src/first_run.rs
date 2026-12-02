@@ -53,6 +53,7 @@ pub(crate) fn verify_receipt(
     let channel = match item.owner_receipt.as_str() {
         value if value == format!("release-pre-release:{}", item.id) => "pre-release",
         value if value == format!("release-stable:{}", item.id) => "stable",
+        _ if crate::desktop::is_local_ubuntu(item) => "local-ubuntu",
         _ => return Err("First launch requires release installation ownership".into()),
     };
     let normalize = |value: &str| value.trim_matches(['{', '}']).to_ascii_lowercase();

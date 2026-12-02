@@ -178,6 +178,8 @@ pub fn execute(args: &[String]) -> Result<(), String> {
             let limit=limit.parse::<u64>().map_err(|_|"Invalid tar byte limit")?;
             println!("{}",wsx_core::import::candidate_test(tag,limit)?);
         }
+        [s, tag, directory, pin] if s == "import-local-ubuntu" => println!("{}",
+            wsx_core::import::local_ubuntu_image(tag, std::path::Path::new(directory), pin)?),
         [s, directory] if s == "verify-release" => println!("{}", wsx_core::catalog::verify_directory(std::path::Path::new(directory))?),
         [s, request, index] if s == "resolve" => println!("{}", wsx_core::catalog::resolve_file(request, std::path::Path::new(index))?),
         [s, _id] if s == "start" || s == "stop" => return Err("Desktop lifecycle blocked: no admitted distributable Windows host/kernel/input closure; existing owners were not touched".into()),
@@ -407,6 +409,9 @@ Arguments for running a desktop:
         runtime. --reload-retired-owner requires a verified retired Owner.
 
 Other arguments:
+
+    import-local-ubuntu TAG DIRECTORY MANIFEST_SHA256
+        Import a pinned Ubuntu system-graphics bundle as a separate local WSL 2 installation.
 
     --check-environment
         Check Windows, WSL and graphics prerequisites without downloading.

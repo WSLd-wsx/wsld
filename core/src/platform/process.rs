@@ -176,11 +176,11 @@ fn quoted(value: &str) -> String {
     out.push('"');
     out
 }
-pub fn spawn_graphics(exe: &Path, args: &[&str], dir: &Path) -> Result<(Process, String), String> {
-    spawn_owned(exe, args, dir, "native.stdout", "native.stderr")
+pub fn spawn_graphics(exe: &Path, args: &[&str], dir: &Path, sync_fd: bool) -> Result<(Process, String), String> {
+    spawn_owned(exe, args, dir, "native.stdout", "native.stderr", sync_fd)
 }
 pub fn spawn_session(exe: &Path, args: &[&str], dir: &Path) -> Result<(Process, String), String> {
-    spawn_owned(exe, args, dir, "session.stdout", "session.stderr")
+    spawn_owned(exe, args, dir, "session.stdout", "session.stderr", false)
 }
 fn spawn_owned(
     exe: &Path,
@@ -188,6 +188,7 @@ fn spawn_owned(
     dir: &Path,
     stdout: &str,
     stderr: &str,
+    sync_fd: bool,
 ) -> Result<(Process, String), String> {
     let exe_text = exe
         .to_str()
@@ -261,6 +262,22 @@ fn spawn_owned(
     startup.startup.error = handles[2];
     startup.attributes = attributes.words.as_mut_ptr().cast();
     let mut info: ProcessInfo = unsafe { zeroed() };
+    let mut environment = Vec::<u16>::new();
+    if sync_fd {
+        let name = "WSX_VENUS_WIN32_SYNC_FD";
+        let mut variables: Vec<_> = std::env::vars_os()
+            .filter(|(key, _)| !key.to_string_lossy().eq_ignore_ascii_case(name))
+            .collect();
+        variables.push((name.into(), "1".into()));
+        variables.sort_by_cached_key(|(key, _)| key.to_string_lossy().to_uppercase());
+        for (key, value) in variables {
+            environment.extend(key.encode_wide());
+            environment.push(b'=' as u16);
+            environment.extend(value.encode_wide());
+            environment.push(0);
+        }
+        environment.push(0);
+    }
     // EXTENDED_STARTUPINFO_PRESENT | CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP.
     // The allowlist excludes caller pipes and any unrelated inheritable handles.
     if unsafe {
@@ -270,8 +287,8 @@ fn spawn_owned(
             null_mut(),
             null_mut(),
             1,
-            0x00080000 | 0x08000000 | 0x00000200,
-            null_mut(),
+            0x00080000 | 0x08000000 | 0x00000200 | if sync_fd { 0x00000400 } else { 0 },
+            if sync_fd { environment.as_mut_ptr().cast() } else { null_mut() },
             directory.as_ptr(),
             &mut startup.startup,
             &mut info,

@@ -86,6 +86,14 @@ pub fn restart_candidate(
     }
 }
 
+pub(crate) fn is_local_ubuntu(instance: &crate::store::Instance) -> bool {
+    instance.distribution == "WSX-ubuntu"
+        && instance.phase == "imported"
+        && instance.owner_receipt == format!("local-ubuntu:{}", instance.id)
+        && instance.registration == format!("WSX-Local-WSX-ubuntu-{}", instance.image_version)
+        && !instance.image_version.is_empty()
+}
+
 pub fn validate_owned(instance: &crate::store::Instance) -> Result<(), String> {
     let legacy = instance.owner_receipt == format!("candidate-test:{}", instance.id)
         && instance.image_version == "4.0.6-r10"
@@ -96,7 +104,7 @@ pub fn validate_owned(instance: &crate::store::Instance) -> Result<(), String> {
         && crate::catalog::DISTROS.contains(&instance.distribution.as_str())
         && !instance.image_version.is_empty();
     if instance.id.is_empty() || !instance.id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
-        || instance.phase == "unregistered" || !((legacy && instance.distribution == "WSX-omarchy") || release) {
+        || instance.phase == "unregistered" || !((legacy && instance.distribution == "WSX-omarchy") || release || is_local_ubuntu(instance)) {
         return Err("Desktop admission requires an owned, admitted release image".into());
     }
     Ok(())

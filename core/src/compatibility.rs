@@ -113,6 +113,14 @@ fn legacy_plan(distribution: &str, profile: &Value) -> Value {
         "legacy_versions":profile["guest_versions"]})
 }
 
+pub(crate) fn local_ubuntu_manifest(manifest: &Value) -> bool {
+    let contract = &manifest["desktop_compatibility"];
+    manifest["local_ubuntu_system_graphics"] == true
+        && contract["guest_bootstrap_major"] == 2
+        && contract["required_capabilities"].as_array().is_some_and(|caps|
+            caps.iter().any(|cap| cap == "graphics.linear-only-v1"))
+}
+
 /// Old immutable import receipts retain their exact migration exception. New
 /// imports carry the verified manifest, independent of cache eviction/network.
 pub fn import_plan(item: &crate::store::Instance, receipt: &Value, guid: &str) -> Result<Value, String> {
@@ -126,6 +134,8 @@ pub fn import_plan(item: &crate::store::Instance, receipt: &Value, guid: &str) -
         let channel = match receipt["channel"].as_str() {
             Some("stable") => crate::release::Channel::Stable,
             Some("pre-release") => crate::release::Channel::PreRelease,
+            Some("local-ubuntu") if crate::desktop::is_local_ubuntu(item)
+                && local_ubuntu_manifest(manifest) => crate::release::Channel::PreRelease,
             _ => return Err("Invalid import channel".into()),
         };
         crate::install::admit_manifest(receipt["tag"].as_str().ok_or("Missing import tag")?, channel, manifest)?;

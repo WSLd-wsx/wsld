@@ -471,17 +471,9 @@ fn adapter(dir: &Path, action: &str, args: &[&str]) -> Result<Value, String> {
         .map_err(|e| format!("Invalid Windows adapter response: {e}"))
 }
 
-fn detached_process(
-    exe: &Path,
-    args: &[&str],
-    dir: &Path,
-) -> Result<(crate::platform::process::Process, String), String> {
-    crate::platform::process::spawn_graphics(exe, args, dir)
-}
-
-fn launch_native(dir: &Path, exe: &Path, vm: &str, instance: &str) -> Result<Value, String> {
+fn launch_native(dir: &Path, exe: &Path, vm: &str, instance: &str, sync_fd: bool) -> Result<Value, String> {
     let vm = format!("{{{}}}", vm.trim_matches(['{', '}']));
-    let (child, created) = detached_process(exe, &["--direct", &vm, instance], dir)?;
+    let (child, created) = crate::platform::process::spawn_graphics(exe, &["--direct", &vm, instance], dir, sync_fd)?;
     let receipt = json!({"pid":child.id(),"creation_filetime":created,"vm":vm,"instance":instance,"executable":exe,
         "log":if exe.parent() == Some(dir) { std::env::temp_dir() } else { dir.to_path_buf() }.join(format!("wsx-native-{instance}.log"))});
     write_new(
@@ -618,10 +610,16 @@ fn previous_retired_pointer(pointer:Value, states:&Path, item:&crate::store::Ins
     }
     // An early failure can leave no Guest preparation record. Fresh VM
     // admission does not reuse the old device or any of its preparation.
-    let prepared = if recovered {
+    let prepared_path = dir.join("prepared.json");
+    let retired_before_prepare = lifecycle == "native_retired"
+        && profile["guest_protocol_major"] == 2
+        && !prepared_path.try_exists().map_err(|e| e.to_string())?
+        && !dir.join("session-pid.json").try_exists().map_err(|e| e.to_string())?;
+    let prepared = if recovered || retired_before_prepare {
+        // Guest preflight still refuses any retained descriptor without its preparation receipt.
         Value::Null
     } else {
-        read_json(&dir.join("prepared.json"))?
+        read_json(&prepared_path)?
     };
     Ok(
         json!({"directory":dir,"pointer":pointer,"native":native,"prepared":prepared,"profile":profile,
@@ -964,11 +962,18 @@ fn start_inner(
     let mut machine_paths = crate::graphics::MachineGraphicsPaths::Empty;
     let mut observed_guest_capabilities: Option<Value> = None;
     let mut linear_guest_verified = false;
+    let mut linear_only_guest = false;
     if multi_owner {
         let capabilities = if use_v2 { protocol_call_v2(reg, dir, &pinned_instance, "capabilities", json!({}))? }
                            else { protocol_call(reg, dir, "capabilities", json!({}))? };
         observed_guest_capabilities = Some(capabilities.clone());
         let linear_advertised = crate::guest_protocol::linear_preflight_advertised(&capabilities, 0)?;
+        linear_only_guest = use_v2 && capabilities["capabilities"].as_array()
+            .is_some_and(|entries| entries.contains(&json!("graphics.linear-only-v1")));
+        if compatibility["contract"]["required_capabilities"].as_array()
+            .is_some_and(|entries| entries.contains(&json!("graphics.linear-only-v1"))) && !linear_only_guest {
+            return Err("The installed Guest did not advertise its required LINEAR-only graphics mode".into());
+        }
 
         #[allow(unused_mut)]
         let mut guest_graphics_observation = json!({"linear_preflight_advertised":linear_advertised,
@@ -1126,6 +1131,12 @@ fn start_inner(
     let module_manifest_sha256 = downloaded_manifest.as_deref().or(module_manifest_sha256);
     let mut request = json!({"action":"preflight","kernel":kernel,"previous":device_previous,"distribution":item.distribution,"compatibility":compatibility,"module_manifest_sha256":module_manifest_sha256});
     if use_v2 { request["session_instance"] = json!(pinned_instance); }
+    if linear_only_guest {
+        if !linear_guest_verified {
+            return Err("The Guest only supports LINEAR and did not pass release-bound preflight".into());
+        }
+        request["requested_sharing_path"] = json!("linear-v1");
+    }
 
     let mut preflight = guest_control(
         reg,
@@ -1152,7 +1163,11 @@ fn start_inner(
 
     let owner_rendering_path = {
         use crate::graphics::{GraphicsSupport, OwnerPathChoice, OwnerRenderingPath};
-        let actual_opaque = crate::graphics::opaque_acceptance_support(&opaque_observation, &preflight["sharing_path"]);
+        let actual_opaque = if linear_only_guest && preflight["sharing_path"] == "linear-v1" {
+            GraphicsSupport::Unsupported
+        } else {
+            crate::graphics::opaque_acceptance_support(&opaque_observation, &preflight["sharing_path"])
+        };
         #[cfg(feature = "simulate-opaque-unavailable")]
         let opaque = GraphicsSupport::Unsupported;
         #[cfg(not(feature = "simulate-opaque-unavailable"))]
@@ -1185,7 +1200,7 @@ fn start_inner(
                 staging_available, linear_guest_verified, machine_paths, false)
                 .map_err(|error| format!("Automatic graphics selection failed: {error}; diagnostics: {}", dir.display()))?;
             let mode = match chosen { OwnerPathChoice::ZeroCopy => "zero-copy", OwnerPathChoice::StagingCopy => "staging-copy" };
-            if chosen == OwnerPathChoice::StagingCopy {
+            if chosen == OwnerPathChoice::StagingCopy && !linear_only_guest {
                 preflight = guest_control(reg, dir, json!({"action":"preflight","kernel":kernel,
                     "previous":device_previous,"distribution":item.distribution,"compatibility":compatibility,
                     "module_manifest_sha256":module_manifest_sha256,"requested_sharing_path":"linear-v1",
@@ -1331,7 +1346,8 @@ fn start_inner(
         crate::runtime_bundle::verify_packaged_identity(native_executable.parent().ok_or("Missing Native component directory")?)?
             .ok_or("Native component declaration disappeared before launch")?;
     }
-    let mut native = launch_native(dir, &native_executable, field(&observed, "vm")?, field(&observed, "instance")?)?;
+    let sync_fd = linear_only_guest && owner_rendering_path.as_str() == "staging-copy";
+    let mut native = launch_native(dir, &native_executable, field(&observed, "vm")?, field(&observed, "instance")?, sync_fd)?;
     native["guest_protocol"] = profile["guest_protocol"].clone();
     if use_v2 { native["guest_protocol_major"] = json!(2); }
     let log = Path::new(field(&native, "log")?);
@@ -1522,7 +1538,7 @@ mod tests {
             return;
         };
         let dir = PathBuf::from(dir);
-        let (child, created) = detached_process(
+        let (child, created) = crate::platform::process::spawn_graphics(
             &system("WindowsPowerShell/v1.0/powershell.exe").unwrap(),
             &[
                 "-NoProfile",
@@ -1531,6 +1547,7 @@ mod tests {
                 "Start-Sleep -Seconds 8",
             ],
             &dir,
+            false,
         )
         .unwrap();
         write_new(
