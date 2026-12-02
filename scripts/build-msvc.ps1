@@ -70,7 +70,7 @@ try {
             if ($item.PSIsContainer -or ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) -or $item.Length -gt 65536 -or (Get-FileHash -LiteralPath $manifest -Algorithm SHA256).Hash.ToLowerInvariant() -cne $entry.manifest_sha256) { throw "Guest adapter manifest rejected: $name" }
             $declaration = Get-Content -LiteralPath $manifest -Raw | ConvertFrom-Json
             $expectedFiles = if ($name -ceq 'mutter' -and $declaration.schema_version -eq 1) {
-                @('device-view.py','drm-access.py','mutter-display.py','native-session.py','protocol.py','retirement.py','session-unit.py','wsx-guest.py')
+                @('device-view.py','drm-access.py','mutter-display.py','native-session.py','protocol.py','retirement.py','session-unit.py','wsx-guest.py','wsx-input-guest')
             } elseif ($name -cne 'mutter' -and $declaration.schema_version -eq 2) {
                 @('wsx-guest')
             } else { throw "Unsupported Guest adapter delivery schema: $name" }

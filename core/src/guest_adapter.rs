@@ -9,7 +9,7 @@ use std::path::Path;
 const FILES: [&str; 6] = ["protocol.py", "desktop.py", "display.py", "retirement.py", "device-view.py", "wsx-guest.py"];
 const MUTTER_FILES: &[&str] = &[
     "device-view.py", "drm-access.py", "mutter-display.py", "native-session.py",
-    "protocol.py", "retirement.py", "session-unit.py", "wsx-guest.py",
+    "protocol.py", "retirement.py", "session-unit.py", "wsx-guest.py", "wsx-input-guest",
 ];
 
 fn adapter_files(implementation: &str, schema: u32) -> Result<&'static [&'static str], String> {
@@ -189,7 +189,7 @@ pub fn verify(manifest_bytes: &[u8], expected_digest: &str, implementation: &str
         if contents.len() as u64 != entry.bytes || digest(contents) != entry.sha256 {
             return Err(format!("Adapter file differs from manifest: {name}"));
         }
-        if manifest.schema_version == 2 && (contents.len() < 20 || &contents[..6] != b"\x7fELF\x02\x01" || contents[18..20] != [62, 0]) {
+        if (manifest.schema_version == 2 || name == "wsx-input-guest") && (contents.len() < 20 || &contents[..6] != b"\x7fELF\x02\x01" || contents[18..20] != [62, 0]) {
             return Err("Unsupported native adapter architecture".into());
         }
     }
@@ -270,7 +270,14 @@ mod tests {
     #[test]
     fn mixed_catalog_accepts_mutter_schema_one_and_ignores_unselected_implementations() {
         let files: BTreeMap<_, _> = MUTTER_FILES.iter()
-            .map(|name| ((*name).to_owned(), b"source".to_vec())).collect();
+            .map(|&name| {
+                let data = if name == "wsx-input-guest" {
+                    b"\x7fELF\x02\x01\0\0\0\0\0\0\0\0\0\0\0\0\x3e\0".to_vec()
+                } else {
+                    b"source".to_vec()
+                };
+                (name.to_owned(), data)
+            }).collect();
         let entries: BTreeMap<_, _> = files.iter()
             .map(|(name, bytes)| (name, serde_json::json!({"sha256": digest(bytes), "bytes": bytes.len()}))).collect();
         let raw = serde_json::to_vec(&serde_json::json!({

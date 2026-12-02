@@ -46,7 +46,7 @@ foreach ($entry in $adapters.adapters) {
     $dir = Join-Path $RuntimePackage "guest-adapters\$implementation"
     $manifest = Verify-Manifest $dir 'manifest.json' $entry.manifest_sha256
     $files = if ($implementation -ceq 'mutter' -and $manifest.schema_version -eq 1) {
-        @('device-view.py','drm-access.py','mutter-display.py','native-session.py','protocol.py','retirement.py','session-unit.py','wsx-guest.py')
+        @('device-view.py','drm-access.py','mutter-display.py','native-session.py','protocol.py','retirement.py','session-unit.py','wsx-guest.py','wsx-input-guest')
     } elseif ($implementation -cne 'mutter' -and $manifest.schema_version -eq 2) {
         @('wsx-guest')
     } else { throw 'Unsupported Guest adapter delivery schema' }
