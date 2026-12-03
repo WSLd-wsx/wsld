@@ -9,6 +9,7 @@
 #include <linux/uuid.h>
 #include <linux/vm_sockets.h>
 #include <linux/virtio_gpu.h>
+#include <linux/workqueue.h>
 #include "vsock.h"
 #include "parent.h"
 
@@ -105,18 +106,37 @@ static void release(struct virtio_msg_device *device)
     /* No bus teardown on an arbitrary reference-dropping thread. */
     complete_all(&owner->released);
 }
+struct unregister_work {
+    struct work_struct work;
+    struct virtio_msg_device *device;
+};
+
+static void unregister_virtio(struct work_struct *work)
+{
+    struct unregister_work *unregister = container_of(work, struct unregister_work, work);
+
+    virtio_msg_unregister(unregister->device);
+}
+
 static void retire(struct owner *owner)
 {
     bool held=false;
     if (owner->retired)
         return;
     if (owner->registered) {
+        struct unregister_work unregister = { .device = &owner->device };
+
         /* Preserve the core request buffers and virtio storage while late DRM
          * references retire. device_del drops the child's hierarchy reference,
          * so this storage reference does not keep the parent alive in a cycle. */
         get_device(&owner->device.vdev.dev);
         held=true;
-        virtio_msg_unregister(&owner->device);
+        /* A final dma-buf fput from DRM teardown must not be queued as task
+         * work on the sysfs caller, which waits for that same reference below. */
+        INIT_WORK_ONSTACK(&unregister.work, unregister_virtio);
+        schedule_work(&unregister.work);
+        flush_work(&unregister.work);
+        destroy_work_on_stack(&unregister.work);
         owner->registered=false;
     }
     wsx_msg_parent_retire(&owner->parent);

@@ -23,7 +23,15 @@ int wsx_opaque_describe_gem(struct drm_device *dev, struct drm_gem_object *obj,
     if (!memchr_inv(reply.instance,0,16)) { ret=-EPROTO;return ret; }
     req.op=WSX_OPAQUE_DESCRIBE;memcpy(req.instance,reply.instance,16);
     req.resource=bo->hw_res_handle;req.width=width;req.height=height;req.format=format;
-    ret=wsx_opaque_exchange(vgdev,&req,&reply,obj);
+    /*
+     * Venus binds images on its ring. The control queue may see the new
+     * PRIME resource before that bind, so wait for a real descriptor.
+     */
+    ret = wsx_opaque_exchange(vgdev, &req, &reply, obj);
+    for (unsigned int retry = 0; ret == -EAGAIN && retry < 8; ++retry) {
+        usleep_range(1000, 2000);
+        ret = wsx_opaque_exchange(vgdev, &req, &reply, obj);
+    }
     if (ret) return ret;
     if (memcmp(reply.instance,req.instance,16) || c->version!=1 || c->struct_size!=sizeof(*c) ||
         c->reserved || c->resource_id!=bo->hw_res_handle || c->width!=width ||

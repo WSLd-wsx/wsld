@@ -75,6 +75,8 @@ int wsx_opaque_exchange(struct virtio_gpu_device *vgdev,
     *reply=wait->reply;
     if (reply->magic!=WSX_OPAQUE_MAGIC || reply->version!=1 || reply->op!=request->op ||
         reply->reserved || (reply->capabilities&7)!=7 || (reply->capabilities&~7)) ret=-EPROTO;
+    else if (request->op == WSX_OPAQUE_DESCRIBE && reply->status == 1)
+        ret = -EAGAIN; /* VK_NOT_READY: the renderer has not observed the bind. */
     else if (reply->status) ret=-EREMOTEIO;
 out:
     /* A timed-out response still owns its wait storage until the real callback.
