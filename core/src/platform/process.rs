@@ -269,7 +269,7 @@ fn spawn_owned(
             ("WSX_VENUS_WIN32_SYNC_FD", if sync_fd { "1" } else { "0" }),
             ("WSX_VENUS_DEVICE_IDENTITY", if sync_fd { "virtio" } else { "native" }),
             ("WSX_VENUS_OPAQUE_MODIFIER", if opaque_modifier { "1" } else { "0" }),
-            ("WSX_VENUS_GUEST_PCI_ADDRESS_FILE", if opaque_modifier {
+            ("WSX_VENUS_GUEST_PCI_ADDRESS_FILE", if sync_fd || opaque_modifier {
                 pci_address_file.to_str().ok_or("Guest PCI address path is not valid Unicode")?
             } else { "" }),
         ];

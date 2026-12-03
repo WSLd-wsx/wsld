@@ -107,8 +107,7 @@ static int virtio_gpu_probe(struct virtio_device *vdev)
 	 * nodes under the real PCI carrier so DRI3 and Vulkan can compare
 	 * their identities using the standard PCI bus contract.
 	 */
-	if (virtio_has_feature(vdev, WSX_OPAQUE_FEATURE) &&
-	    vdev->dev.parent->bus == &platform_bus_type &&
+	if (vdev->dev.parent->bus == &platform_bus_type &&
 	    !strcmp(to_platform_device(vdev->dev.parent)->name, "wsx-virtio-msg") &&
 	    vdev->dev.parent->parent && dev_is_pci(vdev->dev.parent->parent)) {
 		dev->primary->kdev->parent = vdev->dev.parent->parent;

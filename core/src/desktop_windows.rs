@@ -1434,7 +1434,7 @@ fn start_inner(
         &serde_json::to_vec_pretty(&prepared).map_err(|e| e.to_string())?,
     )?;
 
-    if owner_rendering_path == OwnerRenderingPath::StockOpaque {
+    if stock_linear || owner_rendering_path == OwnerRenderingPath::StockOpaque {
         if let Some(address) = prepared["drm_pci_address"].as_str() {
             let valid = address.len() == 12 && address.bytes().enumerate().all(|(i, byte)| {
                 match i {
