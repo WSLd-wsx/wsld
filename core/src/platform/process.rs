@@ -263,11 +263,15 @@ fn spawn_owned(
     startup.attributes = attributes.words.as_mut_ptr().cast();
     let mut info: ProcessInfo = unsafe { zeroed() };
     let mut environment = Vec::<u16>::new();
+    let pci_address_file = dir.join("guest-drm-pci-address");
     if let Some((sync_fd, opaque_modifier)) = graphics_profile {
         let overrides = [
             ("WSX_VENUS_WIN32_SYNC_FD", if sync_fd { "1" } else { "0" }),
             ("WSX_VENUS_DEVICE_IDENTITY", if sync_fd { "virtio" } else { "native" }),
             ("WSX_VENUS_OPAQUE_MODIFIER", if opaque_modifier { "1" } else { "0" }),
+            ("WSX_VENUS_GUEST_PCI_ADDRESS_FILE", if opaque_modifier {
+                pci_address_file.to_str().ok_or("Guest PCI address path is not valid Unicode")?
+            } else { "" }),
         ];
         let mut variables: Vec<_> = std::env::vars_os()
             .filter(|(key, _)| !overrides.iter().any(|(name, _)| key.to_string_lossy().eq_ignore_ascii_case(name)))

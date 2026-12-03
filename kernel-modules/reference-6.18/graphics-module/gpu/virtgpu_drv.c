@@ -29,6 +29,7 @@
 #include <linux/aperture.h>
 #include <linux/module.h>
 #include <linux/pci.h>
+#include <linux/platform_device.h>
 #include <linux/poll.h>
 #include <linux/vgaarb.h>
 #include <linux/wait.h>
@@ -99,6 +100,19 @@ static int virtio_gpu_probe(struct virtio_device *vdev)
 		ret = virtio_gpu_pci_quirk(dev);
 		if (ret)
 			goto err_free;
+	}
+
+	/*
+	 * Retain the software transport's DMA identity. Publish DRM class
+	 * nodes under the real PCI carrier so DRI3 and Vulkan can compare
+	 * their identities using the standard PCI bus contract.
+	 */
+	if (virtio_has_feature(vdev, WSX_OPAQUE_FEATURE) &&
+	    vdev->dev.parent->bus == &platform_bus_type &&
+	    !strcmp(to_platform_device(vdev->dev.parent)->name, "wsx-virtio-msg") &&
+	    vdev->dev.parent->parent && dev_is_pci(vdev->dev.parent->parent)) {
+		dev->primary->kdev->parent = vdev->dev.parent->parent;
+		dev->render->kdev->parent = vdev->dev.parent->parent;
 	}
 
 	dma_set_max_seg_size(dev->dev, dma_max_mapping_size(dev->dev) ?: UINT_MAX);

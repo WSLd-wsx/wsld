@@ -294,7 +294,9 @@ def prepare(root, profile, instance, previous=None, sharing_path='opaque-v1', mo
         raise
     access = run(['/usr/bin/python3', '-I', str(root / 'drm-access.py'),
                   '--instance', str(instance)])
+    drm_parent = (Path('/sys/class/drm') / Path(cards[0]).name / 'device').resolve(strict=True)
     return dict(prepared=True, instance=str(instance), device=device.name,
+                drm_pci_address=device.name if drm_parent == device.resolve(strict=True) else None,
                 access=json.loads(access.stdout), sharing_path=sharing_path, gpu_started=False)
 
 

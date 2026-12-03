@@ -1434,6 +1434,22 @@ fn start_inner(
         &serde_json::to_vec_pretty(&prepared).map_err(|e| e.to_string())?,
     )?;
 
+    if owner_rendering_path == OwnerRenderingPath::StockOpaque {
+        if let Some(address) = prepared["drm_pci_address"].as_str() {
+            let valid = address.len() == 12 && address.bytes().enumerate().all(|(i, byte)| {
+                match i {
+                    4 | 7 => byte == b':',
+                    10 => byte == b'.',
+                    _ => byte.is_ascii_hexdigit(),
+                }
+            });
+            if !valid || prepared["device"] != address {
+                return Err("Guest DRM PCI address differs from the prepared device".into());
+            }
+            write_new(&dir.join("guest-drm-pci-address"), address.as_bytes())?;
+        }
+    }
+
     let mut session_args = vec!["-d", reg, "-u", "root", "--cd", "/", "--exec"];
     session_args.extend(DISTRO_INIT_MOUNT);
     if audio_status["status"] == "ready" {
