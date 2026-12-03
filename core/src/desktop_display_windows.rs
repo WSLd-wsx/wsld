@@ -47,7 +47,11 @@ fn retry_stale_query<T>(mut attempt: impl FnMut() -> Result<T, String>) -> Resul
 fn retry_initial_display_query<T>(mut attempt: impl FnMut() -> Result<T, String>) -> Result<T, String> {
     for remaining in (0..3).rev() {
         match attempt() {
-            Err(error) if remaining > 0 && error.starts_with("Guest guest_operation_failed: Expecting value:") => {
+            Err(error)
+                if remaining > 0
+                    && (error.starts_with("Guest guest_operation_failed: Expecting value:")
+                        || error.starts_with("Guest guest_operation_failed: Invalid compositor instances: expected value at line ")) =>
+            {
                 // Query only: no display change has been requested yet.
                 std::thread::sleep(Duration::from_millis(250));
             }
