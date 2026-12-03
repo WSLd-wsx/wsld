@@ -68,6 +68,17 @@ class ModuleReuseTests(unittest.TestCase):
                 REUSE.recycle(self.root, self.previous, False)
             command.assert_not_called()
 
+    def test_retired_v2_owner_without_preparation_requires_no_descriptor(self):
+        self.previous['prepared'] = None
+        self.previous['profile']['guest_protocol_major'] = 2
+        instance, descriptor = REUSE.retired_owner(self.previous, allow_peers=True)
+        self.assertEqual(str(instance), IDENTITY)
+        with self.assertRaisesRegex(RuntimeError, 'Missing previous Guest preparation'):
+            REUSE.retired_owner(self.previous)
+        descriptor.write_text('{}')
+        with self.assertRaisesRegex(RuntimeError, 'descriptor has no preparation'):
+            REUSE.retired_owner(self.previous, allow_peers=True)
+
     def test_mismatched_owner_or_loaded_bytes_never_reuse(self):
         (self.owner / 'parameters/host_instance').write_text('22222222-2222-3333-4444-555555555555')
         with self.assertRaisesRegex(RuntimeError, 'parameters differ'):

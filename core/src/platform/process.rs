@@ -176,11 +176,11 @@ fn quoted(value: &str) -> String {
     out.push('"');
     out
 }
-pub fn spawn_graphics(exe: &Path, args: &[&str], dir: &Path, sync_fd: bool) -> Result<(Process, String), String> {
-    spawn_owned(exe, args, dir, "native.stdout", "native.stderr", sync_fd)
+pub fn spawn_graphics(exe: &Path, args: &[&str], dir: &Path, sync_fd: bool, opaque_modifier: bool) -> Result<(Process, String), String> {
+    spawn_owned(exe, args, dir, "native.stdout", "native.stderr", Some((sync_fd, opaque_modifier)))
 }
 pub fn spawn_session(exe: &Path, args: &[&str], dir: &Path) -> Result<(Process, String), String> {
-    spawn_owned(exe, args, dir, "session.stdout", "session.stderr", false)
+    spawn_owned(exe, args, dir, "session.stdout", "session.stderr", None)
 }
 fn spawn_owned(
     exe: &Path,
@@ -188,7 +188,7 @@ fn spawn_owned(
     dir: &Path,
     stdout: &str,
     stderr: &str,
-    sync_fd: bool,
+    graphics_profile: Option<(bool, bool)>,
 ) -> Result<(Process, String), String> {
     let exe_text = exe
         .to_str()
@@ -263,12 +263,16 @@ fn spawn_owned(
     startup.attributes = attributes.words.as_mut_ptr().cast();
     let mut info: ProcessInfo = unsafe { zeroed() };
     let mut environment = Vec::<u16>::new();
-    if sync_fd {
-        let name = "WSX_VENUS_WIN32_SYNC_FD";
+    if let Some((sync_fd, opaque_modifier)) = graphics_profile {
+        let overrides = [
+            ("WSX_VENUS_WIN32_SYNC_FD", if sync_fd { "1" } else { "0" }),
+            ("WSX_VENUS_DEVICE_IDENTITY", if sync_fd { "virtio" } else { "native" }),
+            ("WSX_VENUS_OPAQUE_MODIFIER", if opaque_modifier { "1" } else { "0" }),
+        ];
         let mut variables: Vec<_> = std::env::vars_os()
-            .filter(|(key, _)| !key.to_string_lossy().eq_ignore_ascii_case(name))
+            .filter(|(key, _)| !overrides.iter().any(|(name, _)| key.to_string_lossy().eq_ignore_ascii_case(name)))
             .collect();
-        variables.push((name.into(), "1".into()));
+        variables.extend(overrides.map(|(name, value)| (name.into(), value.into())));
         variables.sort_by_cached_key(|(key, _)| key.to_string_lossy().to_uppercase());
         for (key, value) in variables {
             environment.extend(key.encode_wide());
@@ -287,8 +291,8 @@ fn spawn_owned(
             null_mut(),
             null_mut(),
             1,
-            0x00080000 | 0x08000000 | 0x00000200 | if sync_fd { 0x00000400 } else { 0 },
-            if sync_fd { environment.as_mut_ptr().cast() } else { null_mut() },
+            0x00080000 | 0x08000000 | 0x00000200 | if graphics_profile.is_some() { 0x00000400 } else { 0 },
+            if graphics_profile.is_some() { environment.as_mut_ptr().cast() } else { null_mut() },
             directory.as_ptr(),
             &mut startup.startup,
             &mut info,

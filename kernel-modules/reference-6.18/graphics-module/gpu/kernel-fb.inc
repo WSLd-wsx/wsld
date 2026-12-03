@@ -34,8 +34,7 @@ int wsx_opaque_fb_ioctl(struct drm_device *dev, void *data, struct drm_file *fil
     if (!fb) { ret = -ENOMEM; goto put; }
     mode.width = c->width; mode.height = c->height; mode.pixel_format = q->format;
     mode.modifier[0] = DRM_FORMAT_MOD_INVALID;
-    /* No invented pitch or DRM modifier: the typed scanout uses the descriptor.
-     * Standard ADDFB2 remains unchanged and cannot create this framebuffer. */
+    /* The typed scanout gets its image layout from the verified descriptor. */
     ret = virtio_gpu_framebuffer_init(dev, fb, format, &mode, obj);
     if (ret) { kfree(fb); goto put; }
     fb->wsx_opaque = true;

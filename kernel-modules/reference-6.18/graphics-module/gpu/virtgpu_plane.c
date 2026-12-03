@@ -276,7 +276,7 @@ static void virtio_gpu_primary_plane_update(struct drm_plane *plane,
 	    plane->state->src_h != old_state->src_h ||
 	    plane->state->src_x != old_state->src_x ||
 	    plane->state->src_y != old_state->src_y ||
-	    output->needs_modeset || smp_load_acquire(&bo->wsx_opaque_valid)) {
+	    output->needs_modeset || to_virtio_gpu_framebuffer(plane->state->fb)->wsx_opaque) {
 		output->needs_modeset = false;
 		DRM_DEBUG("handle 0x%x, crtc %dx%d+%d+%d, src %dx%d+%d+%d\n",
 			  bo->hw_res_handle,
@@ -287,7 +287,7 @@ static void virtio_gpu_primary_plane_update(struct drm_plane *plane,
 			  plane->state->src_x >> 16,
 			  plane->state->src_y >> 16);
 
-		if (smp_load_acquire(&bo->wsx_opaque_valid)) {
+		if (to_virtio_gpu_framebuffer(plane->state->fb)->wsx_opaque) {
             int ret = wsx_opaque_scanout(vgdev, output->index, bo, plane->state->fb,
                 plane->state->src_w >> 16, plane->state->src_h >> 16,
                 plane->state->src_x >> 16, plane->state->src_y >> 16);
@@ -601,6 +601,14 @@ struct drm_plane *virtio_gpu_plane_init(struct virtio_gpu_device *vgdev,
 	struct drm_plane *plane;
 	const uint32_t *formats;
 	int nformats;
+	const u64 *modifiers = NULL;
+	static const u64 wsx_modifiers[] = {
+		WSX_OPAQUE_DRM_MODIFIER, DRM_FORMAT_MOD_LINEAR, DRM_FORMAT_MOD_INVALID,
+	};
+
+	if (type == DRM_PLANE_TYPE_PRIMARY &&
+	    wsx_opaque_modifier_negotiated(vgdev))
+		modifiers = wsx_modifiers;
 
 	if (type == DRM_PLANE_TYPE_CURSOR) {
 		formats = virtio_gpu_cursor_formats;
@@ -614,7 +622,7 @@ struct drm_plane *virtio_gpu_plane_init(struct virtio_gpu_device *vgdev,
 
 	plane = drmm_universal_plane_alloc(dev, struct drm_plane, dev,
 					   1 << index, &virtio_gpu_plane_funcs,
-					   formats, nformats, NULL, type, NULL);
+					   formats, nformats, modifiers, type, NULL);
 	if (IS_ERR(plane))
 		return plane;
 

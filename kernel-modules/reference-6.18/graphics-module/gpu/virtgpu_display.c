@@ -296,33 +296,87 @@ virtio_gpu_user_framebuffer_create(struct drm_device *dev,
 				   const struct drm_format_info *info,
 				   const struct drm_mode_fb_cmd2 *mode_cmd)
 {
-	struct drm_gem_object *obj = NULL;
-	struct virtio_gpu_framebuffer *virtio_gpu_fb;
+	struct virtio_gpu_device *vgdev = dev->dev_private;
+	struct drm_mode_fb_cmd2 implicit_mode;
+	const struct drm_mode_fb_cmd2 *mode = mode_cmd;
+	struct virtio_gpu_framebuffer *fb;
+	struct drm_gem_object *obj;
+	struct virtio_gpu_object *bo;
+	u32 native_format = 0;
+	bool opaque = false;
+	bool explicit_opaque = (mode_cmd->flags & DRM_MODE_FB_MODIFIERS) &&
+	                       mode_cmd->modifier[0] == WSX_OPAQUE_DRM_MODIFIER;
 	int ret;
 
-	if (mode_cmd->pixel_format != DRM_FORMAT_HOST_XRGB8888 &&
-	    mode_cmd->pixel_format != DRM_FORMAT_HOST_ARGB8888)
-		return ERR_PTR(-ENOENT);
-
-	/* lookup object associated with res handle */
 	obj = drm_gem_object_lookup(file_priv, mode_cmd->handles[0]);
 	if (!obj)
 		return ERR_PTR(-EINVAL);
 
-	virtio_gpu_fb = kzalloc(sizeof(*virtio_gpu_fb), GFP_KERNEL);
-	if (virtio_gpu_fb == NULL) {
-		drm_gem_object_put(obj);
-		return ERR_PTR(-ENOMEM);
+	/*
+	 * ADDFB2 without DRM_MODE_FB_MODIFIERS permits the device to
+	 * resolve the layout from its backing object. An explicit LINEAR
+	 * framebuffer always follows the standard pitch-based path.
+	 */
+	bo = gem_to_virtio_gpu_obj(obj);
+	if (explicit_opaque &&
+	    (info->num_planes != 1 || mode_cmd->offsets[0] ||
+	     (u64)mode_cmd->width * 4 != mode_cmd->pitches[0])) {
+		ret = -EINVAL;
+		goto put;
+	}
+	if ((explicit_opaque || !(mode_cmd->flags & DRM_MODE_FB_MODIFIERS)) &&
+	    wsx_opaque_modifier_negotiated(vgdev) &&
+	    bo->host3d_blob && (bo->blob_flags & VIRTGPU_BLOB_FLAG_USE_SHAREABLE) &&
+	    info->num_planes == 1 && !mode_cmd->offsets[0]) {
+		switch (mode_cmd->pixel_format) {
+		case DRM_FORMAT_XRGB8888:
+		case DRM_FORMAT_ARGB8888:
+			native_format = 44; /* VK_FORMAT_B8G8R8A8_UNORM */
+			break;
+		case DRM_FORMAT_XBGR8888:
+		case DRM_FORMAT_ABGR8888:
+			native_format = 37; /* VK_FORMAT_R8G8B8A8_UNORM */
+			break;
+		}
+
+		if (native_format) {
+			ret = wsx_opaque_describe_gem(dev, obj, mode_cmd->width,
+						      mode_cmd->height, native_format);
+			if (!ret) {
+				implicit_mode = *mode_cmd;
+				if (!explicit_opaque)
+					implicit_mode.modifier[0] = DRM_FORMAT_MOD_INVALID;
+				mode = &implicit_mode;
+				opaque = true;
+			} else if (explicit_opaque || ret != -EREMOTEIO) {
+				goto put;
+			}
+		}
 	}
 
-	ret = virtio_gpu_framebuffer_init(dev, virtio_gpu_fb, info, mode_cmd, obj);
-	if (ret) {
-		kfree(virtio_gpu_fb);
-		drm_gem_object_put(obj);
-		return ERR_PTR(ret);
+	if (explicit_opaque && !opaque) {
+		ret = -EINVAL;
+		goto put;
 	}
+	if (!opaque && mode_cmd->pixel_format != DRM_FORMAT_HOST_XRGB8888 &&
+	    mode_cmd->pixel_format != DRM_FORMAT_HOST_ARGB8888) {
+		ret = -ENOENT;
+		goto put;
+	}
+	fb = kzalloc(sizeof(*fb), GFP_KERNEL);
+	if (!fb) {
+		ret = -ENOMEM;
+		goto put;
+	}
+	fb->wsx_opaque = opaque;
+	ret = virtio_gpu_framebuffer_init(dev, fb, info, mode, obj);
+	if (!ret)
+		return &fb->base;
 
-	return &virtio_gpu_fb->base;
+	kfree(fb);
+put:
+	drm_gem_object_put(obj);
+	return ERR_PTR(ret);
 }
 
 static const struct drm_mode_config_funcs virtio_gpu_mode_funcs = {
@@ -351,7 +405,8 @@ int virtio_gpu_modeset_init(struct virtio_gpu_device *vgdev)
 	vgdev->ddev->mode_config.max_width = XRES_MAX;
 	vgdev->ddev->mode_config.max_height = YRES_MAX;
 
-	vgdev->ddev->mode_config.fb_modifiers_not_supported = true;
+	vgdev->ddev->mode_config.fb_modifiers_not_supported =
+		!wsx_opaque_modifier_negotiated(vgdev);
 
 	for (i = 0 ; i < vgdev->num_scanouts; ++i)
 		vgdev_output_init(vgdev, i);

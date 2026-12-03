@@ -471,9 +471,9 @@ fn adapter(dir: &Path, action: &str, args: &[&str]) -> Result<Value, String> {
         .map_err(|e| format!("Invalid Windows adapter response: {e}"))
 }
 
-fn launch_native(dir: &Path, exe: &Path, vm: &str, instance: &str, sync_fd: bool) -> Result<Value, String> {
+fn launch_native(dir: &Path, exe: &Path, vm: &str, instance: &str, sync_fd: bool, opaque_modifier: bool) -> Result<Value, String> {
     let vm = format!("{{{}}}", vm.trim_matches(['{', '}']));
-    let (child, created) = crate::platform::process::spawn_graphics(exe, &["--direct", &vm, instance], dir, sync_fd)?;
+    let (child, created) = crate::platform::process::spawn_graphics(exe, &["--direct", &vm, instance], dir, sync_fd, opaque_modifier)?;
     let receipt = json!({"pid":child.id(),"creation_filetime":created,"vm":vm,"instance":instance,"executable":exe,
         "log":if exe.parent() == Some(dir) { std::env::temp_dir() } else { dir.to_path_buf() }.join(format!("wsx-native-{instance}.log"))});
     write_new(
@@ -1161,10 +1161,33 @@ fn start_inner(
     let mut native_executable = dir.join("wsx-native-host.exe");
 
 
+    let stock_linear = linear_only_guest && linear_guest_verified && preflight["sharing_path"] == "linear-v1";
+    let win32_sync = opaque_observation["image_query"]["win32_binary_semaphore"] == true;
+    use crate::graphics::{GraphicsSupport, OwnerRenderingPath};
+    let optimal_supported = crate::graphics::optimal_attachment_support(&opaque_observation)
+        == GraphicsSupport::Supported;
+    let linear_supported = crate::graphics::linear_attachment_support(&opaque_observation)
+        == GraphicsSupport::Supported
+        && crate::graphics::opaque_acceptance_support(&opaque_observation, &json!("opaque-v1"))
+            == GraphicsSupport::Supported;
+    let kernel_opaque = preflight["opaque_modifier_abi"] == true;
+    let stock_direct = if stock_linear && win32_sync && (linear_supported || kernel_opaque && optimal_supported) {
+        if let Some(root) = product_root {
+            let directory = root.join("zero-copy");
+            if directory.try_exists().map_err(|e| format!("Inspect zero-copy bundle: {e}"))? {
+                let identity = crate::runtime_bundle::verify_packaged_identity(&directory)?;
+                identity.as_ref().filter(|i| i["mode"] == "zero-copy")
+                    .and_then(|i| i["native_capabilities"].as_array())
+                    .and_then(|caps| crate::graphics::select_stock_zero_copy(
+                        caps, kernel_opaque, optimal_supported, linear_supported,
+                    ))
+            } else { None }
+        } else { None }
+    } else { None };
     let owner_rendering_path = {
-        use crate::graphics::{GraphicsSupport, OwnerPathChoice, OwnerRenderingPath};
-        let actual_opaque = if linear_only_guest && preflight["sharing_path"] == "linear-v1" {
-            GraphicsSupport::Unsupported
+        use crate::graphics::OwnerPathChoice;
+        let actual_opaque = if stock_linear {
+            if stock_direct.is_some() { GraphicsSupport::Supported } else { GraphicsSupport::Unsupported }
         } else {
             crate::graphics::opaque_acceptance_support(&opaque_observation, &preflight["sharing_path"])
         };
@@ -1210,7 +1233,10 @@ fn start_inner(
                     return Err("Guest did not admit the selected staging path and kernel modules".into());
                 }
             }
-            let selected_path = OwnerRenderingPath::admit_preflight(&preflight["sharing_path"])?;
+            let selected_path = match stock_direct.filter(|_| chosen == OwnerPathChoice::ZeroCopy) {
+                Some(path) => path,
+                None => OwnerRenderingPath::admit_preflight(&preflight["sharing_path"])?,
+            };
             if selected_path.machine_path() != chosen { return Err("Guest sharing path differs from the selected graphics route".into()); }
             let selected_directory = product_root.join(mode);
             crate::runtime_bundle::verify_packaged_directory(&selected_directory, mode, major, minor, &guest_caps)?;
@@ -1232,6 +1258,10 @@ fn start_inner(
                 "guest_capabilities_verified":true,"kernel_crc_verified":true,
                 "opaque_detection_simulated":cfg!(feature = "simulate-opaque-unavailable"),
                 "actual_opaque_observation":format!("{actual_opaque:?}"),
+                "sharing_path":selected_path.guest_sharing_path(),
+                "presentation_contract":selected_path.as_str(),
+                "linear_attachment_observation":format!("{:?}", crate::graphics::linear_attachment_support(&opaque_observation)),
+                "optimal_attachment_observation":format!("{:?}", crate::graphics::optimal_attachment_support(&opaque_observation)),
                 "hardware_runtime_success_verified":false
             })).map_err(|e| e.to_string())?)?;
             selected_path
@@ -1346,8 +1376,8 @@ fn start_inner(
         crate::runtime_bundle::verify_packaged_identity(native_executable.parent().ok_or("Missing Native component directory")?)?
             .ok_or("Native component declaration disappeared before launch")?;
     }
-    let sync_fd = linear_only_guest && owner_rendering_path.as_str() == "staging-copy";
-    let mut native = launch_native(dir, &native_executable, field(&observed, "vm")?, field(&observed, "instance")?, sync_fd)?;
+    let sync_fd = stock_linear;
+    let mut native = launch_native(dir, &native_executable, field(&observed, "vm")?, field(&observed, "instance")?, sync_fd, owner_rendering_path == OwnerRenderingPath::StockOpaque)?;
     native["guest_protocol"] = profile["guest_protocol"].clone();
     if use_v2 { native["guest_protocol_major"] = json!(2); }
     let log = Path::new(field(&native, "log")?);
@@ -1547,6 +1577,7 @@ mod tests {
                 "Start-Sleep -Seconds 8",
             ],
             &dir,
+            false,
             false,
         )
         .unwrap();

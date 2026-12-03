@@ -202,7 +202,15 @@ def preflight(root, kernel, previous=None, distribution='wsx-omarchy', compatibi
     if not audit['symbol_crc_compatibility_admitted']:
         print(json.dumps(audit), file=sys.stderr)
         raise RuntimeError('Kernel symbol CRC admission failed')
-    return dict(kernel=audit, initialized=initialized, uid=uid,
+    opaque_modifier_abi = False
+    if sharing_path == 'linear-v1' and module_manifest_sha256 is not None:
+        modinfo = Path('/usr/sbin/modinfo')
+        if modinfo.is_file():
+            capability = subprocess.run(
+                [str(modinfo), '-F', 'wsx_opaque_modifier_abi', str(module_directory / 'virtio-gpu.ko')],
+                capture_output=True, text=True, timeout=5)
+            opaque_modifier_abi = capability.returncode == 0 and capability.stdout.strip() == '1'
+    return dict(kernel=audit, initialized=initialized, uid=uid, opaque_modifier_abi=opaque_modifier_abi,
                 manifests=components, sharing_path=sharing_path, existing_owner=False, modules=modules)
 
 

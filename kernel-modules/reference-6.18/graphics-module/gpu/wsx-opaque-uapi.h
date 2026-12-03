@@ -11,6 +11,9 @@
  * The explicit wire encoding is little endian; only the paired LE WSL driver
  * below copies these fixed-width layouts to/from the control queue. */
 #define WSX_OPAQUE_FEATURE 15
+#define WSX_IMPLICIT_SCANOUT_FEATURE 16
+/* Device-local experimental token, carried by the existing modifier ABI. */
+#define WSX_OPAQUE_DRM_MODIFIER 0xff57535800000001ULL
 #define WSX_OPAQUE_COMMAND 0x57535810u
 #define WSX_OPAQUE_RESPONSE 0x57535811u
 #define WSX_OPAQUE_MAGIC 0x4f585357u

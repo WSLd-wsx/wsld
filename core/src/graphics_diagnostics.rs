@@ -47,23 +47,34 @@ pub fn opaque_image_query_report(selected: &Value, query: &Value, receipt: &Valu
         || receipt["driver_matches"] != 1 || receipt["cleanup_completed"] != true {
         return Err("Opaque image query did not complete safely".into());
     }
-    let profiles=query["profiles"].as_array().filter(|v| v.len()==16).ok_or("Invalid opaque image profiles")?;
+    let profiles=query["profiles"].as_array().filter(|v| matches!(v.len(), 16 | 24)).ok_or("Invalid opaque image profiles")?;
+    let extended = profiles.len() == 24;
     let mut supported=0;
     let mut linear_bgra=false;
     let mut linear_rgba=false;
+    let mut attachment_profiles = Vec::new();
     let mut identities=std::collections::HashSet::new();
     for profile in profiles {
         let number=|key: &str| profile[key].as_u64().ok_or_else(|| format!("Invalid image profile {key}"));
         let key=(number("format")?,number("tiling")?,number("usage")?,number("flags")?);
         if ![37, 43, 44, 50].contains(&key.0) || ![0, 1].contains(&key.1)
-            || ![20, 23].contains(&key.2) || key.3 != 0 || !identities.insert(key) {
+            || !(matches!((key.2,key.3), (20,0) | (23,0)) || extended && key.2 == 0x80097 && (key.3 == 8 || key.1 == 0 && key.3 == 0x508)) || !identities.insert(key) {
             return Err("Unexpected or duplicate opaque image profile".into());
         }
         let status=profile["vk_result"].as_i64().ok_or("Invalid image query result")?;
         if ![0, -11].contains(&status) { return Err("Opaque image query returned an unexpected error".into()); }
         let features=number("external_features")?;
         let handles=number("compatible_handles")?;
-        if status == 0 && features & 6 == 6 && handles & 2 != 0 {
+        let shared = status == 0 && features & 6 == 6 && handles & 2 != 0;
+        if key.2 == 0x80097 {
+            attachment_profiles.push(json!({
+                "format":key.0,"tiling":key.1,"usage":key.2,"flags":key.3,
+                "vk_result":status,"native_import_export":shared,
+                "max_width":number("max_width")?,"max_height":number("max_height")?,
+                "sample_counts":number("sample_counts")?,
+            }));
+        }
+        if shared {
             supported+=1;
             // The validated Guest consumer uses XRGB/ARGB and XBGR/ABGR
             // through the BGRA8 and RGBA8 LINEAR image contracts.
@@ -73,8 +84,43 @@ pub fn opaque_image_query_report(selected: &Value, query: &Value, receipt: &Valu
             }
         }
     }
+    if !extended {
+        return Ok(json!({"opaque_image_query_completed":true,"supported_profiles":supported,
+            "linear_bgra8":linear_bgra,"linear_rgba8":linear_rgba,
+            "opaque_image_import_verified":false,"runtime_admitted":false,
+            "scope":"Driver image format capability query only; no image allocation, GPU work or Guest mapping"}));
+    }
+    let native_modifiers = query["native_drm_modifiers"].as_bool().ok_or("Missing native DRM modifier observation")?;
+    let native_profiles = query["native_linear_modifier_profiles"].as_array()
+        .filter(|profiles| profiles.len() == if native_modifiers { 4 } else { 0 })
+        .ok_or("Invalid native LINEAR modifier profile count")?;
+    let mut native_formats = std::collections::HashSet::new();
+    let mut native_linear_attachment_profiles = Vec::new();
+    for profile in native_profiles {
+        let format = profile["format"].as_u64().ok_or("Missing native modifier format")?;
+        if ![37, 43, 44, 50].contains(&format) || !native_formats.insert(format)
+            || profile["modifier"] != 0 || profile["usage"] != 0x80097 || profile["flags"] != 8 {
+            return Err("Unexpected native LINEAR modifier profile".into());
+        }
+        let status = profile["vk_result"].as_i64().ok_or("Missing native modifier result")?;
+        if ![0, -11].contains(&status) { return Err("Unexpected native modifier result".into()); }
+        let features = profile["external_features"].as_u64().ok_or("Missing native modifier external features")?;
+        let handles = profile["compatible_handles"].as_u64().ok_or("Missing native modifier handle types")?;
+        native_linear_attachment_profiles.push(json!({
+            "format":format,"tiling":1,"usage":0x80097,"flags":8,"vk_result":status,
+            "native_import_export":status == 0 && features & 6 == 6 && handles & 2 != 0,
+        }));
+    }
+    let semaphore = &query["binary_semaphore"];
+    let win32_binary_semaphore = semaphore["handle_type"] == 2
+        && semaphore["features"].as_u64().is_some_and(|flags| flags & 3 == 3)
+        && semaphore["compatible_handles"].as_u64().is_some_and(|flags| flags & 2 != 0);
     Ok(json!({"opaque_image_query_completed":true,"supported_profiles":supported,
         "linear_bgra8":linear_bgra,"linear_rgba8":linear_rgba,
+        "win32_binary_semaphore":win32_binary_semaphore,
+        "attachment_profiles":attachment_profiles,
+        "native_drm_modifiers":native_modifiers,
+        "native_linear_modifier_profiles":native_linear_attachment_profiles,
         "opaque_image_import_verified":false,"runtime_admitted":false,
         "scope":"Driver image format capability query only; no image allocation, GPU work or Guest mapping"}))
 }
@@ -271,14 +317,18 @@ mod tests {
             "driver_uuid":"03030303030303030303030303030303","vendor_id":4318,"device_id":8712,
             "pass":true,"phase":"external_image_capabilities","driver_matches":1,"cleanup_completed":true});
         let mut profiles = Vec::new();
-        for format in [37, 43, 44, 50] { for tiling in [0, 1] { for usage in [20, 23] {
-            profiles.push(json!({"format":format,"tiling":tiling,"usage":usage,"flags":0,
-                "vk_result":0,"external_features":6,"compatible_handles":2}));
+        for format in [37, 43, 44, 50] { for tiling in [0, 1] { for (usage,flags) in [(20,0),(23,0),(0x80097,8)] {
+            let flags = if tiling == 0 && usage == 0x80097 { 0x508 } else { flags };
+            profiles.push(json!({"format":format,"tiling":tiling,"usage":usage,"flags":flags,
+                "vk_result":0,"external_features":6,"compatible_handles":2,
+                "max_width":4096,"max_height":4096,"sample_counts":1}));
         } } }
         let mut query=json!({"image_capability_query":true,"query_completed":true,"handle_type":2,
-            "images_created":0,"gpu_submissions":0,"profiles":profiles});
+            "images_created":0,"gpu_submissions":0,"profiles":profiles,
+            "native_drm_modifiers":false,"native_linear_modifier_profiles":[]});
         let report=opaque_image_query_report(&selected,&query,&receipt).unwrap();
-        assert_eq!(report["supported_profiles"],16);
+        assert_eq!(report["supported_profiles"],24);
+        assert_eq!(report["attachment_profiles"].as_array().unwrap().len(),8);
         assert_eq!(report["opaque_image_import_verified"],false);
         let mut invalid = query.clone();
         invalid["profiles"][0]["format"] = json!(999);

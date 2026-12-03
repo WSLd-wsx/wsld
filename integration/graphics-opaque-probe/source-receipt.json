@@ -6,7 +6,7 @@
   "files": {
     "adapter-policy.h": "6c8550cce6fdcf93cb70d392afc1fa56e1de69a967a140f199e6e6806cb514b5",
     "buffer-plan.h": "7aaaea324c66d70a2a92cb68af86583cac5b1c387f68d7fb3f2e1820bc75223d",
-    "check-buffer.c": "17758fd7344f2d32a17f6b1703027134e1d03df7416d4c5ede693479a4e40c16",
+    "check-buffer.c": "cec29a11c01d9ab656b13fabed5789b7b8a5c9db50da8dec73975fbcecf292d4",
     "memory-type-policy.h": "58a12266b221128be7fbaeaeafd276a480e3943793ab293d8400652ab252fa3b",
     "object-type.h": "0465546aff9995f608e9b545a15410841bb9dbb3d61c9c51a600b1e2fd00addc",
     "venus-protocol/vk_platform.h": "2fa47dd60cd94eb6fd8d7615953878f5664eb57fdff3b1b9b856c1d8f1496737",
@@ -25,10 +25,12 @@
     "venus-protocol/vulkan.h": "20c7e1ac42fe62b3ed526612c52ddfc21e2265f5c69ca9a5e9dd182cc4c8625b",
     "venus-protocol/vulkan_core.h": "c0f0fe98afae95de1377e13649542912d71ca8817ef21dd0a44778f6fe7a1615",
     "venus-protocol/vulkan_win32.h": "256a5fb80fe43611f7218a63d8a1fc4d84e51d9e6b250f7254cae235d7c8d4a5",
-    "image-capabilities.h": "fa33bb4ff862ec0fd3106e8d88ee71514fa7f9bdaa4b8a9d4854ba363d9c28af"
+    "image-capabilities.h": "8948d9adb082328f17300f83209e23fa0b31b3a55e9e6c6c5c9e5278446a4a31"
   },
   "local_modifications": [
     "Allow driver ID 0 for LUID-selected diagnostics; the caller must match the returned device and driver UUIDs before using the result.",
-    "Port the previously validated read-only image capability query; it creates no image and submits no GPU work."
+    "Port the previously validated read-only image capability query; it creates no image and submits no GPU work.",
+    "Query mutable color formats with the attachment usages observed on stock Zink.",
+    "Record native DRM modifier availability separately from Win32 external image sharing."
   ]
 }

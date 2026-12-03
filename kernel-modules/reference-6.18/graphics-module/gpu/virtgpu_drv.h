@@ -553,4 +553,12 @@ int virtio_gpu_wsx_query(struct virtio_device *vdev, bool submit);
 
 int wsx_opaque_fb_ioctl(struct drm_device *, void *, struct drm_file *);
 int wsx_opaque_exchange(struct virtio_gpu_device *, const struct wsx_opaque_request *, struct wsx_opaque_reply *, struct drm_gem_object *);
+static inline bool wsx_opaque_modifier_negotiated(struct virtio_gpu_device *vgdev)
+{
+	return virtio_has_feature(vgdev->vdev, WSX_OPAQUE_FEATURE) &&
+	       virtio_has_feature(vgdev->vdev, WSX_IMPLICIT_SCANOUT_FEATURE);
+}
+
+int wsx_opaque_describe_gem(struct drm_device *dev, struct drm_gem_object *obj,
+                            u32 width, u32 height, u32 format);
 int wsx_opaque_scanout(struct virtio_gpu_device *, unsigned, struct virtio_gpu_object *, struct drm_framebuffer *, unsigned, unsigned, unsigned, unsigned);

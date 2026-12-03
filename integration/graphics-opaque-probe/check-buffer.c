@@ -163,13 +163,16 @@ static int check(uint32_t vendor, uint32_t device_id, uint32_t expected_driver_i
    result = EnumerateDeviceExtensionProperties(physical,NULL,&count,extensions);
    if (result != VK_SUCCESS || count > 512) goto done;
    int supported = 0;
-   for (uint32_t i = 0; i < count; i++)
+   int native_modifiers = 0;
+   for (uint32_t i = 0; i < count; i++) {
       if (!strcmp(extensions[i].extensionName,VK_KHR_EXTERNAL_MEMORY_WIN32_EXTENSION_NAME)) supported = 1;
+      if (!strcmp(extensions[i].extensionName,VK_EXT_IMAGE_DRM_FORMAT_MODIFIER_EXTENSION_NAME)) native_modifiers = 1;
+   }
    result = VK_ERROR_EXTENSION_NOT_PRESENT;
    if (!supported) goto done;
    if (query_images) {
       phase = "external_image_capabilities";
-      passed = wsx_image_capabilities(get,instance,physical);
+      passed = wsx_image_capabilities(get,instance,physical,native_modifiers);
       result = passed ? VK_SUCCESS : VK_ERROR_INITIALIZATION_FAILED;
       goto done;
    }

@@ -171,6 +171,7 @@ static unsigned int features[] = {
 	VIRTIO_GPU_F_RESOURCE_BLOB,
 	VIRTIO_GPU_F_CONTEXT_INIT,
 	WSX_OPAQUE_FEATURE,
+	WSX_IMPLICIT_SCANOUT_FEATURE,
 };
 static struct virtio_driver virtio_gpu_driver = {
 	.feature_table = features,
@@ -223,6 +224,7 @@ module_exit(virtio_gpu_driver_exit);
 
 MODULE_DEVICE_TABLE(virtio, id_table);
 MODULE_DESCRIPTION("Virtio GPU driver");
+MODULE_INFO(wsx_opaque_modifier_abi, "1");
 MODULE_LICENSE("GPL and additional rights");
 MODULE_AUTHOR("Dave Airlie <airlied@redhat.com>");
 MODULE_AUTHOR("Gerd Hoffmann <kraxel@redhat.com>");

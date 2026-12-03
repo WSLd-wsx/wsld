@@ -78,7 +78,10 @@ def retired_owner(previous, allow_peers=False):
     if not instance.int:
         raise ValueError('Invalid previous owner identity')
     prepared = previous['prepared']
-    if prepared['instance'] != str(instance):
+    if prepared is None:
+        if not allow_peers or previous['profile'].get('guest_protocol_major') != 2:
+            raise RuntimeError('Missing previous Guest preparation receipt')
+    elif prepared['instance'] != str(instance):
         raise RuntimeError('Previous native/Guest receipt mismatch')
     # Require absence through actual VMBus ancestry, not just a cached PCI name.
     for device in (SYS / 'bus/pci/devices').iterdir():
@@ -105,6 +108,8 @@ def retired_owner(previous, allow_peers=False):
     for descriptor in (RUN / 'wsx').glob('*.json'):
         if descriptor != allowed:
             raise RuntimeError('Foreign Guest descriptor must not be changed')
+        if prepared is None:
+            raise RuntimeError('Retained Guest descriptor has no preparation receipt')
         st = descriptor.lstat()
         if not stat.S_ISREG(st.st_mode) or st.st_uid != 0 or st.st_mode & 0o022:
             raise RuntimeError('Untrusted previous Guest descriptor')

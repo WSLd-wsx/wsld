@@ -106,6 +106,46 @@ pub fn opaque_acceptance_support(observation: &serde_json::Value, guest_path: &s
     }
 }
 
+/// Check linear external images with the mutable attachment usage required by
+/// the stock compositor. The query is scoped to the selected adapter.
+pub fn linear_attachment_support(observation: &serde_json::Value) -> GraphicsSupport {
+    let report = &observation["image_query"];
+    if report["opaque_image_query_completed"] != true {
+        return GraphicsSupport::Unknown;
+    }
+    let profiles = match report["native_drm_modifiers"].as_bool() {
+        Some(true) => &report["native_linear_modifier_profiles"],
+        Some(false) => &report["attachment_profiles"],
+        None => return GraphicsSupport::Unknown,
+    };
+    attachment_profile_support(profiles, 1)
+}
+
+/// Check the native OPTIMAL payload used by a negotiated opaque Guest.
+pub fn optimal_attachment_support(observation: &serde_json::Value) -> GraphicsSupport {
+    let report = &observation["image_query"];
+    if observation["buffer"]["opaque_buffer_import_verified"] != true
+        || report["opaque_image_query_completed"] != true {
+        return GraphicsSupport::Unknown;
+    }
+    attachment_profile_support(&report["attachment_profiles"], 0)
+}
+
+fn attachment_profile_support(profiles: &serde_json::Value, tiling: u32) -> GraphicsSupport {
+    let Some(profiles) = profiles.as_array() else {
+        return GraphicsSupport::Unknown;
+    };
+    let profile = |format| profiles.iter().find(|profile| {
+        profile["format"] == format && profile["tiling"] == tiling
+            && profile["usage"] == 0x80097 && profile["flags"] == if tiling == 0 { 0x508 } else { 8 }
+    }).and_then(|profile| profile["native_import_export"].as_bool());
+    match (profile(44), profile(37)) {
+        (Some(true), Some(true)) => GraphicsSupport::Supported,
+        (Some(_), Some(_)) => GraphicsSupport::Unsupported,
+        _ => GraphicsSupport::Unknown,
+    }
+}
+
 /// Select before Owner creation from verified observations and admission checks.
 /// Mixed paths are reserved for explicitly authorized diagnostic tests.
 pub fn select_owner_path(
@@ -146,11 +186,13 @@ pub fn ensure_machine_path_compatible(
     }
 }
 
-/// The current paired runtime supports opaque sharing only.
+/// Owner paths report the presentation contract separately from Guest startup.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum OwnerRenderingPath {
     Opaque,
     Staging,
+    LinearDirect,
+    StockOpaque,
 }
 
 impl OwnerRenderingPath {
@@ -164,14 +206,31 @@ impl OwnerRenderingPath {
         }
     }
     pub fn machine_path(self) -> OwnerPathChoice {
-        match self { Self::Opaque => OwnerPathChoice::ZeroCopy, Self::Staging => OwnerPathChoice::StagingCopy }
+        match self { Self::Opaque | Self::LinearDirect | Self::StockOpaque => OwnerPathChoice::ZeroCopy, Self::Staging => OwnerPathChoice::StagingCopy }
     }
     pub fn as_str(self) -> &'static str {
-        match self { Self::Opaque => "opaque-v1", Self::Staging => "staging-copy" }
+        match self { Self::Opaque | Self::StockOpaque => "opaque-v1", Self::LinearDirect => "linear-zero-copy", Self::Staging => "staging-copy" }
     }
     /// Guest sharing and Windows transport are independently negotiated.
     pub fn guest_sharing_path(self) -> &'static str {
-        match self { Self::Opaque => "opaque-v1", Self::Staging => "linear-v1" }
+        match self { Self::Opaque => "opaque-v1", Self::Staging | Self::LinearDirect | Self::StockOpaque => "linear-v1" }
+    }
+}
+
+/// Route stock graphics only through capabilities declared by the checked pair.
+pub(crate) fn select_stock_zero_copy(
+    capabilities: &[serde_json::Value], kernel_opaque: bool, optimal: bool, linear: bool,
+) -> Option<OwnerRenderingPath> {
+    let has = |name: &str| capabilities.iter().any(|capability| capability == name);
+    if !has("win32-sync-fd-bridge-v1") {
+        return None;
+    }
+    if kernel_opaque && optimal && has("stock-opaque-modifier-v1") {
+        Some(OwnerRenderingPath::StockOpaque)
+    } else if linear {
+        Some(OwnerRenderingPath::LinearDirect)
+    } else {
+        None
     }
 }
 
@@ -345,6 +404,63 @@ mod tests {
         assert_eq!(select(S::Supported, S::Unknown, false, false, M::Only(P::StagingCopy), true), Ok(P::ZeroCopy));
     }
     #[test]
+    fn stock_graphics_falls_back_when_any_opaque_capability_is_missing() {
+        use super::{select_stock_zero_copy as select, OwnerRenderingPath as Path};
+        use serde_json::json;
+        let complete = [json!("win32-sync-fd-bridge-v1"), json!("stock-opaque-modifier-v1")];
+        assert_eq!(select(&complete, true, true, true), Some(Path::StockOpaque));
+        assert_eq!(select(&complete, false, true, true), Some(Path::LinearDirect));
+        assert_eq!(select(&complete, true, false, false), None);
+        assert_eq!(select(&complete[..1], true, true, true), Some(Path::LinearDirect));
+        assert_eq!(select(&[], true, true, true), None);
+    }
+
+    #[test]
+    fn optimal_attachment_requires_verified_opaque_import_and_matching_formats() {
+        use super::{optimal_attachment_support, GraphicsSupport};
+        let mut observed = serde_json::json!({
+            "buffer":{"opaque_buffer_import_verified":true},
+            "image_query":{
+                "opaque_image_query_completed":true,
+                "attachment_profiles":[
+                    {"format":44,"tiling":0,"usage":0x80097,"flags":0x508,"native_import_export":true},
+                    {"format":37,"tiling":0,"usage":0x80097,"flags":0x508,"native_import_export":true}
+                ]
+            }
+        });
+        assert_eq!(optimal_attachment_support(&observed), GraphicsSupport::Supported);
+        observed["image_query"]["attachment_profiles"][0]["native_import_export"] = false.into();
+        assert_eq!(optimal_attachment_support(&observed), GraphicsSupport::Unsupported);
+        observed["buffer"]["opaque_buffer_import_verified"] = false.into();
+        assert_eq!(optimal_attachment_support(&observed), GraphicsSupport::Unknown);
+    }
+
+    #[test]
+    fn linear_attachment_admission_uses_the_full_scanout_profile() {
+        use super::{linear_attachment_support, GraphicsSupport};
+        let mut observed = serde_json::json!({"image_query":{
+            "opaque_image_query_completed":true,"linear_bgra8":true,"linear_rgba8":true,
+            "native_drm_modifiers":false,
+            "attachment_profiles":[
+                {"format":44,"tiling":1,"usage":0x80097,"flags":8,"native_import_export":false},
+                {"format":37,"tiling":1,"usage":0x80097,"flags":8,"native_import_export":true},
+                {"format":44,"tiling":0,"usage":0x80097,"flags":0x508,"native_import_export":true}
+            ]
+        }});
+        assert_eq!(linear_attachment_support(&observed), GraphicsSupport::Unsupported);
+        observed["image_query"]["attachment_profiles"][0]["native_import_export"] = true.into();
+        assert_eq!(linear_attachment_support(&observed), GraphicsSupport::Supported);
+        observed["image_query"]["attachment_profiles"][0]["flags"] = 0.into();
+        assert_eq!(linear_attachment_support(&observed), GraphicsSupport::Unknown);
+        observed["image_query"]["native_drm_modifiers"] = true.into();
+        observed["image_query"]["native_linear_modifier_profiles"] = serde_json::json!([
+            {"format":44,"tiling":1,"usage":0x80097,"flags":8,"native_import_export":true},
+            {"format":37,"tiling":1,"usage":0x80097,"flags":8,"native_import_export":true}
+        ]);
+        assert_eq!(linear_attachment_support(&observed), GraphicsSupport::Supported);
+    }
+
+    #[test]
     fn opaque_acceptance_never_treats_missing_observations_as_unsupported() {
         use super::{opaque_acceptance_support as support, GraphicsSupport as S};
         use serde_json::json;
@@ -382,6 +498,9 @@ mod tests {
         use serde_json::json;
         assert_eq!(OwnerRenderingPath::admit_preflight(&json!("opaque-v1")).unwrap().as_str(), "opaque-v1");
         assert_eq!(OwnerRenderingPath::Opaque.guest_sharing_path(), "opaque-v1");
+        assert_eq!(OwnerRenderingPath::StockOpaque.guest_sharing_path(), "linear-v1");
+        assert_eq!(OwnerRenderingPath::StockOpaque.as_str(), "opaque-v1");
+        assert_eq!(OwnerRenderingPath::StockOpaque.machine_path(), super::OwnerPathChoice::ZeroCopy);
 
         assert_eq!(OwnerRenderingPath::admit_preflight(&json!("linear-v1")).unwrap().as_str(), "staging-copy");
 
