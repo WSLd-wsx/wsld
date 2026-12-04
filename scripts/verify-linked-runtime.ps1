@@ -1,6 +1,7 @@
 param([Parameter(Mandatory=$true)][string]$RuntimePackage,
       [Parameter(Mandatory=$true)][string]$RuntimeCatalog,
-      [Parameter(Mandatory=$true)][string]$GuestAdapterCatalog)
+      [Parameter(Mandatory=$true)][string]$GuestAdapterCatalog,
+      [ValidateSet('Community', 'Store')][string]$HostEdition = 'Community')
 $ErrorActionPreference = 'Stop'
 function Verify-Files([string]$Directory, $Files, [string[]]$Names) {
     $actualNames = @($Files.PSObject.Properties.Name | Sort-Object)
@@ -35,6 +36,12 @@ foreach ($entry in $runtime.bundles) {
     if ($manifest.schema_version -ne 1 -or $manifest.kind -cne 'wsx-native-runtime' -or $manifest.mode -cne $mode -or
         $manifest.peer -cne 'linaro-virtio-msg' -or 'guest-bootstrap-v2' -cnotin $manifest.native_capabilities) { throw 'Invalid Native runtime declaration' }
     Verify-Files $dir $manifest.files @('wsx-native-host.exe','wsx-input-host.exe','libvirglrenderer-1.dll','libepoxy-0.dll')
+    # Inspect the verified executable bytes. A manifest claim cannot change its build edition.
+    $hostImage = [IO.File]::ReadAllBytes((Join-Path $dir 'wsx-native-host.exe'))
+    $storeHost = [Text.Encoding]::ASCII.GetString($hostImage).Contains('WSX_HOST_EDITION_STORE_V1')
+    if ($storeHost -ne ($HostEdition -ceq 'Store')) {
+        throw "$mode Native Host does not match the $HostEdition build edition"
+    }
 }
 $adapters = Get-Content -LiteralPath $GuestAdapterCatalog -Raw | ConvertFrom-Json
 if ($adapters.schema_version -ne 1 -or @($adapters.adapters).Count -notin @(2,3)) { throw 'Invalid Guest adapter catalog' }
