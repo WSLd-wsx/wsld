@@ -44,21 +44,24 @@ fn retry_stale_query<T>(mut attempt: impl FnMut() -> Result<T, String>) -> Resul
     unreachable!()
 }
 
-fn retry_initial_display_query<T>(mut attempt: impl FnMut() -> Result<T, String>) -> Result<T, String> {
-    for remaining in (0..3).rev() {
+fn retry_initial_display_query<T>(
+    mut attempt: impl FnMut() -> Result<T, String>,
+) -> Result<T, String> {
+    let deadline = Instant::now() + Duration::from_secs(8);
+    let interval = Duration::from_millis(250);
+    loop {
         match attempt() {
             Err(error)
-                if remaining > 0
+                if deadline.saturating_duration_since(Instant::now()) > interval
                     && (error.starts_with("Guest guest_operation_failed: Expecting value:")
                         || error.starts_with("Guest guest_operation_failed: Invalid compositor instances: expected value at line ")) =>
             {
-                // Query only: no display change has been requested yet.
-                std::thread::sleep(Duration::from_millis(250));
+                // The first frame can arrive before the compositor instance list is ready.
+                std::thread::sleep(interval);
             }
             result => return result,
         }
     }
-    unreachable!()
 }
 
 pub(super) fn fit(reg: &str, native: &Value, dir: &Path) -> Result<Value, String> {
@@ -136,6 +139,21 @@ fn fit_once(reg: &str, native: &Value, dir: &Path) -> Result<Value, String> {
 #[cfg(test)]
 mod retry_tests {
     use super::*;
+    #[test]
+    fn native_compositor_list_can_be_unready_after_three_queries() {
+        let mut calls = 0;
+        let result = retry_initial_display_query(|| {
+            calls += 1;
+            if calls <= 3 {
+                Err("Guest guest_operation_failed: Invalid compositor instances: expected value at line 2 column 1".into())
+            } else {
+                Ok(42)
+            }
+        });
+        assert_eq!(result, Ok(42));
+        assert_eq!(calls, 4);
+    }
+
     #[test]
     fn only_initial_json_query_failure_is_retried() {
         let mut calls=0;
