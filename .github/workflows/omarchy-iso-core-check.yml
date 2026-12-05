@@ -12,6 +12,10 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
           persist-credentials: false
-      - uses: ilammy/msvc-dev-cmd@v1
       - run: rustup toolchain install 1.95.0 --profile minimal --no-self-update
-      - run: cargo test --locked -p wsx-core --target x86_64-pc-windows-msvc
+      - name: Build and test with MSVC
+        shell: cmd
+        run: |
+          call "%ProgramFiles%\Microsoft Visual Studio\2022\Enterprise\VC\Auxiliary\Build\vcvars64.bat"
+          if errorlevel 1 exit /b 1
+          cargo test --locked -p wsx-core --target x86_64-pc-windows-msvc
