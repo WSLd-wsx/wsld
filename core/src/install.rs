@@ -234,6 +234,20 @@ mod tests {
     }
 
     #[test]
+    fn official_omarchy_run_id_admits_only_xz() {
+        let mut release = manifest();
+        let tag = "WSX-Omarchy-4.5.0-47480989960";
+        release["image_version"] = "4.5.0-47480989960".into();
+        release["upstream_release"] = "4.5.0".into();
+        release["upstream_image_sha256"] = "b".repeat(64).into();
+        release["archive_format"] = "tar.xz".into();
+        release["asset_name"] = format!("{tag}-x86_64.rootfs.tar.xz").into();
+        assert!(admit_manifest(tag, Channel::PreRelease, &release).is_ok());
+        release["archive_format"] = "tar.zst".into();
+        assert!(admit_manifest(tag, Channel::PreRelease, &release).is_err());
+    }
+
+    #[test]
     fn stable_and_experimental_compatibility_are_distinct() {
         let tag = "WSX-omarchy-4.0.6-r11";
         let mut m = manifest();
