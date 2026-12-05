@@ -366,7 +366,7 @@ fn cleanup_releases(parent: &Path, now: u64) -> Result<usize, String> {
         let Some(version) = request.version else {
             continue;
         };
-        let Ok(order) = crate::catalog::order(&version) else {
+        let Ok(order) = crate::catalog::order_for(&request.distribution, &version) else {
             continue;
         };
         // CachyOS latest-version ordering has not been established. Retain it.
@@ -416,39 +416,8 @@ fn cleanup_releases(parent: &Path, now: u64) -> Result<usize, String> {
         let Some(assets) = marker["assets"].as_object() else {
             continue;
         };
-        let archive = format!("{tag}-x86_64.rootfs.tar.zst");
-        let required: BTreeSet<String> = [
-            "manifest.json",
-            "SHA256SUMS",
-            "sources.json",
-            "validation.json",
-            &archive,
-        ]
-        .into_iter()
-        .map(str::to_owned)
-        .collect();
         let names: BTreeSet<String> = assets.keys().cloned().collect();
-        let mut schema1 = required.clone();
-        schema1.extend(
-            [
-                "component-sources.tar",
-                "component-materials.json",
-                "component-source.json",
-            ]
-            .into_iter()
-            .map(str::to_owned),
-        );
-        let mut schema2 = required.clone();
-        schema2.extend(
-            [
-                "image-recipe.tar.gz",
-                "graphics-sources.json",
-                "component-source.json",
-            ]
-            .into_iter()
-            .map(str::to_owned),
-        );
-        if names != required && names != schema1 && names != schema2 {
+        if !crate::candidate::payload_names_match(&tag, &names) {
             continue;
         }
         let mut allowed = names;
