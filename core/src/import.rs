@@ -23,12 +23,17 @@ fn import_tar_guard_allows_read_but_prevents_cleanup() {
 
 pub fn candidate_test(tag: &str, max_tar_bytes: u64) -> Result<Value, String> {
     let canonical = crate::candidate::canonical_tag(tag)?;
-    import_image(&canonical, Some(max_tar_bytes), None, None, None)
+    import_image(&canonical, Some(max_tar_bytes), None, None, None, None)
 }
 
 #[cfg(windows)]
-pub(crate) fn release_image(tag: &str, channel: crate::release::Channel, cache: &std::path::Path) -> Result<Value, String> {
-    import_image(tag, None, Some(channel), Some(cache), None)
+pub(crate) fn release_image(
+    tag: &str,
+    channel: crate::release::Channel,
+    cache: &std::path::Path,
+    expected_manifest: &Value,
+) -> Result<Value, String> {
+    import_image(tag, None, Some(channel), Some(cache), None, Some(expected_manifest))
 }
 
 #[cfg(windows)]
@@ -146,7 +151,8 @@ pub fn local_ubuntu_image(tag: &str, directory: &std::path::Path, manifest_sha25
     {
         return Err("Expected an exact Ubuntu tag and lowercase manifest SHA-256".into());
     }
-    import_image(tag, None, None, Some(directory), Some(manifest_sha256))
+    let tag = crate::candidate::canonical_tag(tag)?;
+    import_image(&tag, None, None, Some(directory), Some(manifest_sha256), None)
 }
 
 fn import_image(
@@ -155,6 +161,7 @@ fn import_image(
     channel: Option<crate::release::Channel>,
     acquired_cache: Option<&std::path::Path>,
     local_pin: Option<&str>,
+    expected_manifest: Option<&Value>,
 ) -> Result<Value, String> {
     let request = crate::catalog::Request::parse(tag)?;
     if (channel.is_none() && local_pin.is_none() && request.distribution != "WSX-omarchy") || request.version.is_none() {
@@ -162,7 +169,7 @@ fn import_image(
     }
     #[cfg(not(windows))]
     {
-        let _ = (explicit_tar_limit, acquired_cache, local_pin);
+        let _ = (explicit_tar_limit, acquired_cache, local_pin, expected_manifest);
         Err("Candidate import requires Windows WSL 2".into())
     }
     #[cfg(windows)]
@@ -202,12 +209,10 @@ fn import_image(
         };
         crate::candidate::reject_reparse(&cache)?;
         let manifest = crate::catalog::verify_candidate_image(&cache)?;
-        if format!(
-            "{}-{}",
-            manifest["distribution_id"].as_str().unwrap_or(""),
-            manifest["image_version"].as_str().unwrap_or("")
-        ) != tag
-        {
+        if expected_manifest.is_some_and(|expected| expected != &manifest) {
+            return Err("Release cache changed before import; retry installation".into());
+        }
+        if crate::catalog::manifest_tag(&manifest)? != tag {
             return Err("Candidate manifest does not match requested tag".into());
         }
         if manifest["guest_interface_abi"] != 1 {

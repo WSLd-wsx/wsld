@@ -67,7 +67,16 @@ pub(crate) fn order_for(distro: &str, value: &str) -> Result<[u64; 4], String> {
     if distro != "WSX-ubuntu" {
         return order(value);
     }
-    let (base, revision) = value.split_once("-r").ok_or("Expected Ubuntu VERSION-rREVISION")?;
+    let (base, revision) = match value.split_once("-r") {
+        Some((base, revision)) => {
+            let revision = numeric(revision)?;
+            if revision == 0 {
+                return Err("Revision must be positive".into());
+            }
+            (base, revision)
+        }
+        None => (value, 0),
+    };
     let [year, month, point]: [&str; 3] = base.split('.').collect::<Vec<_>>().try_into()
         .map_err(|_| "Expected Ubuntu YY.MM.POINT")?;
     let month = match month {
@@ -75,12 +84,28 @@ pub(crate) fn order_for(distro: &str, value: &str) -> Result<[u64; 4], String> {
         "10" => 10,
         _ => return Err("Expected Ubuntu release month 04 or 10".into()),
     };
-    let revision = numeric(revision)?;
-    if year.len() != 2 || revision == 0 {
-        return Err("Invalid Ubuntu release year or revision".into());
+    if year.len() != 2 {
+        return Err("Invalid Ubuntu release year".into());
     }
     Ok([numeric(year)?, month, numeric(point)?, revision])
 }
+pub(crate) fn rolling_ubuntu(distribution: &str, version: &str) -> bool {
+    distribution == "WSX-ubuntu" && !version.contains("-r")
+}
+
+pub(crate) fn image_tag(distribution: &str, version: &str) -> String {
+    let prefix = if rolling_ubuntu(distribution, version) {
+        "WSX-Ubuntu"
+    } else {
+        distribution
+    };
+    format!("{prefix}-{version}")
+}
+
+pub(crate) fn manifest_tag(manifest: &Value) -> Result<String, String> {
+    Ok(image_tag(field(manifest, "distribution_id")?, field(manifest, "image_version")?))
+}
+
 fn field<'a>(v: &'a Value, key: &str) -> Result<&'a str, String> {
     v.get(key)
         .and_then(Value::as_str)
@@ -131,16 +156,17 @@ pub(crate) fn validate_manifest(m: &Value) -> Result<(), String> {
     }
     let version = field(m, "image_version")?;
     let v = order_for(distro, version)?;
-    if m["wsx_revision"].as_u64() != Some(v[3])
-        || field(m, "upstream_release")?.trim_start_matches('v')
-            != version.split_once("-r").ok_or("Missing image revision")?.0
+    let upstream = version.split_once("-r").map_or(version, |(base, _)| base);
+    let revision = size(m, "wsx_revision")?;
+    if (!rolling_ubuntu(distro, version) && revision != v[3])
+        || field(m, "upstream_release")?.trim_start_matches('v') != upstream
     {
         return Err("Manifest version components disagree".into());
     }
     if m["architecture"] != "x86_64" || m["archive_format"] != "tar.zst" {
         return Err("Unsupported architecture/archive format".into());
     }
-    if field(m, "asset_name")? != format!("{distro}-{version}-x86_64.rootfs.tar.zst") {
+    if field(m, "asset_name")? != format!("{}-x86_64.rootfs.tar.zst", image_tag(distro, version)) {
         return Err("Archive name mismatch".into());
     }
     for key in ["sha256", "build_identity"] {
@@ -440,7 +466,7 @@ pub fn distributions() -> Value {
     json!([
         {"id":"WSX-omarchy","ordering":"numeric major.minor.patch-rREVISION","installation":"requires verified public compatibility"},
         {"id":"WSX-cachyos-plasma","ordering":null,"installation":"latest blocked: rolling version policy unresolved"},
-        {"id":"WSX-ubuntu","ordering":"Ubuntu YY.MM.POINT-rREVISION","installation":"requires verified public compatibility"}
+        {"id":"WSX-ubuntu","ordering":"Ubuntu YY.MM.POINT[-rREVISION]","installation":"requires verified public compatibility"}
     ])
 }
 #[derive(Deserialize)]
@@ -460,16 +486,14 @@ pub fn resolve_file(input: &str, index: &Path) -> Result<Value, String> {
     let mut choices = Vec::new();
     let mut reasons = Vec::new();
     for release in releases {
-        if !release
-            .tag_name
-            .starts_with(&format!("{}-", request.distribution))
+        let Ok(parsed) = Request::parse(&release.tag_name) else {
+            continue;
+        };
+        if parsed.distribution != request.distribution
+            || parsed.version.is_none()
+            || request.version.is_some() && parsed.version != request.version
         {
             continue;
-        }
-        if let Some(ref version) = request.version {
-            if !release.tag_name.eq_ignore_ascii_case(&format!("{}-{version}", request.distribution)) {
-                continue;
-            }
         }
         let admission = (|| {
             if release.draft || release.prerelease {
@@ -481,13 +505,7 @@ pub fn resolve_file(input: &str, index: &Path) -> Result<Value, String> {
                     .unwrap_or(Path::new("."))
                     .join(&release.directory),
             )?;
-            if release.tag_name
-                != format!(
-                    "{}-{}",
-                    field(&m, "distribution_id")?,
-                    field(&m, "image_version")?
-                )
-            {
+            if release.tag_name != manifest_tag(&m)? {
                 return Err("Tag does not match manifest".into());
             }
             if m["guest_interface_abi"] != 1 || m["minimum_wsx_core_version"].is_null() {
@@ -513,6 +531,12 @@ mod tests {
     fn ubuntu_tags_preserve_the_zero_padded_release_month() {
         let request = Request::parse("WSX-ubuntu-26.04.1-r3").unwrap();
         assert_eq!(request.version.as_deref(), Some("26.04.1-r3"));
+        let rolling = Request::parse("WSX-Ubuntu-26.04.1").unwrap();
+        assert_eq!(rolling.distribution, request.distribution);
+        assert_eq!(rolling.version.as_deref(), Some("26.04.1"));
+        assert!(Request::parse("WSX-Ubuntu-26.04.1-archive-123").is_err());
+        assert!(Request::parse("WSX-Ubuntu-26.04.1-r0").is_err());
+        assert!(Request::parse("WSX-omarchy-4.0.6").is_err());
         assert!(Request::parse("WSX-ubuntu-26.4.1-r3").is_err());
         assert!(Request::parse("WSX-ubuntu-26.05.1-r3").is_err());
         assert!(Request::parse("WSX-omarchy-26.04.1-r3").is_err());

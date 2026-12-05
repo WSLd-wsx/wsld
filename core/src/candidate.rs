@@ -60,7 +60,7 @@ fn cache_has_all_files(path: &std::path::Path, entries: &serde_json::Map<String,
 pub(crate) fn canonical_tag(tag: &str) -> Result<String, String> {
     let request = Request::parse(tag)?;
     let version = request.version.ok_or("An exact candidate version is required")?;
-    Ok(format!("{}-{version}", request.distribution))
+    Ok(catalog::image_tag(&request.distribution, &version))
 }
 #[cfg(windows)]
 pub(crate) fn response(url: &str, token: Option<&str>, accept: &str, limit: u64) -> Result<Vec<u8>, String> {
@@ -210,11 +210,18 @@ pub(crate) fn fetch_release(tag: &str, token: Option<&str>, release: &Value) -> 
         })?;
         let final_dir=parent.join(tag);let partial=parent.join(format!("{tag}.partial"));
         let legacy = root.join("cache").join("releases").join(tag);
+        let request = Request::parse(tag)?;
+        let rolling_ubuntu = request.version.as_deref()
+            .is_some_and(|version| catalog::rolling_ubuntu(&request.distribution, version));
         for cached in [&final_dir, &legacy] {
             if !cached.try_exists().map_err(|e| e.to_string())? { continue; }
             reject_reparse(cached)?;
             let complete = cache_has_all_files(cached, entries)?;
             if !complete {
+                if cached == &final_dir { quarantine(cached)?; }
+                continue;
+            }
+            if rolling_ubuntu && !cache_marker_matches(cached, &marker)? {
                 if cached == &final_dir { quarantine(cached)?; }
                 continue;
             }
@@ -329,7 +336,7 @@ pub(crate) fn fetch_release(tag: &str, token: Option<&str>, release: &Value) -> 
             drop(file);std::fs::rename(&path,partial.join(name)).map_err(|e|format!("Commit verified asset: {e}"))?;
         }
         let manifest=catalog::verify_candidate_image(&partial)?;
-        if format!("{}-{}",manifest["distribution_id"].as_str().unwrap_or(""),manifest["image_version"].as_str().unwrap_or(""))!=tag {return Err("Candidate tag and manifest differ".into());}
+        if catalog::manifest_tag(&manifest)?!=tag {return Err("Candidate tag and manifest differ".into());}
         std::fs::rename(&partial,&final_dir).map_err(|e|format!("Commit candidate cache: {e}"))?;
         if let Err(error) = crate::cleanup::record_cache_use(&final_dir, tag) { eprintln!("Cache maintenance tracking unavailable: {error}"); }
         Ok(json!({"candidate":tag,"cache":final_dir,"manifest":manifest,"image_and_metadata_verified":true,"source_archives_verified":false,"cache_reused":false,"installation_admitted":false,
@@ -345,7 +352,7 @@ pub fn unpack(tag:&str,max_tar_bytes:u64)->Result<Value,String>{
         let cache=release_cache(&root,tag)?;
         reject_reparse(&cache)?;
         let manifest=catalog::verify_candidate_image(&cache)?;
-        if format!("{}-{}",manifest["distribution_id"].as_str().unwrap_or(""),manifest["image_version"].as_str().unwrap_or(""))!=tag{return Err("Candidate tag and manifest differ".into());}
+        if catalog::manifest_tag(&manifest)?!=tag{return Err("Candidate tag and manifest differ".into());}
         if let Err(error) = crate::cleanup::record_cache_use(&cache, tag) { eprintln!("Cache maintenance tracking unavailable: {error}"); }
         let parent=temporary_root(&root)?.join("tar");reject_reparse(&parent)?;
         std::fs::create_dir_all(&parent).map_err(|e|format!("Create tar cache: {e}"))?;reject_reparse(&parent)?;
@@ -364,19 +371,23 @@ pub fn unpack(tag:&str,max_tar_bytes:u64)->Result<Value,String>{
     #[cfg(not(windows))] {let _=max_tar_bytes;Err("Candidate tar preparation requires Windows".into())}
 }
 
-/// Rehash a completed image cache against the current public completion marker.
-/// Existence or filename alone is never a cache hit.
-pub fn verify_cached_image(directory: &std::path::Path, tag: &str, marker: &[u8]) -> Result<Value, String> {
+fn cache_marker_matches(directory: &std::path::Path, marker: &[u8]) -> Result<bool, String> {
     let path = directory.join("completion.json");
     #[cfg(windows)] reject_reparse(&path)?;
     if std::fs::metadata(&path).map_err(|e| format!("Inspect cached marker: {e}"))?.len() > 1024*1024 {
         return Err("Cached completion marker exceeds limit".into());
     }
-    if std::fs::read(&path).map_err(|e| format!("Read cached marker: {e}"))? != marker {
+    Ok(std::fs::read(&path).map_err(|e| format!("Read cached marker: {e}"))? == marker)
+}
+
+/// Rehash a completed image cache against the current public completion marker.
+/// Existence or filename alone is never a cache hit.
+pub fn verify_cached_image(directory: &std::path::Path, tag: &str, marker: &[u8]) -> Result<Value, String> {
+    if !cache_marker_matches(directory, marker)? {
         return Err("Cached completion marker differs from the current release; cache retained".into());
     }
     let manifest = catalog::verify_candidate_image(directory)?;
-    if format!("{}-{}", manifest["distribution_id"].as_str().unwrap_or(""), manifest["image_version"].as_str().unwrap_or("")) != tag {
+    if catalog::manifest_tag(&manifest)? != tag {
         return Err("Cached release tag and manifest differ".into());
     }
     Ok(manifest)

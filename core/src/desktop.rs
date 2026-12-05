@@ -90,7 +90,7 @@ pub(crate) fn is_local_ubuntu(instance: &crate::store::Instance) -> bool {
     instance.distribution == "WSX-ubuntu"
         && instance.phase == "imported"
         && instance.owner_receipt == format!("local-ubuntu:{}", instance.id)
-        && instance.registration == format!("WSX-Local-WSX-ubuntu-{}", instance.image_version)
+        && instance.registration == format!("WSX-Local-{}", crate::catalog::image_tag(&instance.distribution, &instance.image_version))
         && !instance.image_version.is_empty()
 }
 

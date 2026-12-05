@@ -214,6 +214,21 @@ fn inspect_manifest(
 mod tests {
     use super::*;
     #[test]
+    fn ubuntu_rolling_and_revisioned_releases_resolve_exactly() {
+        let rolling = "WSX-Ubuntu-26.04.1";
+        let revisioned = "WSX-ubuntu-26.04.1-r14";
+        let rows = [
+            serde_json::json!({"tag_name":rolling,"draft":false,"prerelease":true}),
+            serde_json::json!({"tag_name":revisioned,"draft":false,"prerelease":false}),
+        ];
+        assert_eq!(choices("wsx-ubuntu-26.04.1", Channel::PreRelease, &rows).unwrap(), vec![rows[0].clone()]);
+        assert_eq!(choices("WSX-Ubuntu-26.04.1-r14", Channel::Stable, &rows).unwrap(), vec![rows[1].clone()]);
+        assert!(choices(rolling, Channel::Stable, &rows).is_err());
+        assert_eq!(crate::candidate::canonical_tag("wsx-ubuntu-26.04.1").unwrap(), rolling);
+        assert_eq!(crate::candidate::canonical_tag("WSX-Ubuntu-26.04.1-r14").unwrap(), revisioned);
+    }
+
+    #[test]
     fn install_matching_ignores_case_but_preserves_remote_tag() {
         let row = serde_json::json!({"tag_name":"WSX-cachyos-plasma-2026.11.5-r1","draft":false,"prerelease":true});
         let selected = choices("wsx-CachyOS-Plasma-2026.11.5-R1", Channel::PreRelease, &[row]).unwrap();

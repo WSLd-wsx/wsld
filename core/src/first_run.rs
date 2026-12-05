@@ -63,7 +63,7 @@ pub(crate) fn verify_receipt(
         || receipt["disk"] != serde_json::json!(item.disk_directory)
         || receipt["distro_name"] != item.registration
         || receipt["channel"] != channel
-        || receipt["tag"] != format!("{}-{}", item.distribution, item.image_version)
+        || receipt["tag"] != crate::catalog::image_tag(&item.distribution, &item.image_version)
         || receipt["archive_sha256"].as_str().is_none_or(|s| s.len() != 64 || !s.bytes().all(|b| b.is_ascii_hexdigit()))
         || receipt["registration_guid"].as_str().map(normalize) != Some(normalize(guid))
     {

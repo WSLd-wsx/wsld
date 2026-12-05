@@ -17,12 +17,7 @@ pub(crate) fn admit_manifest(
     manifest: &Value,
 ) -> Result<Option<crate::cpu::Report>, String> {
     crate::catalog::validate_manifest(manifest)?;
-    if format!(
-        "{}-{}",
-        manifest["distribution_id"].as_str().unwrap_or(""),
-        manifest["image_version"].as_str().unwrap_or("")
-    ) != tag
-    {
+    if crate::catalog::manifest_tag(manifest)? != tag {
         return Err("Release tag and manifest differ".into());
     }
     if manifest["guest_interface_abi"] != 1 {
@@ -68,9 +63,18 @@ fn import_only(input: &str, channel: Channel) -> Result<Value, String> {
         admit_new_manifest(tag, channel, &acquired["manifest"])?;
         // Recheck publication channel after acquisition. Promotion/removal during a
         // download must not turn a candidate request into a stable installation.
-        release::exact(tag, channel, None)?;
+        let current = release::exact(tag, channel, None)?;
+        let manifest = &acquired["manifest"];
+        if crate::catalog::rolling_ubuntu(
+            manifest["distribution_id"].as_str().unwrap_or(""),
+            manifest["image_version"].as_str().unwrap_or(""),
+        ) && crate::candidate::asset(&selected, "completion.json")?["id"]
+            != crate::candidate::asset(&current, "completion.json")?["id"]
+        {
+            return Err("Ubuntu release changed during download; retry installation".into());
+        }
         let cache = acquired["cache"].as_str().ok_or("Acquired release cache path unavailable")?;
-        let mut result = crate::import::release_image(tag, channel, std::path::Path::new(cache))?;
+        let mut result = crate::import::release_image(tag, channel, std::path::Path::new(cache), &acquired["manifest"])?;
         result["cpu_compatibility"] = selected["cpu_compatibility"].clone();
         result["cache_reused"] = acquired["cache_reused"].clone();
         result["cache"] = acquired["cache"].clone();
@@ -180,6 +184,17 @@ mod tests {
         assert!(admit_new_manifest(tag, Channel::PreRelease, &release).is_ok());
         release["upstream_image_sha256"] = "invalid".into();
         assert!(admit_new_manifest(tag, Channel::PreRelease, &release).is_err());
+
+        release["upstream_image_sha256"] = "a".repeat(64).into();
+        release["image_version"] = "26.04.1".into();
+        release["wsx_revision"] = 15.into();
+        release["asset_name"] = "WSX-Ubuntu-26.04.1-x86_64.rootfs.tar.zst".into();
+        let rolling = "WSX-Ubuntu-26.04.1";
+        assert_eq!(distro_name(rolling, Channel::PreRelease).unwrap(), rolling);
+        assert!(admit_new_manifest(rolling, Channel::PreRelease, &release).is_ok());
+        assert!(admit_new_manifest(tag, Channel::PreRelease, &release).is_err());
+        release["wsx_revision"] = 0.into();
+        assert!(admit_new_manifest(rolling, Channel::PreRelease, &release).is_err());
     }
 
     #[test]
