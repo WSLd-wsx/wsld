@@ -51,8 +51,10 @@ foreach ($name in @('graphics','guest-adapters')) {
 $kernelModules = Join-Path $RuntimePackage 'kernel-modules'
 if (-not (Test-Path -LiteralPath $kernelModules -PathType Container)) { throw 'Versioned kernel modules are required for the community package' }
 & (Join-Path $PSScriptRoot 'verify-kernel-assets.ps1') -Directory $kernelModules
-Copy-Item -LiteralPath $kernelModules -Destination (Join-Path $content 'kernel-modules') -Recurse
-& (Join-Path $PSScriptRoot 'verify-kernel-assets.ps1') -Directory (Join-Path $content 'kernel-modules')
+$packagedKernelModules = Join-Path $content 'kernel-modules'
+& python (Join-Path $PSScriptRoot 'stage-kernel-assets.py') $kernelModules $packagedKernelModules --verified-index --wsl-stable
+if ($LASTEXITCODE -ne 0) { throw 'Cannot stage kernel modules referenced by stable WSL releases' }
+& (Join-Path $PSScriptRoot 'verify-kernel-assets.ps1') -Directory $packagedKernelModules
 if ($KernelSourceLinks) {
     Copy-Item -LiteralPath $KernelSourceLinks -Destination (Join-Path $content 'KERNEL-SOURCE-LINKS.md')
 }

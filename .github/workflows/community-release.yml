@@ -180,6 +180,7 @@ jobs:
       - name: Build and package community edition
         shell: pwsh
         env:
+          GH_TOKEN: ${{ github.token }}
           SOURCE_COMMIT: ${{ needs.service-image.outputs.source_commit }}
           RUNTIME_TAG: ${{ steps.runtime.outputs.tag }}
           RUNTIME_ASSET: ${{ steps.runtime.outputs.asset }}
