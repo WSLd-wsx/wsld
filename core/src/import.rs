@@ -317,14 +317,12 @@ fn import_image(
         fs::create_dir(&disk).map_err(|e| {
             format!("Create exclusive instance directory; ownership record retained: {e}")
         })?;
-        let archive = manifest["asset_name"]
-            .as_str()
-            .ok_or("Missing archive name")?;
+        let archives = crate::catalog::archive_paths(&cache, &manifest)?;
         eprintln!(
             "Decoding verified rootfs to tar for {registration} (limit {max_tar_bytes} bytes)"
         );
-        if let Err(error) = crate::decode::decode_to_tar(
-            &cache.join(archive),
+        if let Err(error) = crate::decode::decode_parts_to_tar(
+            &archives,
             &tar,
             max_tar_bytes,
             manifest["compressed_size"]

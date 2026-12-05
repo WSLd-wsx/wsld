@@ -222,6 +222,18 @@ mod tests {
             "wsl_boot":"passed","gpu_first_frame":"passed","desktop":"passed","stability":"not_run"}})
     }
     #[test]
+    fn official_omarchy_iso_uses_the_version_only_release_tag() {
+        let mut release = manifest();
+        let tag = "WSX-Omarchy-4.0.6";
+        release["image_version"] = "4.0.6".into();
+        release["asset_name"] = format!("{tag}-x86_64.rootfs.tar.zst").into();
+        release["upstream_image_sha256"] = "a".repeat(64).into();
+        assert!(admit_manifest(tag, Channel::PreRelease, &release).is_ok());
+        release.as_object_mut().unwrap().remove("upstream_image_sha256");
+        assert!(admit_manifest(tag, Channel::PreRelease, &release).is_err());
+    }
+
+    #[test]
     fn stable_and_experimental_compatibility_are_distinct() {
         let tag = "WSX-omarchy-4.0.6-r11";
         let mut m = manifest();

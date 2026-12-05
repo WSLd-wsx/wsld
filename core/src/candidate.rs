@@ -183,14 +183,19 @@ pub(crate) fn fetch_release(tag: &str, token: Option<&str>, release: &Value) -> 
         let completion:Value=serde_json::from_slice(&marker).map_err(|e|format!("Invalid completion marker: {e}"))?;
         if completion["schema_version"]!=1 {return Err("Unsupported completion schema".into());}
         let entries=completion["assets"].as_object().ok_or("Invalid completion assets")?;
-        if entries.len()!=5 && entries.len()!=8 {return Err("Unsupported candidate asset set".into());}
         let archive=format!("{tag}-x86_64.rootfs.tar.zst");
         let names:std::collections::BTreeSet<String>=entries.keys().cloned().collect();
         let base=["manifest.json","SHA256SUMS","sources.json","validation.json",archive.as_str()];
         let schema1=["component-sources.tar","component-materials.json","component-source.json"];
         let schema2=["image-recipe.tar.gz","graphics-sources.json","component-source.json"];
         let allowed=|extra:&[&str]| base.iter().chain(extra.iter()).map(|s|(*s).to_string()).collect::<std::collections::BTreeSet<_>>();
-        if names!=allowed(&[]) && names!=allowed(&schema1) && names!=allowed(&schema2) {
+        let parts = entries.len().saturating_sub(base.len() - 1);
+        let is_split = tag.starts_with("WSX-Omarchy-")
+            && (2..=catalog::MAX_ARCHIVE_PARTS).contains(&parts)
+            && names == base[..4].iter().map(|s| (*s).to_owned())
+                .chain((1..=parts).map(|index| catalog::archive_part_name(&archive, index)))
+                .collect();
+        if !is_split && names!=allowed(&[]) && names!=allowed(&schema1) && names!=allowed(&schema2) {
             return Err("Candidate contains an unexpected asset set".into());
         }
         let listed=release["assets"].as_array().unwrap();
@@ -359,8 +364,8 @@ pub fn unpack(tag:&str,max_tar_bytes:u64)->Result<Value,String>{
         if max_tar_bytes==0 || available(&parent)?<max_tar_bytes.saturating_add(512*1024*1024){return Err("Insufficient free space for explicit tar limit".into());}
         let final_path=parent.join(format!("{tag}.tar"));let partial=parent.join(format!("{tag}.tar.partial"));
         if final_path.exists(){return Err("Decoded tar already exists; no overwrite performed".into());}
-        let name=manifest["asset_name"].as_str().ok_or("Missing archive name")?;
-        let count=crate::decode::decode_to_tar(&cache.join(name),&partial,max_tar_bytes,
+        let archives = catalog::archive_paths(&cache, &manifest)?;
+        let count=crate::decode::decode_parts_to_tar(&archives,&partial,max_tar_bytes,
             manifest["compressed_size"].as_u64().ok_or("Missing compressed size")?,
             manifest["sha256"].as_str().ok_or("Missing compressed SHA-256")?,
             manifest["unpacked_size"].as_u64().ok_or("Missing estimated unpacked size")?)?;

@@ -1,7 +1,7 @@
 //! Bounded zstd decoding to a tar stream; never extract Linux files on Windows.
-use std::{fs::{File,OpenOptions},io::{BufRead,BufReader,Read,Seek,Write},path::Path, time::{Duration, Instant}};
+use std::{fs::{File,OpenOptions},io::{BufRead,BufReader,Read,Seek,Write},path::{Path, PathBuf}, time::{Duration, Instant}};
 
-fn check_frame_header(input:&mut BufReader<File>)->Result<(),String>{
+fn check_frame_header(input:&mut impl BufRead)->Result<(),String>{
     let b=input.fill_buf().map_err(|e|format!("Read zstd header: {e}"))?;
     if b.len()<6 || b[..4]!=[0x28,0xb5,0x2f,0xfd] {return Err("Unsupported zstd frame header".into());}
     let d=b[4];if d&0x18!=0{return Err("Reserved zstd frame bits are set".into());}
@@ -13,11 +13,55 @@ fn check_frame_header(input:&mut BufReader<File>)->Result<(),String>{
     if window>100*1024*1024{return Err("Zstd frame window exceeds 100 MiB".into());}Ok(())
 }
 
+struct ArchiveReader {
+    files: Vec<File>,
+    current: usize,
+}
+
+impl ArchiveReader {
+    fn open(sources: &[PathBuf]) -> Result<Self, String> {
+        let mut files = Vec::with_capacity(sources.len());
+        for path in sources {
+            let file = File::open(path).map_err(|e| format!("Open zstd archive: {e}"))?;
+            if !file.metadata().map_err(|e| e.to_string())?.is_file() {
+                return Err("Zstd source must be a regular file".into());
+            }
+            files.push(file);
+        }
+        Ok(Self { files, current: 0 })
+    }
+
+    fn rewind(&mut self) -> std::io::Result<()> {
+        for file in &mut self.files {
+            file.rewind()?;
+        }
+        self.current = 0;
+        Ok(())
+    }
+}
+
+impl Read for ArchiveReader {
+    fn read(&mut self, mut buf: &mut [u8]) -> std::io::Result<usize> {
+        let capacity = buf.len();
+        while !buf.is_empty() && self.current < self.files.len() {
+            match self.files[self.current].read(buf)? {
+                0 => self.current += 1,
+                count => buf = &mut buf[count..],
+            }
+        }
+        Ok(capacity - buf.len())
+    }
+}
+
 pub fn decode_to_tar(source:&Path,destination:&Path,max_bytes:u64,expected_size:u64,expected_sha256:&str,estimated_unpacked:u64)->Result<u64,String>{
+    decode_parts_to_tar(&[source.to_owned()], destination, max_bytes, expected_size, expected_sha256, estimated_unpacked)
+}
+
+pub(crate) fn decode_parts_to_tar(sources: &[PathBuf], destination: &Path, max_bytes: u64,
+                                expected_size: u64, expected_sha256: &str, estimated_unpacked: u64) -> Result<u64, String> {
     use sha2::Digest;
     if max_bytes==0{return Err("A positive tar output limit is required".into());}
-    let mut file=File::open(source).map_err(|e|format!("Open zstd archive: {e}"))?;
-    if !file.metadata().map_err(|e|e.to_string())?.is_file(){return Err("Zstd source must be a regular file".into());}
+    let mut file = ArchiveReader::open(sources)?;
     let verify_started = Instant::now();
     let mut reported = Instant::now();
     let mut display = crate::download_progress::Progress::new();
@@ -64,7 +108,7 @@ pub fn decode_to_tar(source:&Path,destination:&Path,max_bytes:u64,expected_size:
     }
     let(mut source,frame)=decoder.into_parts();
     if let Some(expected)=frame.get_checksum_from_data(){if frame.get_calculated_checksum()!=Some(expected){return Err("Zstd checksum mismatch".into());}}
-    if source.stream_position().map_err(|e|e.to_string())?!=source.get_ref().metadata().map_err(|e|e.to_string())?.len(){return Err("Trailing data or multiple zstd frames are not admitted".into());}
+    if !source.fill_buf().map_err(|e|e.to_string())?.is_empty(){return Err("Trailing data or multiple zstd frames are not admitted".into());}
     if total==0||total%512!=0{return Err("Decoded tar size is invalid".into());}
     let text = format_decode_progress(total, started.elapsed());
     display.update(&text, &text);
@@ -98,5 +142,19 @@ mod tests {use super::*;
  assert_eq!(decode_to_tar(&p,&out,4608,bytes.len() as u64,&sha,4608).unwrap(),4608);assert_eq!(std::fs::read(&out).unwrap(),b"WSX candidate decompression fixture\n".repeat(128));
  assert!(decode_to_tar(&p,&out,4608,bytes.len() as u64,&sha,4608).is_err());assert!(decode_to_tar(&p,&d.join("partial"),100,bytes.len() as u64,&sha,4608).is_err());
  assert!(decode_to_tar(&p,&d.join("wrong"),4608,bytes.len() as u64,&"0".repeat(64),4608).is_err());std::fs::remove_dir_all(d).unwrap();}
+ #[test]
+ fn decodes_a_single_frame_split_between_release_assets() {
+    use sha2::Digest;
+    let directory = dir();
+    let bytes = include_bytes!("../tests/fixtures/small.zst");
+    let sources = [directory.join("part01"), directory.join("part02")];
+    std::fs::write(&sources[0], &bytes[..3]).unwrap();
+    std::fs::write(&sources[1], &bytes[3..]).unwrap();
+    let digest = format!("{:x}", sha2::Sha256::digest(bytes));
+    let output = directory.join("image.tar");
+    assert_eq!(decode_parts_to_tar(&sources, &output, 4608, bytes.len() as u64, &digest, 4608).unwrap(), 4608);
+    assert_eq!(std::fs::read(&output).unwrap(), b"WSX candidate decompression fixture\n".repeat(128));
+    std::fs::remove_dir_all(directory).unwrap();
+ }
  #[test] fn rejects_large_window(){let d=dir();let p=d.join("bad.zst");let bytes=[0x28,0xb5,0x2f,0xfd,0,0xff];std::fs::write(&p,bytes).unwrap();use sha2::Digest;let sha=format!("{:x}",sha2::Sha256::digest(bytes));assert!(decode_to_tar(&p,&d.join("out"),1024,bytes.len() as u64,&sha,1024).is_err());std::fs::remove_dir_all(d).unwrap();}
 }

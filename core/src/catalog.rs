@@ -64,6 +64,10 @@ pub(crate) fn order(value: &str) -> Result<[u64; 4], String> {
     Ok([v[0], v[1], v[2], r])
 }
 pub(crate) fn order_for(distro: &str, value: &str) -> Result<[u64; 4], String> {
+    if distro == "WSX-omarchy" && !value.contains("-r") {
+        let [major, minor, patch] = semver(value)?;
+        return Ok([major, minor, patch, 0]);
+    }
     if distro != "WSX-ubuntu" {
         return order(value);
     }
@@ -96,6 +100,8 @@ pub(crate) fn rolling_ubuntu(distribution: &str, version: &str) -> bool {
 pub(crate) fn image_tag(distribution: &str, version: &str) -> String {
     let prefix = if rolling_ubuntu(distribution, version) {
         "WSX-Ubuntu"
+    } else if distribution == "WSX-omarchy" && !version.contains("-r") {
+        "WSX-Omarchy"
     } else {
         distribution
     };
@@ -158,7 +164,7 @@ pub(crate) fn validate_manifest(m: &Value) -> Result<(), String> {
     let v = order_for(distro, version)?;
     let upstream = version.split_once("-r").map_or(version, |(base, _)| base);
     let revision = size(m, "wsx_revision")?;
-    if (!rolling_ubuntu(distro, version) && revision != v[3])
+    if (v[3] != 0 && revision != v[3])
         || field(m, "upstream_release")?.trim_start_matches('v') != upstream
     {
         return Err("Manifest version components disagree".into());
@@ -184,7 +190,10 @@ pub(crate) fn validate_manifest(m: &Value) -> Result<(), String> {
     } else if !hex(field(m, "upstream_commit")?, 40) {
         return Err("Invalid commit: upstream_commit".into());
     }
-    size(m, "compressed_size")?;
+    if distro == "WSX-omarchy" && v[3] == 0 && !hex(field(m, "upstream_image_sha256")?, 64) {
+        return Err("Invalid Omarchy upstream ISO digest".into());
+    }
+    archive_assets(m)?;
     if size(m, "installation_space_required")? < size(m, "unpacked_size")? {
         return Err("Installation space estimate is inconsistent".into());
     }
@@ -238,12 +247,46 @@ pub(crate) fn validate_manifest(m: &Value) -> Result<(), String> {
     }
     Ok(())
 }
-#[derive(Deserialize)]
+#[derive(Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 struct Asset {
     sha256: String,
     size: u64,
 }
+pub(crate) const MAX_ARCHIVE_PARTS: usize = 16;
+
+pub(crate) fn archive_part_name(archive: &str, index: usize) -> String {
+    format!("{archive}.part{index:02}")
+}
+
+fn archive_assets(manifest: &Value) -> Result<BTreeMap<String, Asset>, String> {
+    let name = field(manifest, "asset_name")?;
+    let compressed = size(manifest, "compressed_size")?;
+    let Some(parts) = manifest.get("archive_parts") else {
+        return Ok(BTreeMap::from([(name.to_owned(), Asset {
+            size: compressed,
+            sha256: field(manifest, "sha256")?.to_owned(),
+        })]));
+    };
+    let parts: Vec<Asset> = serde_json::from_value(parts.clone())
+        .map_err(|_| "Invalid archive parts")?;
+    if manifest["distribution_id"] != "WSX-omarchy"
+        || field(manifest, "image_version")?.contains("-r")
+        || !(2..=MAX_ARCHIVE_PARTS).contains(&parts.len())
+        || parts.iter().any(|part| part.size == 0 || part.size >= 1 << 31 || !hex(&part.sha256, 64))
+        || parts.iter().map(|part| part.size).sum::<u64>() != compressed
+    {
+        return Err("Invalid split archive".into());
+    }
+    Ok(parts.into_iter().enumerate()
+        .map(|(index, part)| (archive_part_name(name, index + 1), part))
+        .collect())
+}
+
+pub(crate) fn archive_paths(directory: &Path, manifest: &Value) -> Result<Vec<std::path::PathBuf>, String> {
+    archive_assets(manifest).map(|assets| assets.into_keys().map(|name| directory.join(name)).collect())
+}
+
 fn safe_name(name: &str) -> bool {
     !name.is_empty()
         && !name.contains(['\\', '/', ':'])
@@ -290,7 +333,7 @@ fn verify_directory_inner(directory: &Path, skip_source_archives: bool) -> Resul
     }
     let assets: BTreeMap<String, Asset> = serde_json::from_value(completion["assets"].clone())
         .map_err(|e| format!("Invalid completion assets: {e}"))?;
-    if assets.len() != 5 && assets.len() != 8 {
+    if !(5..=4 + MAX_ARCHIVE_PARTS).contains(&assets.len()) {
         return Err("Unsupported completion payload count".into());
     }
     let mut verified_metadata = BTreeMap::new();
@@ -370,7 +413,8 @@ fn verify_directory_inner(directory: &Path, skip_source_archives: bool) -> Resul
     let mut required: std::collections::BTreeSet<String> = [
         "manifest.json", "SHA256SUMS", "sources.json", "validation.json",
     ].into_iter().map(String::from).collect();
-    required.insert(field(&m, "asset_name")?.to_string());
+    let archives = archive_assets(&m)?;
+    required.extend(archives.keys().cloned());
     let source_names: &[&str] = match m.get("source_delivery_schema") {
         None => &[],
         Some(Value::Number(n)) if n.as_u64() == Some(1) => &[
@@ -388,10 +432,7 @@ fn verify_directory_inner(directory: &Path, skip_source_archives: bool) -> Resul
     if m["build_identity"] != completion["build_identity"] {
         return Err("Completion build identity mismatch".into());
     }
-    let archive = assets
-        .get(field(&m, "asset_name")?)
-        .ok_or("Archive missing from completion")?;
-    if archive.sha256 != field(&m, "sha256")? || archive.size != size(&m, "compressed_size")? {
+    if archives.iter().any(|(name, record)| assets.get(name) != Some(record)) {
         return Err("Archive manifest mismatch".into());
     }
     let validation = metadata("validation.json")?;
@@ -464,7 +505,7 @@ fn verify_directory_inner(directory: &Path, skip_source_archives: bool) -> Resul
 }
 pub fn distributions() -> Value {
     json!([
-        {"id":"WSX-omarchy","ordering":"numeric major.minor.patch-rREVISION","installation":"requires verified public compatibility"},
+        {"id":"WSX-omarchy","ordering":"numeric major.minor.patch[-rREVISION]","installation":"requires verified public compatibility"},
         {"id":"WSX-cachyos-plasma","ordering":null,"installation":"latest blocked: rolling version policy unresolved"},
         {"id":"WSX-ubuntu","ordering":"Ubuntu YY.MM.POINT[-rREVISION]","installation":"requires verified public compatibility"}
     ])
@@ -536,7 +577,6 @@ mod tests {
         assert_eq!(rolling.version.as_deref(), Some("26.04.1"));
         assert!(Request::parse("WSX-Ubuntu-26.04.1-archive-123").is_err());
         assert!(Request::parse("WSX-Ubuntu-26.04.1-r0").is_err());
-        assert!(Request::parse("WSX-omarchy-4.0.6").is_err());
         assert!(Request::parse("WSX-ubuntu-26.4.1-r3").is_err());
         assert!(Request::parse("WSX-ubuntu-26.05.1-r3").is_err());
         assert!(Request::parse("WSX-omarchy-26.04.1-r3").is_err());
@@ -555,7 +595,7 @@ mod tests {
         );
         for bad in [
             "wsx-unknown-1.0.0-r1",
-            "WSX-omarchy-1.0.0",
+            "WSX-omarchy-1.0",
             "WSX-omarchy-01.0.0-r1",
             "WSX-omarchy-1.0.0-r0",
             "WSX-omarchy-1.0.0-r1-beta",
