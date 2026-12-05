@@ -174,6 +174,28 @@ pub fn fetch(tag: &str, token: Option<&str>) -> Result<Value, String> {
 }
 
 #[cfg(windows)]
+pub(crate) fn payload_names_match(tag: &str, names: &std::collections::BTreeSet<String>) -> bool {
+    let archive = format!("{tag}-x86_64.rootfs.tar.zst");
+    let metadata = ["manifest.json", "SHA256SUMS", "sources.json", "validation.json"];
+    let allowed = |extra: &[&str]| {
+        metadata.into_iter().chain([archive.as_str()]).chain(extra.iter().copied())
+            .map(str::to_owned).collect::<std::collections::BTreeSet<_>>()
+    };
+    if names == &allowed(&[])
+        || names == &allowed(&["component-sources.tar", "component-materials.json", "component-source.json"])
+        || names == &allowed(&["image-recipe.tar.gz", "graphics-sources.json", "component-source.json"])
+    {
+        return true;
+    }
+    let parts = names.len().saturating_sub(metadata.len());
+    tag.starts_with("WSX-Omarchy-")
+        && (2..=catalog::MAX_ARCHIVE_PARTS).contains(&parts)
+        && names == &metadata.into_iter().map(str::to_owned)
+            .chain((1..=parts).map(|index| catalog::archive_part_name(&archive, index)))
+            .collect()
+}
+
+#[cfg(windows)]
 pub(crate) fn fetch_release(tag: &str, token: Option<&str>, release: &Value) -> Result<Value, String> {
         use sha2::Digest;
         use std::io::Write;
@@ -183,19 +205,8 @@ pub(crate) fn fetch_release(tag: &str, token: Option<&str>, release: &Value) -> 
         let completion:Value=serde_json::from_slice(&marker).map_err(|e|format!("Invalid completion marker: {e}"))?;
         if completion["schema_version"]!=1 {return Err("Unsupported completion schema".into());}
         let entries=completion["assets"].as_object().ok_or("Invalid completion assets")?;
-        let archive=format!("{tag}-x86_64.rootfs.tar.zst");
-        let names:std::collections::BTreeSet<String>=entries.keys().cloned().collect();
-        let base=["manifest.json","SHA256SUMS","sources.json","validation.json",archive.as_str()];
-        let schema1=["component-sources.tar","component-materials.json","component-source.json"];
-        let schema2=["image-recipe.tar.gz","graphics-sources.json","component-source.json"];
-        let allowed=|extra:&[&str]| base.iter().chain(extra.iter()).map(|s|(*s).to_string()).collect::<std::collections::BTreeSet<_>>();
-        let parts = entries.len().saturating_sub(base.len() - 1);
-        let is_split = tag.starts_with("WSX-Omarchy-")
-            && (2..=catalog::MAX_ARCHIVE_PARTS).contains(&parts)
-            && names == base[..4].iter().map(|s| (*s).to_owned())
-                .chain((1..=parts).map(|index| catalog::archive_part_name(&archive, index)))
-                .collect();
-        if !is_split && names!=allowed(&[]) && names!=allowed(&schema1) && names!=allowed(&schema2) {
+        let names = entries.keys().cloned().collect();
+        if !payload_names_match(tag, &names) {
             return Err("Candidate contains an unexpected asset set".into());
         }
         let listed=release["assets"].as_array().unwrap();
