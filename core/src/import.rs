@@ -318,19 +318,20 @@ fn import_image(
             format!("Create exclusive instance directory; ownership record retained: {e}")
         })?;
         let archives = crate::catalog::archive_paths(&cache, &manifest)?;
-        eprintln!(
-            "Decoding verified rootfs to tar for {registration} (limit {max_tar_bytes} bytes)"
-        );
-        if let Err(error) = crate::decode::decode_parts_to_tar(
-            &archives,
-            &tar,
-            max_tar_bytes,
-            manifest["compressed_size"]
-                .as_u64()
-                .ok_or("Missing compressed size")?,
-            manifest["sha256"].as_str().ok_or("Missing archive hash")?,
-            manifest["unpacked_size"].as_u64().ok_or("Missing estimated unpacked size")?,
-        ) {
+        let archive_size = manifest["compressed_size"].as_u64().ok_or("Missing compressed size")?;
+        let archive_hash = manifest["sha256"].as_str().ok_or("Missing archive hash")?;
+        let xz = manifest["archive_format"] == "tar.xz";
+        let prepared = if xz {
+            eprintln!("Staging verified xz import stream for {registration}");
+            crate::decode::stage_xz(&archives, &tar, archive_size, archive_hash)
+        } else {
+            eprintln!("Decoding verified rootfs to tar for {registration} (limit {max_tar_bytes} bytes)");
+            crate::decode::decode_parts_to_tar(
+                &archives, &tar, max_tar_bytes, archive_size, archive_hash,
+                manifest["unpacked_size"].as_u64().ok_or("Missing estimated unpacked size")?,
+            ).map(|_| ())
+        };
+        if let Err(error) = prepared {
             if owned {
                 check_name(&registration, &root, &store)
                     .map_err(|cleanup| format!("{error}; automatic preparation cleanup failed: {cleanup}"))?;
@@ -386,17 +387,21 @@ fn import_image(
             "Importing {registration} into WSL 2; interruption is deferred until import returns"
         );
         crate::install_progress::report("importing", &registration, 0, None);
-        let status = Command::new(std::path::Path::new(&system).join("wsl.exe"))
+        let mut import = Command::new(std::path::Path::new(&system).join("wsl.exe"));
+        import
             .arg("--import")
             .arg(&registration)
             .arg(&disk)
-            .arg(&tar)
-            .args(["--version", "2"])
             .stdin(Stdio::null())
             .stdout(Stdio::from(log))
             .stderr(Stdio::from(error))
-            .creation_flags(0x08000000)
-            .status()
+            .creation_flags(0x08000000);
+        if xz {
+            import.arg("-").stdin(Stdio::from(_tar_guard.try_clone().map_err(|e| e.to_string())?));
+        } else {
+            import.arg(&tar);
+        }
+        let status = import.args(["--version", "2"]).status()
             .map_err(|e| format!("Start WSL import; owned state retained: {e}"))?;
         if !status.success() {
             return Err(format!("WSL import failed ({status}); owned disk and diagnostics retained for {registration}"));

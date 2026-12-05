@@ -53,6 +53,34 @@ impl Read for ArchiveReader {
     }
 }
 
+#[cfg(windows)]
+pub(crate) fn stage_xz(sources: &[PathBuf], destination: &Path, expected_size: u64,
+                       expected_sha256: &str) -> Result<(), String> {
+    use sha2::Digest;
+    let mut reader = ArchiveReader::open(sources)?;
+    let mut output = OpenOptions::new().write(true).create_new(true)
+        .open(destination).map_err(|e| format!("Create import stream: {e}"))?;
+    let mut hash = sha2::Sha256::new();
+    let mut total = 0;
+    let mut block = [0u8; 128 * 1024];
+    loop {
+        let count = reader.read(&mut block).map_err(|e| format!("Read xz archive: {e}"))?;
+        if count == 0 {
+            break;
+        }
+        total += count as u64;
+        if total > expected_size {
+            return Err("Compressed archive exceeds the verified size".into());
+        }
+        hash.update(&block[..count]);
+        output.write_all(&block[..count]).map_err(|e| format!("Stage xz import stream: {e}"))?;
+    }
+    if total != expected_size || format!("{:x}", hash.finalize()) != expected_sha256 {
+        return Err("Compressed archive size or SHA-256 mismatch".into());
+    }
+    output.sync_all().map_err(|e| format!("Commit xz import stream: {e}"))
+}
+
 pub fn decode_to_tar(source:&Path,destination:&Path,max_bytes:u64,expected_size:u64,expected_sha256:&str,estimated_unpacked:u64)->Result<u64,String>{
     decode_parts_to_tar(&[source.to_owned()], destination, max_bytes, expected_size, expected_sha256, estimated_unpacked)
 }

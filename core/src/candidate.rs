@@ -175,7 +175,10 @@ pub fn fetch(tag: &str, token: Option<&str>) -> Result<Value, String> {
 
 #[cfg(windows)]
 pub(crate) fn payload_names_match(tag: &str, names: &std::collections::BTreeSet<String>) -> bool {
-    let archive = format!("{tag}-x86_64.rootfs.tar.zst");
+    let Ok(request) = Request::parse(tag) else { return false };
+    let Some(version) = request.version else { return false };
+    let format = catalog::release_archive_format(&request.distribution, &version);
+    let archive = format!("{tag}-x86_64.rootfs.{format}");
     let metadata = ["manifest.json", "SHA256SUMS", "sources.json", "validation.json"];
     let allowed = |extra: &[&str]| {
         metadata.into_iter().chain([archive.as_str()]).chain(extra.iter().copied())
@@ -375,6 +378,9 @@ pub fn unpack(tag:&str,max_tar_bytes:u64)->Result<Value,String>{
         if max_tar_bytes==0 || available(&parent)?<max_tar_bytes.saturating_add(512*1024*1024){return Err("Insufficient free space for explicit tar limit".into());}
         let final_path=parent.join(format!("{tag}.tar"));let partial=parent.join(format!("{tag}.tar.partial"));
         if final_path.exists(){return Err("Decoded tar already exists; no overwrite performed".into());}
+        if manifest["archive_format"] == "tar.xz" {
+            return Err("This candidate uses xz; install it directly through WSL".into());
+        }
         let archives = catalog::archive_paths(&cache, &manifest)?;
         let count=crate::decode::decode_parts_to_tar(&archives,&partial,max_tar_bytes,
             manifest["compressed_size"].as_u64().ok_or("Missing compressed size")?,

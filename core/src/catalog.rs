@@ -65,8 +65,18 @@ pub(crate) fn order(value: &str) -> Result<[u64; 4], String> {
 }
 pub(crate) fn order_for(distro: &str, value: &str) -> Result<[u64; 4], String> {
     if distro == "WSX-omarchy" && !value.contains("-r") {
-        let [major, minor, patch] = semver(value)?;
-        return Ok([major, minor, patch, 0]);
+        let (base, run) = match value.split_once('-') {
+            Some((base, run)) => {
+                let run = numeric(run)?;
+                if run == 0 {
+                    return Err("Run ID must be positive".into());
+                }
+                (base, run)
+            }
+            None => (value, 0),
+        };
+        let [major, minor, patch] = semver(base)?;
+        return Ok([major, minor, patch, run]);
     }
     if distro != "WSX-ubuntu" {
         return order(value);
@@ -106,6 +116,16 @@ pub(crate) fn image_tag(distribution: &str, version: &str) -> String {
         distribution
     };
     format!("{prefix}-{version}")
+}
+
+pub(crate) fn release_archive_format(distribution: &str, version: &str) -> &'static str {
+    if distribution == "WSX-omarchy" && version.split_once('-')
+        .is_some_and(|(_, suffix)| suffix.bytes().all(|byte| byte.is_ascii_digit()))
+    {
+        "tar.xz"
+    } else {
+        "tar.zst"
+    }
 }
 
 pub(crate) fn manifest_tag(manifest: &Value) -> Result<String, String> {
@@ -162,17 +182,18 @@ pub(crate) fn validate_manifest(m: &Value) -> Result<(), String> {
     }
     let version = field(m, "image_version")?;
     let v = order_for(distro, version)?;
-    let upstream = version.split_once("-r").map_or(version, |(base, _)| base);
+    let upstream = version.split_once('-').map_or(version, |(base, _)| base);
     let revision = size(m, "wsx_revision")?;
-    if (v[3] != 0 && revision != v[3])
+    if (version.contains("-r") && revision != v[3])
         || field(m, "upstream_release")?.trim_start_matches('v') != upstream
     {
         return Err("Manifest version components disagree".into());
     }
-    if m["architecture"] != "x86_64" || m["archive_format"] != "tar.zst" {
+    let format = release_archive_format(distro, version);
+    if m["architecture"] != "x86_64" || m["archive_format"] != format {
         return Err("Unsupported architecture/archive format".into());
     }
-    if field(m, "asset_name")? != format!("{}-x86_64.rootfs.tar.zst", image_tag(distro, version)) {
+    if field(m, "asset_name")? != format!("{}-x86_64.rootfs.{format}", image_tag(distro, version)) {
         return Err("Archive name mismatch".into());
     }
     for key in ["sha256", "build_identity"] {
@@ -190,7 +211,7 @@ pub(crate) fn validate_manifest(m: &Value) -> Result<(), String> {
     } else if !hex(field(m, "upstream_commit")?, 40) {
         return Err("Invalid commit: upstream_commit".into());
     }
-    if distro == "WSX-omarchy" && v[3] == 0 && !hex(field(m, "upstream_image_sha256")?, 64) {
+    if distro == "WSX-omarchy" && !version.contains("-r") && !hex(field(m, "upstream_image_sha256")?, 64) {
         return Err("Invalid Omarchy upstream ISO digest".into());
     }
     archive_assets(m)?;
