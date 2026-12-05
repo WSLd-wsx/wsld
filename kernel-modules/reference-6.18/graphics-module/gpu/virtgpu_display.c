@@ -305,7 +305,7 @@ virtio_gpu_user_framebuffer_create(struct drm_device *dev,
 	u32 native_format = 0;
 	bool opaque = false;
 	bool explicit_opaque = (mode_cmd->flags & DRM_MODE_FB_MODIFIERS) &&
-	                       mode_cmd->modifier[0] == WSX_OPAQUE_DRM_MODIFIER;
+	                       WSX_IS_OPAQUE_DRM_MODIFIER(mode_cmd->modifier[0]);
 	int ret;
 
 	obj = drm_gem_object_lookup(file_priv, mode_cmd->handles[0]);

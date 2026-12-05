@@ -176,7 +176,7 @@ fn quoted(value: &str) -> String {
     out.push('"');
     out
 }
-pub fn spawn_graphics(exe: &Path, args: &[&str], dir: &Path, sync_fd: bool, opaque_modifier: bool) -> Result<(Process, String), String> {
+pub fn spawn_graphics(exe: &Path, args: &[&str], dir: &Path, sync_fd: bool, opaque_modifier: u8) -> Result<(Process, String), String> {
     spawn_owned(exe, args, dir, "native.stdout", "native.stderr", Some((sync_fd, opaque_modifier)))
 }
 pub fn spawn_session(exe: &Path, args: &[&str], dir: &Path) -> Result<(Process, String), String> {
@@ -188,7 +188,7 @@ fn spawn_owned(
     dir: &Path,
     stdout: &str,
     stderr: &str,
-    graphics_profile: Option<(bool, bool)>,
+    graphics_profile: Option<(bool, u8)>,
 ) -> Result<(Process, String), String> {
     let exe_text = exe
         .to_str()
@@ -268,8 +268,8 @@ fn spawn_owned(
         let overrides = [
             ("WSX_VENUS_WIN32_SYNC_FD", if sync_fd { "1" } else { "0" }),
             ("WSX_VENUS_DEVICE_IDENTITY", if sync_fd { "virtio" } else { "native" }),
-            ("WSX_VENUS_OPAQUE_MODIFIER", if opaque_modifier { "1" } else { "0" }),
-            ("WSX_VENUS_GUEST_PCI_ADDRESS_FILE", if sync_fd || opaque_modifier {
+            ("WSX_VENUS_OPAQUE_MODIFIER", match opaque_modifier { 1 => "1", 2 => "2", _ => "0" }),
+            ("WSX_VENUS_GUEST_PCI_ADDRESS_FILE", if sync_fd || opaque_modifier != 0 {
                 pci_address_file.to_str().ok_or("Guest PCI address path is not valid Unicode")?
             } else { "" }),
         ];

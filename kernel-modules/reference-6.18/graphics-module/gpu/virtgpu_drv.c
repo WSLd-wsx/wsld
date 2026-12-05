@@ -237,7 +237,7 @@ module_exit(virtio_gpu_driver_exit);
 
 MODULE_DEVICE_TABLE(virtio, id_table);
 MODULE_DESCRIPTION("Virtio GPU driver");
-MODULE_INFO(wsx_opaque_modifier_abi, "1");
+MODULE_INFO(wsx_opaque_modifier_abi, "2");
 MODULE_LICENSE("GPL and additional rights");
 MODULE_AUTHOR("Dave Airlie <airlied@redhat.com>");
 MODULE_AUTHOR("Gerd Hoffmann <kraxel@redhat.com>");

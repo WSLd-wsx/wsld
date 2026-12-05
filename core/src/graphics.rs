@@ -192,7 +192,7 @@ pub enum OwnerRenderingPath {
     Opaque,
     Staging,
     LinearDirect,
-    StockOpaque,
+    StockOpaque(u8),
 }
 
 impl OwnerRenderingPath {
@@ -206,27 +206,29 @@ impl OwnerRenderingPath {
         }
     }
     pub fn machine_path(self) -> OwnerPathChoice {
-        match self { Self::Opaque | Self::LinearDirect | Self::StockOpaque => OwnerPathChoice::ZeroCopy, Self::Staging => OwnerPathChoice::StagingCopy }
+        match self { Self::Opaque | Self::LinearDirect | Self::StockOpaque(_) => OwnerPathChoice::ZeroCopy, Self::Staging => OwnerPathChoice::StagingCopy }
     }
     pub fn as_str(self) -> &'static str {
-        match self { Self::Opaque | Self::StockOpaque => "opaque-v1", Self::LinearDirect => "linear-zero-copy", Self::Staging => "staging-copy" }
+        match self { Self::Opaque | Self::StockOpaque(_) => "opaque-v1", Self::LinearDirect => "linear-zero-copy", Self::Staging => "staging-copy" }
     }
     /// Guest sharing and Windows transport are independently negotiated.
     pub fn guest_sharing_path(self) -> &'static str {
-        match self { Self::Opaque => "opaque-v1", Self::Staging | Self::LinearDirect | Self::StockOpaque => "linear-v1" }
+        match self { Self::Opaque => "opaque-v1", Self::Staging | Self::LinearDirect | Self::StockOpaque(_) => "linear-v1" }
     }
 }
 
 /// Route stock graphics only through capabilities declared by the checked pair.
 pub(crate) fn select_stock_zero_copy(
-    capabilities: &[serde_json::Value], kernel_opaque: bool, optimal: bool, linear: bool,
+    capabilities: &[serde_json::Value], kernel_opaque: u8, optimal: bool, linear: bool,
 ) -> Option<OwnerRenderingPath> {
     let has = |name: &str| capabilities.iter().any(|capability| capability == name);
     if !has("win32-sync-fd-bridge-v1") {
         return None;
     }
-    if kernel_opaque && optimal && has("stock-opaque-modifier-v1") {
-        Some(OwnerRenderingPath::StockOpaque)
+    if kernel_opaque == 2 && optimal && has("stock-opaque-modifier-v2") {
+        Some(OwnerRenderingPath::StockOpaque(2))
+    } else if matches!(kernel_opaque, 1 | 2) && optimal && has("stock-opaque-modifier-v1") {
+        Some(OwnerRenderingPath::StockOpaque(1))
     } else if linear {
         Some(OwnerRenderingPath::LinearDirect)
     } else {
@@ -408,11 +410,15 @@ mod tests {
         use super::{select_stock_zero_copy as select, OwnerRenderingPath as Path};
         use serde_json::json;
         let complete = [json!("win32-sync-fd-bridge-v1"), json!("stock-opaque-modifier-v1")];
-        assert_eq!(select(&complete, true, true, true), Some(Path::StockOpaque));
-        assert_eq!(select(&complete, false, true, true), Some(Path::LinearDirect));
-        assert_eq!(select(&complete, true, false, false), None);
-        assert_eq!(select(&complete[..1], true, true, true), Some(Path::LinearDirect));
-        assert_eq!(select(&[], true, true, true), None);
+        assert_eq!(select(&complete, 1, true, true), Some(Path::StockOpaque(1)));
+        assert_eq!(select(&complete, 0, true, true), Some(Path::LinearDirect));
+        assert_eq!(select(&complete, 1, false, false), None);
+        assert_eq!(select(&complete[..1], 1, true, true), Some(Path::LinearDirect));
+        assert_eq!(select(&[], 1, true, true), None);
+        let both = [complete[0].clone(), complete[1].clone(), json!("stock-opaque-modifier-v2")];
+        assert_eq!(select(&both, 2, true, true), Some(Path::StockOpaque(2)));
+        assert_eq!(select(&both, 1, true, true), Some(Path::StockOpaque(1)));
+        assert_eq!(select(&complete, 2, true, true), Some(Path::StockOpaque(1)));
     }
 
     #[test]
@@ -498,9 +504,9 @@ mod tests {
         use serde_json::json;
         assert_eq!(OwnerRenderingPath::admit_preflight(&json!("opaque-v1")).unwrap().as_str(), "opaque-v1");
         assert_eq!(OwnerRenderingPath::Opaque.guest_sharing_path(), "opaque-v1");
-        assert_eq!(OwnerRenderingPath::StockOpaque.guest_sharing_path(), "linear-v1");
-        assert_eq!(OwnerRenderingPath::StockOpaque.as_str(), "opaque-v1");
-        assert_eq!(OwnerRenderingPath::StockOpaque.machine_path(), super::OwnerPathChoice::ZeroCopy);
+        assert_eq!(OwnerRenderingPath::StockOpaque(1).guest_sharing_path(), "linear-v1");
+        assert_eq!(OwnerRenderingPath::StockOpaque(1).as_str(), "opaque-v1");
+        assert_eq!(OwnerRenderingPath::StockOpaque(1).machine_path(), super::OwnerPathChoice::ZeroCopy);
 
         assert_eq!(OwnerRenderingPath::admit_preflight(&json!("linear-v1")).unwrap().as_str(), "staging-copy");
 

@@ -219,7 +219,7 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw 'MPL dependency source verification failed' }
           $materialsHash = (Get-FileHash "$package/wsx-community-materials.zip" -Algorithm SHA256).Hash.ToLowerInvariant()
           [IO.File]::WriteAllText("$package/SHA256SUMS", "$hash  wsx-community-windows-x64.zip`n$materialsHash  wsx-community-materials.zip`n")
-          python wsld/scripts/audit-community-package.py "$package/wsx-community-windows-x64.zip" "$package/community-audit.json" --kernel-evidence "$package/kernel-source-evidence.zip"
+          python wsld/scripts/audit-community-package.py "$package/wsx-community-windows-x64.zip" "$package/community-audit.json" --kernel-evidence "$package/kernel-source-evidence.zip" --require-egl-modifier
           if ($LASTEXITCODE -ne 0) { throw 'Community package evidence audit failed' }
           "Community version: $env:COMMUNITY_VERSION`nSource commit: $env:SOURCE_COMMIT`nRuntime release: $env:RUNTIME_TAG asset $env:RUNTIME_ASSET`nRuntime SHA-256: $env:RUNTIME_SHA256`nKernel modules: $env:KERNEL_TAG`nWSX-Service image SHA-256: $env:WSX_SERVICE_IMAGE_SHA256`nZIP SHA-256: $hash" | Set-Content "$package/build-provenance.txt"
       - name: Save Cargo registry cache

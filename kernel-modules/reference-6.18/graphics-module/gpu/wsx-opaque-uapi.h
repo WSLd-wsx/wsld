@@ -14,6 +14,10 @@
 #define WSX_IMPLICIT_SCANOUT_FEATURE 16
 /* Device-local experimental token, carried by the existing modifier ABI. */
 #define WSX_OPAQUE_DRM_MODIFIER 0xff57535800000001ULL
+/* Both 32-bit halves must fit in a signed EGLint. */
+#define WSX_OPAQUE_DRM_MODIFIER_EGL 0x7f57535800000001ULL
+#define WSX_IS_OPAQUE_DRM_MODIFIER(m) ((m) == WSX_OPAQUE_DRM_MODIFIER || \
+                                       (m) == WSX_OPAQUE_DRM_MODIFIER_EGL)
 #define WSX_OPAQUE_COMMAND 0x57535810u
 #define WSX_OPAQUE_RESPONSE 0x57535811u
 #define WSX_OPAQUE_MAGIC 0x4f585357u

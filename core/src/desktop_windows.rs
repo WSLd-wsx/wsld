@@ -471,7 +471,7 @@ fn adapter(dir: &Path, action: &str, args: &[&str]) -> Result<Value, String> {
         .map_err(|e| format!("Invalid Windows adapter response: {e}"))
 }
 
-fn launch_native(dir: &Path, exe: &Path, vm: &str, instance: &str, sync_fd: bool, opaque_modifier: bool) -> Result<Value, String> {
+fn launch_native(dir: &Path, exe: &Path, vm: &str, instance: &str, sync_fd: bool, opaque_modifier: u8) -> Result<Value, String> {
     let vm = format!("{{{}}}", vm.trim_matches(['{', '}']));
     let (child, created) = crate::platform::process::spawn_graphics(exe, &["--direct", &vm, instance], dir, sync_fd, opaque_modifier)?;
     let receipt = json!({"pid":child.id(),"creation_filetime":created,"vm":vm,"instance":instance,"executable":exe,
@@ -1170,8 +1170,11 @@ fn start_inner(
         == GraphicsSupport::Supported
         && crate::graphics::opaque_acceptance_support(&opaque_observation, &json!("opaque-v1"))
             == GraphicsSupport::Supported;
-    let kernel_opaque = preflight["opaque_modifier_abi"] == true;
-    let stock_direct = if stock_linear && win32_sync && (linear_supported || kernel_opaque && optimal_supported) {
+    let kernel_opaque = match &preflight["opaque_modifier_abi"] {
+        Value::Bool(true) => 1,
+        value => value.as_u64().filter(|abi| matches!(abi, 1 | 2)).unwrap_or(0) as u8,
+    };
+    let stock_direct = if stock_linear && win32_sync && (linear_supported || kernel_opaque != 0 && optimal_supported) {
         if let Some(root) = product_root {
             let directory = root.join("zero-copy");
             if directory.try_exists().map_err(|e| format!("Inspect zero-copy bundle: {e}"))? {
@@ -1377,7 +1380,11 @@ fn start_inner(
             .ok_or("Native component declaration disappeared before launch")?;
     }
     let sync_fd = stock_linear;
-    let mut native = launch_native(dir, &native_executable, field(&observed, "vm")?, field(&observed, "instance")?, sync_fd, owner_rendering_path == OwnerRenderingPath::StockOpaque)?;
+    let modifier_abi = match owner_rendering_path {
+        OwnerRenderingPath::StockOpaque(abi) => abi,
+        _ => 0,
+    };
+    let mut native = launch_native(dir, &native_executable, field(&observed, "vm")?, field(&observed, "instance")?, sync_fd, modifier_abi)?;
     native["guest_protocol"] = profile["guest_protocol"].clone();
     if use_v2 { native["guest_protocol_major"] = json!(2); }
     let log = Path::new(field(&native, "log")?);
@@ -1434,7 +1441,7 @@ fn start_inner(
         &serde_json::to_vec_pretty(&prepared).map_err(|e| e.to_string())?,
     )?;
 
-    if stock_linear || owner_rendering_path == OwnerRenderingPath::StockOpaque {
+    if stock_linear || modifier_abi != 0 {
         if let Some(address) = prepared["drm_pci_address"].as_str() {
             let valid = address.len() == 12 && address.bytes().enumerate().all(|(i, byte)| {
                 match i {
@@ -1594,7 +1601,7 @@ mod tests {
             ],
             &dir,
             false,
-            false,
+            0,
         )
         .unwrap();
         write_new(

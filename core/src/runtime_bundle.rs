@@ -170,7 +170,7 @@ pub(crate) fn verify(
     }
     let mut native = BTreeSet::new();
     for capability in &manifest.native_capabilities {
-        if !["view-detach-v1", "vm-exit-aperture-v1", "external-lifetime-v1", "guest-protocol-v1", "plasma-retirement-v1", "guest-bootstrap-v2", "session-profile-cwd-v1", "win32-sync-fd-bridge-v1", "stock-opaque-modifier-v1"].contains(&capability.as_str())
+        if !["view-detach-v1", "vm-exit-aperture-v1", "external-lifetime-v1", "guest-protocol-v1", "plasma-retirement-v1", "guest-bootstrap-v2", "session-profile-cwd-v1", "win32-sync-fd-bridge-v1", "stock-opaque-modifier-v1", "stock-opaque-modifier-v2"].contains(&capability.as_str())
             || !native.insert(capability.as_str()) {
             return Err("Unsupported or duplicated Native capability".into());
         }

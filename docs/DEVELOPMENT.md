@@ -39,6 +39,14 @@ Tauri/Wry declare MIT OR Apache-2.0, Tao Apache-2.0, webview2-com MIT in the
 inspected pinned baseline. This is not a complete transitive audit or acceptance
 of WebView2 redistribution terms. No runtime auto-installer is included.
 
+## Community graphics pairing
+
+The Community release audit requires the EGL-compatible opaque modifier in the
+zero-copy Native pair and ABI 2 in every packaged kernel group. Publish the
+updated Native runtime and rebuild the kernel-module release before running
+the Community release workflow. Core still negotiates the original modifier
+with older verified components and uses the available linear path when needed.
+
 ## Guest protocol regression
 
 See [ADR 013](ADR-013.md) for the current wire boundary and evidence.

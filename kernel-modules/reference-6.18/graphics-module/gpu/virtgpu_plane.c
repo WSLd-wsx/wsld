@@ -604,7 +604,8 @@ struct drm_plane *virtio_gpu_plane_init(struct virtio_gpu_device *vgdev,
 	int nformats;
 	const u64 *modifiers = NULL;
 	static const u64 wsx_modifiers[] = {
-		WSX_OPAQUE_DRM_MODIFIER, DRM_FORMAT_MOD_LINEAR, DRM_FORMAT_MOD_INVALID,
+		WSX_OPAQUE_DRM_MODIFIER_EGL, WSX_OPAQUE_DRM_MODIFIER,
+		DRM_FORMAT_MOD_LINEAR, DRM_FORMAT_MOD_INVALID,
 	};
 
 	if (type == DRM_PLANE_TYPE_PRIMARY &&

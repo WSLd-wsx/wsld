@@ -23,7 +23,7 @@ def digest(stream):
     return h.hexdigest()
 
 
-def audit(package, output, kernel_evidence=None):
+def audit(package, output, kernel_evidence=None, require_egl_modifier=False):
     if output.exists():
         raise ValueError('Audit output already exists')
     with package.open('rb') as f:
@@ -38,6 +38,13 @@ def audit(package, output, kernel_evidence=None):
             if item is None or item.file_size < 1 or item.file_size > limit:
                 raise ValueError('Missing or invalid package evidence: ' + name)
             return z.read(item)
+        if require_egl_modifier:
+            runtime = json.loads(read('graphics/product/zero-copy/component-manifest.json'))
+            capabilities = runtime.get('native_capabilities', [])
+            if runtime.get('mode') != 'zero-copy' or not {
+                    'win32-sync-fd-bridge-v1', 'stock-opaque-modifier-v1',
+                    'stock-opaque-modifier-v2'}.issubset(capabilities):
+                raise ValueError('Community zero-copy runtime is missing the EGL modifier ABI 2 pair')
         for name in HOST:
             item = files.get('licenses/native-host/' + name)
             if item is None or item.file_size < 1:
@@ -94,6 +101,16 @@ def audit(package, output, kernel_evidence=None):
                 actual = digest(f)
             if actual != entry['sha256']:
                 raise ValueError('Kernel archive digest mismatch: ' + name)
+            if require_egl_modifier:
+                with z.open(item) as stream, tarfile.open(fileobj=stream, mode='r|gz') as archive:
+                    gpu_modules = [
+                        archive.extractfile(member).read()
+                        for member in archive
+                        if member.name == 'virtio-gpu.ko' and member.isfile()
+                        and 0 < member.size <= 32 * 1024 * 1024
+                    ]
+                if len(gpu_modules) != 1 or b'wsx_opaque_modifier_abi=2\0' not in gpu_modules[0]:
+                    raise ValueError('Community kernel archive is missing EGL modifier ABI 2: ' + name)
             modules.append({'kernel_version': entry.get('kernel_version'), 'archive': name, 'sha256': actual, 'bytes': item.file_size})
     evidence_sha = None
     if kernel_evidence is not None:
@@ -118,8 +135,10 @@ def main():
     parser.add_argument('package', type=Path)
     parser.add_argument('output', type=Path)
     parser.add_argument('--kernel-evidence', type=Path)
+    parser.add_argument('--require-egl-modifier', action='store_true')
     args = parser.parse_args()
-    print(json.dumps(audit(args.package, args.output, args.kernel_evidence), sort_keys=True))
+    print(json.dumps(audit(args.package, args.output, args.kernel_evidence,
+                           args.require_egl_modifier), sort_keys=True))
 
 
 if __name__ == '__main__':
