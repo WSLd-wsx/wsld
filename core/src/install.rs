@@ -234,7 +234,7 @@ mod tests {
     }
 
     #[test]
-    fn official_omarchy_run_id_admits_only_xz() {
+    fn official_omarchy_run_id_requires_the_declared_codec_name() {
         let mut release = manifest();
         let tag = "WSX-Omarchy-4.5.0-47480989960";
         release["image_version"] = "4.5.0-47480989960".into();
@@ -245,6 +245,43 @@ mod tests {
         assert!(admit_manifest(tag, Channel::PreRelease, &release).is_ok());
         release["archive_format"] = "tar.zst".into();
         assert!(admit_manifest(tag, Channel::PreRelease, &release).is_err());
+    }
+
+    #[test]
+    fn split_xz_is_admitted_for_each_distribution() {
+        for (distro, version) in [
+            ("WSX-omarchy", "4.5.0-r11"),
+            ("WSX-ubuntu", "26.04.1"),
+            ("WSX-cachyos-plasma", "2026.11.1-r11"),
+        ] {
+            let mut release = manifest();
+            let tag = crate::catalog::image_tag(distro, version);
+            let archive = format!("{tag}-x86_64.rootfs.tar.xz");
+            release["distribution_id"] = distro.into();
+            release["image_version"] = version.into();
+            release["upstream_release"] = version.split('-').next().unwrap().into();
+            release["upstream_image_sha256"] = "b".repeat(64).into();
+            release["archive_format"] = "tar.xz".into();
+            release["asset_name"] = archive.clone().into();
+            if distro == "WSX-cachyos-plasma" {
+                release["cpu_requirements"] = serde_json::json!({"architecture_level": "x86-64-v3"});
+            }
+            release["archive_parts"] = serde_json::json!([
+                {"size": 40, "sha256": "a".repeat(64)},
+                {"size": 60, "sha256": "b".repeat(64)}
+            ]);
+            assert!(crate::catalog::validate_manifest(&release).is_ok(), "{tag}");
+            let paths = crate::catalog::archive_paths(std::path::Path::new("cache"), &release).unwrap();
+            assert_eq!(paths[1].file_name().unwrap(), format!("{archive}.part02").as_str());
+            let mut names = crate::catalog::PAYLOAD_METADATA.into_iter()
+                .chain(crate::catalog::SOURCE_ARCHIVES_V2).map(str::to_owned)
+                .chain(paths.iter().map(|path| path.file_name().unwrap().to_str().unwrap().to_owned()))
+                .collect();
+            assert!(crate::candidate::payload_names_match(&tag, &names));
+            names.remove(&format!("{archive}.part01"));
+            names.insert(format!("{archive}.part03"));
+            assert!(!crate::candidate::payload_names_match(&tag, &names));
+        }
     }
 
     #[test]

@@ -173,29 +173,30 @@ pub fn fetch(tag: &str, token: Option<&str>) -> Result<Value, String> {
     #[cfg(not(windows))] { let _ = token; Err("Downloads require Windows WinHTTP".into()) }
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, test))]
 pub(crate) fn payload_names_match(tag: &str, names: &std::collections::BTreeSet<String>) -> bool {
     let Ok(request) = Request::parse(tag) else { return false };
     let Some(version) = request.version else { return false };
-    let format = catalog::release_archive_format(&request.distribution, &version);
-    let archive = format!("{tag}-x86_64.rootfs.{format}");
-    let metadata = ["manifest.json", "SHA256SUMS", "sources.json", "validation.json"];
-    let allowed = |extra: &[&str]| {
-        metadata.into_iter().chain([archive.as_str()]).chain(extra.iter().copied())
-            .map(str::to_owned).collect::<std::collections::BTreeSet<_>>()
-    };
-    if names == &allowed(&[])
-        || names == &allowed(&["component-sources.tar", "component-materials.json", "component-source.json"])
-        || names == &allowed(&["image-recipe.tar.gz", "graphics-sources.json", "component-source.json"])
-    {
-        return true;
+    if catalog::image_tag(&request.distribution, &version) != tag {
+        return false;
     }
-    let parts = names.len().saturating_sub(metadata.len());
-    tag.starts_with("WSX-Omarchy-")
-        && (2..=catalog::MAX_ARCHIVE_PARTS).contains(&parts)
-        && names == &metadata.into_iter().map(str::to_owned)
-            .chain((1..=parts).map(|index| catalog::archive_part_name(&archive, index)))
-            .collect()
+    // The manifest binds the codec and asset names after download. Before
+    // downloading accept only the finite set of canonical payload layouts.
+    catalog::ARCHIVE_FORMATS.into_iter().any(|format| {
+        let archive = format!("{tag}-x86_64.rootfs.{format}");
+        [&[][..], &catalog::SOURCE_ARCHIVES_V1[..], &catalog::SOURCE_ARCHIVES_V2[..]]
+            .into_iter().any(|sources| {
+                let metadata = catalog::PAYLOAD_METADATA.into_iter().chain(sources.iter().copied());
+                let parts = names.len().saturating_sub(catalog::PAYLOAD_METADATA.len() + sources.len());
+                let archive_names = match parts {
+                    1 => vec![archive.clone()],
+                    2..=catalog::MAX_ARCHIVE_PARTS => (1..=parts)
+                        .map(|index| catalog::archive_part_name(&archive, index)).collect(),
+                    _ => return false,
+                };
+                names == &metadata.map(str::to_owned).chain(archive_names).collect()
+            })
+    })
 }
 
 #[cfg(windows)]

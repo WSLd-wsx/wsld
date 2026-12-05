@@ -242,16 +242,26 @@ fn import_image(
         if let Some(error) = local_pin.is_none().then(|| crate::cleanup::record_cache_use(&cache, tag).err()).flatten() {
             eprintln!("Cache maintenance tracking unavailable: {error}");
         }
-        let required = manifest["installation_space_required"]
-            .as_u64()
-            .ok_or("Missing installation space estimate")?;
-        let budget = crate::install::tar_budget(crate::candidate::available(&root)?, required)?;
-        let max_tar_bytes = explicit_tar_limit.unwrap_or(budget);
-        if max_tar_bytes == 0 || max_tar_bytes > budget {
-            return Err(
-                "Explicit tar limit exceeds available workspace or the 64 GiB limit".into(),
-            );
-        }
+        let xz = manifest["archive_format"] == "tar.xz";
+        let available = crate::candidate::available(&root)?;
+        let max_tar_bytes = if xz {
+            let unpacked = manifest["unpacked_size"].as_u64().ok_or("Missing estimated unpacked size")?;
+            let minimum = unpacked.checked_add(1024 * 1024 * 1024)
+                .ok_or("Import space requirement exceeds the supported limit")?;
+            if available < minimum {
+                return Err(format!("Insufficient free space for streaming WSL import: {} bytes available, at least {minimum} bytes required", available));
+            }
+            0
+        } else {
+            let required = manifest["installation_space_required"]
+                .as_u64().ok_or("Missing installation space estimate")?;
+            let budget = crate::install::tar_budget(available, required)?;
+            let max_tar_bytes = explicit_tar_limit.unwrap_or(budget);
+            if max_tar_bytes == 0 || max_tar_bytes > budget {
+                return Err("Explicit tar limit exceeds available workspace or the 64 GiB limit".into());
+            }
+            max_tar_bytes
+        };
         let nonce = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_err(|e| e.to_string())?
@@ -290,9 +300,11 @@ fn import_image(
             return Err("Instance disk directory already exists".into());
         }
         let tar_parent = crate::candidate::temporary_root(&root)?.join("import-tar");
-        crate::candidate::reject_reparse(&tar_parent)?;
-        fs::create_dir_all(&tar_parent).map_err(|e| format!("Create import tar directory: {e}"))?;
-        crate::candidate::reject_reparse(&tar_parent)?;
+        if !xz {
+            crate::candidate::reject_reparse(&tar_parent)?;
+            fs::create_dir_all(&tar_parent).map_err(|e| format!("Create import tar directory: {e}"))?;
+            crate::candidate::reject_reparse(&tar_parent)?;
+        }
         let tar = tar_parent.join(format!("{id}.tar"));
         let mut index = store.read()?;
         index.instances.push(crate::store::Instance {
@@ -320,30 +332,31 @@ fn import_image(
         let archives = crate::catalog::archive_paths(&cache, &manifest)?;
         let archive_size = manifest["compressed_size"].as_u64().ok_or("Missing compressed size")?;
         let archive_hash = manifest["sha256"].as_str().ok_or("Missing archive hash")?;
-        let xz = manifest["archive_format"] == "tar.xz";
         let prepared = if xz {
-            eprintln!("Staging verified xz import stream for {registration}");
-            crate::decode::stage_xz(&archives, &tar, archive_size, archive_hash)
+            eprintln!("Verifying xz volumes for {registration}");
+            crate::decode::open_verified_xz(&archives, archive_size, archive_hash).map(Some)
         } else {
             eprintln!("Decoding verified rootfs to tar for {registration} (limit {max_tar_bytes} bytes)");
             crate::decode::decode_parts_to_tar(
                 &archives, &tar, max_tar_bytes, archive_size, archive_hash,
                 manifest["unpacked_size"].as_u64().ok_or("Missing estimated unpacked size")?,
-            ).map(|_| ())
+            ).map(|_| None)
         };
-        if let Err(error) = prepared {
-            if owned {
-                check_name(&registration, &root, &store)
-                    .map_err(|cleanup| format!("{error}; automatic preparation cleanup failed: {cleanup}"))?;
-                if error == "Decoded tar exceeds output limit; partial file retained" {
-                    return Err(format!("Decoded tar is larger than the available {max_tar_bytes}-byte workspace. Free more disk space and retry; the verified download was retained."));
+        let mut xz_volumes = match prepared {
+            Ok(reader) => reader,
+            Err(error) => {
+                if owned {
+                    check_name(&registration, &root, &store)
+                        .map_err(|cleanup| format!("{error}; automatic preparation cleanup failed: {cleanup}"))?;
+                    if error == "Decoded tar exceeds output limit; partial file retained" {
+                        return Err(format!("Decoded tar is larger than the available {max_tar_bytes}-byte workspace. Free more disk space and retry; the verified download was retained."));
+                    }
                 }
+                return Err(error);
             }
-            return Err(error);
-        }
-        // Keep the completed TAR available to WSL and deny deletion or writes
-        // while the import runs. An interrupted process still leaves the journal.
-        let _tar_guard = hold_import_tar(&tar)?;
+        };
+        // Keep the decoded zstd tar readable and protected for the import.
+        let _tar_guard = (!xz).then(|| hold_import_tar(&tar)).transpose()?;
         let mut index = store.read()?;
         index
             .instances
@@ -396,13 +409,22 @@ fn import_image(
             .stdout(Stdio::from(log))
             .stderr(Stdio::from(error))
             .creation_flags(0x08000000);
-        if xz {
-            import.arg("-").stdin(Stdio::from(_tar_guard.try_clone().map_err(|e| e.to_string())?));
+        let status = if let Some(volumes) = xz_volumes.as_mut() {
+            let mut child = import.arg("-").args(["--version", "2"]).stdin(Stdio::piped())
+                .spawn().map_err(|e| format!("Start WSL import; owned state retained: {e}"))?;
+            let sent = match child.stdin.take() {
+                Some(mut input) => std::io::copy(volumes, &mut input),
+                None => Err(std::io::Error::other("WSL import stdin is unavailable")),
+            };
+            let status = child.wait().map_err(|e| format!("Wait for WSL import: {e}"))?;
+            if let Err(error) = sent {
+                return Err(format!("Stream xz volumes to WSL: {error} ({status}); owned disk and diagnostics retained for {registration}"));
+            }
+            status
         } else {
-            import.arg(&tar);
-        }
-        let status = import.args(["--version", "2"]).status()
-            .map_err(|e| format!("Start WSL import; owned state retained: {e}"))?;
+            import.arg(&tar).args(["--version", "2"]).status()
+                .map_err(|e| format!("Start WSL import; owned state retained: {e}"))?
+        };
         if !status.success() {
             return Err(format!("WSL import failed ({status}); owned disk and diagnostics retained for {registration}"));
         }

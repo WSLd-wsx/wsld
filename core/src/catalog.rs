@@ -118,15 +118,13 @@ pub(crate) fn image_tag(distribution: &str, version: &str) -> String {
     format!("{prefix}-{version}")
 }
 
-pub(crate) fn release_archive_format(distribution: &str, version: &str) -> &'static str {
-    if distribution == "WSX-omarchy" && version.split_once('-')
-        .is_some_and(|(_, suffix)| suffix.bytes().all(|byte| byte.is_ascii_digit()))
-    {
-        "tar.xz"
-    } else {
-        "tar.zst"
-    }
-}
+pub(crate) const ARCHIVE_FORMATS: [&str; 2] = ["tar.zst", "tar.xz"];
+pub(crate) const PAYLOAD_METADATA: [&str; 4] =
+    ["manifest.json", "SHA256SUMS", "sources.json", "validation.json"];
+pub(crate) const SOURCE_ARCHIVES_V1: [&str; 3] =
+    ["component-sources.tar", "component-materials.json", "component-source.json"];
+pub(crate) const SOURCE_ARCHIVES_V2: [&str; 3] =
+    ["image-recipe.tar.gz", "graphics-sources.json", "component-source.json"];
 
 pub(crate) fn manifest_tag(manifest: &Value) -> Result<String, String> {
     Ok(image_tag(field(manifest, "distribution_id")?, field(manifest, "image_version")?))
@@ -189,8 +187,8 @@ pub(crate) fn validate_manifest(m: &Value) -> Result<(), String> {
     {
         return Err("Manifest version components disagree".into());
     }
-    let format = release_archive_format(distro, version);
-    if m["architecture"] != "x86_64" || m["archive_format"] != format {
+    let format = field(m, "archive_format")?;
+    if m["architecture"] != "x86_64" || !ARCHIVE_FORMATS.contains(&format) {
         return Err("Unsupported architecture/archive format".into());
     }
     if field(m, "asset_name")? != format!("{}-x86_64.rootfs.{format}", image_tag(distro, version)) {
@@ -291,9 +289,7 @@ fn archive_assets(manifest: &Value) -> Result<BTreeMap<String, Asset>, String> {
     };
     let parts: Vec<Asset> = serde_json::from_value(parts.clone())
         .map_err(|_| "Invalid archive parts")?;
-    if manifest["distribution_id"] != "WSX-omarchy"
-        || field(manifest, "image_version")?.contains("-r")
-        || !(2..=MAX_ARCHIVE_PARTS).contains(&parts.len())
+    if !(2..=MAX_ARCHIVE_PARTS).contains(&parts.len())
         || parts.iter().any(|part| part.size == 0 || part.size >= 1 << 31 || !hex(&part.sha256, 64))
         || parts.iter().map(|part| part.size).sum::<u64>() != compressed
     {
@@ -354,7 +350,7 @@ fn verify_directory_inner(directory: &Path, skip_source_archives: bool) -> Resul
     }
     let assets: BTreeMap<String, Asset> = serde_json::from_value(completion["assets"].clone())
         .map_err(|e| format!("Invalid completion assets: {e}"))?;
-    if !(5..=4 + MAX_ARCHIVE_PARTS).contains(&assets.len()) {
+    if !(5..=PAYLOAD_METADATA.len() + MAX_ARCHIVE_PARTS + SOURCE_ARCHIVES_V1.len()).contains(&assets.len()) {
         return Err("Unsupported completion payload count".into());
     }
     let mut verified_metadata = BTreeMap::new();
@@ -438,12 +434,8 @@ fn verify_directory_inner(directory: &Path, skip_source_archives: bool) -> Resul
     required.extend(archives.keys().cloned());
     let source_names: &[&str] = match m.get("source_delivery_schema") {
         None => &[],
-        Some(Value::Number(n)) if n.as_u64() == Some(1) => &[
-            "component-sources.tar", "component-materials.json", "component-source.json",
-        ],
-        Some(Value::Number(n)) if n.as_u64() == Some(2) => &[
-            "image-recipe.tar.gz", "graphics-sources.json", "component-source.json",
-        ],
+        Some(Value::Number(n)) if n.as_u64() == Some(1) => &SOURCE_ARCHIVES_V1,
+        Some(Value::Number(n)) if n.as_u64() == Some(2) => &SOURCE_ARCHIVES_V2,
         _ => return Err("Unsupported source delivery schema".into()),
     };
     required.extend(source_names.iter().map(|s| s.to_string()));

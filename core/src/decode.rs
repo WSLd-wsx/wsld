@@ -13,7 +13,7 @@ fn check_frame_header(input:&mut impl BufRead)->Result<(),String>{
     if window>100*1024*1024{return Err("Zstd frame window exceeds 100 MiB".into());}Ok(())
 }
 
-struct ArchiveReader {
+pub(crate) struct ArchiveReader {
     files: Vec<File>,
     current: usize,
 }
@@ -54,17 +54,26 @@ impl Read for ArchiveReader {
 }
 
 #[cfg(windows)]
-pub(crate) fn stage_xz(sources: &[PathBuf], destination: &Path, expected_size: u64,
-                       expected_sha256: &str) -> Result<(), String> {
+pub(crate) fn open_verified_xz(sources: &[PathBuf], expected_size: u64,
+                               expected_sha256: &str) -> Result<ArchiveReader, String> {
     use sha2::Digest;
-    let mut reader = ArchiveReader::open(sources)?;
-    let mut output = OpenOptions::new().write(true).create_new(true)
-        .open(destination).map_err(|e| format!("Create import stream: {e}"))?;
+    use std::os::windows::fs::OpenOptionsExt;
+
+    let files = sources.iter().map(|path| {
+        crate::candidate::reject_reparse(path)?;
+        let file = OpenOptions::new().read(true).share_mode(1).open(path)
+            .map_err(|e| format!("Open xz volume: {e}"))?;
+        if !file.metadata().map_err(|e| e.to_string())?.is_file() {
+            return Err("xz volume must be a regular file".into());
+        }
+        Ok(file)
+    }).collect::<Result<_, String>>()?;
+    let mut reader = ArchiveReader { files, current: 0 };
     let mut hash = sha2::Sha256::new();
     let mut total = 0;
     let mut block = [0u8; 128 * 1024];
     loop {
-        let count = reader.read(&mut block).map_err(|e| format!("Read xz archive: {e}"))?;
+        let count = reader.read(&mut block).map_err(|e| format!("Read xz volume: {e}"))?;
         if count == 0 {
             break;
         }
@@ -73,12 +82,12 @@ pub(crate) fn stage_xz(sources: &[PathBuf], destination: &Path, expected_size: u
             return Err("Compressed archive exceeds the verified size".into());
         }
         hash.update(&block[..count]);
-        output.write_all(&block[..count]).map_err(|e| format!("Stage xz import stream: {e}"))?;
     }
     if total != expected_size || format!("{:x}", hash.finalize()) != expected_sha256 {
         return Err("Compressed archive size or SHA-256 mismatch".into());
     }
-    output.sync_all().map_err(|e| format!("Commit xz import stream: {e}"))
+    reader.rewind().map_err(|e| format!("Rewind xz volumes: {e}"))?;
+    Ok(reader)
 }
 
 pub fn decode_to_tar(source:&Path,destination:&Path,max_bytes:u64,expected_size:u64,expected_sha256:&str,estimated_unpacked:u64)->Result<u64,String>{
