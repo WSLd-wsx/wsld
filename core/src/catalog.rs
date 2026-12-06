@@ -65,21 +65,25 @@ pub(crate) fn order_for(distro: &str, value: &str) -> Result<[u64; 4], String> {
         }
         None => (value, 0),
     };
-    if distro != "WSX-ubuntu" {
-        let [major, minor, patch] = semver(base)?;
-        return Ok([major, minor, patch, revision]);
-    }
-    let [year, month, point]: [&str; 3] = base.split('.').collect::<Vec<_>>().try_into()
-        .map_err(|_| "Expected Ubuntu YY.MM.POINT")?;
-    let month = match month {
-        "04" => 4,
-        "10" => 10,
-        _ => return Err("Expected Ubuntu release month 04 or 10".into()),
+    let parts: Vec<_> = base.split('.').collect();
+    let (major, minor, patch) = match parts.as_slice() {
+        [major, minor] => (*major, *minor, 0),
+        [major, minor, patch] => (*major, *minor, numeric(patch)?),
+        _ => return Err("Expected a two- or three-part image version".into()),
     };
-    if year.len() != 2 {
-        return Err("Invalid Ubuntu release year".into());
-    }
-    Ok([numeric(year)?, month, numeric(point)?, revision])
+    let minor = if distro == "WSX-ubuntu" {
+        if major.len() != 2 {
+            return Err("Invalid Ubuntu release year".into());
+        }
+        match minor {
+            "04" => 4,
+            "10" => 10,
+            _ => return Err("Expected Ubuntu release month 04 or 10".into()),
+        }
+    } else {
+        numeric(minor)?
+    };
+    Ok([numeric(major)?, minor, patch, revision])
 }
 pub(crate) fn rolling_ubuntu(distribution: &str, version: &str) -> bool {
     distribution == "WSX-ubuntu" && !version.contains('-')
@@ -498,7 +502,7 @@ pub fn distributions() -> Value {
     json!([
         {"id":"WSX-omarchy","ordering":"numeric major.minor.patch[-rREVISION]","installation":"requires verified public compatibility"},
         {"id":"WSX-cachyos-plasma","ordering":null,"installation":"latest blocked: rolling version policy unresolved"},
-        {"id":"WSX-ubuntu","ordering":"Ubuntu YY.MM.POINT[-rREVISION|-RUN_ID]","installation":"requires verified public compatibility"}
+        {"id":"WSX-ubuntu","ordering":"Ubuntu YY.MM[.POINT][-rREVISION|-RUN_ID]","installation":"requires verified public compatibility"}
     ])
 }
 #[derive(Deserialize)]
@@ -562,8 +566,11 @@ mod tests {
     #[test]
     fn run_ids_use_the_same_parser_for_each_distribution() {
         for (distro, version) in [
+            ("WSX-ubuntu", "26.10"),
             ("WSX-ubuntu", "26.04.1"),
+            ("WSX-omarchy", "4.6"),
             ("WSX-omarchy", "4.6.0"),
+            ("WSX-cachyos-plasma", "2026.11"),
             ("WSX-cachyos-plasma", "2026.11.5"),
         ] {
             let run = format!("{version}-47494029732");
@@ -573,6 +580,8 @@ mod tests {
             assert!(order_for(distro, &format!("{version}-0")).is_err());
         }
         assert!(!rolling_ubuntu("WSX-ubuntu", "26.04.1-47494029732"));
+        assert_eq!(order_for("WSX-ubuntu", "26.10").unwrap(), order_for("WSX-ubuntu", "26.10.0").unwrap());
+        assert!(order_for("WSX-ubuntu", "26.10.1").unwrap() > order_for("WSX-ubuntu", "26.10").unwrap());
     }
 
     #[test]
@@ -602,7 +611,7 @@ mod tests {
         );
         for bad in [
             "wsx-unknown-1.0.0-r1",
-            "WSX-omarchy-1.0",
+            "WSX-omarchy-1",
             "WSX-omarchy-01.0.0-r1",
             "WSX-omarchy-1.0.0-r0",
             "WSX-omarchy-1.0.0-r1-beta",
