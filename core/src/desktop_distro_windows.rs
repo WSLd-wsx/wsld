@@ -646,7 +646,7 @@ fn account(distro: &str, dir: &Path, protocol: bool) -> Result<Value, String> {
         dir,
         "initialization-observation",
         Some(b"{}"),
-        30,
+        60,
     )?)
     .map_err(|e| format!("Invalid Guest account observation: {e}"))
 }
@@ -683,6 +683,7 @@ fn ensure_initialized(distro: &str, dir: &Path, plan: &Value) -> Result<(), Stri
     let mut command = std::process::Command::new(system("wsl.exe")?);
     command.args(["-d", distro, "-u", "root", "--cd", "/", "--exec"]);
     if v2 {
+        eprintln!("Preparing the Linux account setup...");
         let implementation = guest_adapter_implementation(distro, dir, plan)?;
         let implementation = implementation.as_str();
         let exe = std::env::current_exe().map_err(|e| format!("Locate product executable: {e}"))?;

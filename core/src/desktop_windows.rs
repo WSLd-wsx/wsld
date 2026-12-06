@@ -148,7 +148,9 @@ fn guest_adapter_implementation(reg: &str, dir: &Path, plan: &Value) -> Result<S
     let digest = field(&plan["contract"], "guest_profile_sha256")?;
     let mut command = wsl(reg)?;
     command.args(["/usr/bin/head", "-c", "65537", "--", "/usr/lib/wsx/guest-profile.json"]);
-    let raw = captured_bytes(command, dir, "guest-profile", None, 15)?;
+    // This read may start the distro again after the interactive username prompt.
+    // Give it the same cold-start budget as the following Guest bootstrap calls.
+    let raw = captured_bytes(command, dir, "guest-profile", None, 60)?;
     crate::guest_adapter::implementation_from_profile(&raw, digest)
 }
 
