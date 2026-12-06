@@ -44,6 +44,21 @@ jobs:
           path: ${{ runner.temp }}/wsx-service-image/
           if-no-files-found: error
           retention-days: 1
+      - name: Build the Linux Venus ICD
+        run: |
+          set -euo pipefail
+          mkdir "$RUNNER_TEMP/wsx-venus"
+          docker run --rm --platform linux/amd64 \
+            -v "$GITHUB_WORKSPACE/integration/venus-webgpu:/recipe:ro" \
+            -v "$RUNNER_TEMP/wsx-venus:/output" \
+            archlinux@sha256:25f10772416c8021a1a6bbdc2598c76b71645cc405335b52c02d13bdf37059a3 \
+            bash /recipe/build-arch.sh
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: wsx-venus-linux-x64
+          path: ${{ runner.temp }}/wsx-venus/venus-linux-x64/
+          if-no-files-found: error
+          retention-days: 1
   build:
     needs: service-image
     if: ${{ github.ref == 'refs/heads/main' }}
@@ -177,6 +192,10 @@ jobs:
         with:
           name: wsx-service-image
           path: ${{ runner.temp }}/wsx-service-image
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: wsx-venus-linux-x64
+          path: ${{ runner.temp }}/wsx-venus-linux-x64
       - name: Build and package community edition
         shell: pwsh
         env:
@@ -199,7 +218,7 @@ jobs:
           if ($versionInfo.ProductVersion -cne $env:COMMUNITY_VERSION -or $versionInfo.FileVersion -cne $env:COMMUNITY_VERSION) {
             throw 'Community executable version differs from the selected release version'
           }
-          & ./wsld/scripts/package-community-slice.ps1 -ExecutablePackage "$evidence/package" -RuntimePackage "$root/runtime" -GuiNotices "$evidence/gui-notices" -Output $package -KernelSourceLinks "$env:RUNNER_TEMP/KERNEL-SOURCE-LINKS.md" -ServiceImageDirectory $service
+          & ./wsld/scripts/package-community-slice.ps1 -ExecutablePackage "$evidence/package" -RuntimePackage "$root/runtime" -GuiNotices "$evidence/gui-notices" -Output $package -KernelSourceLinks "$env:RUNNER_TEMP/KERNEL-SOURCE-LINKS.md" -ServiceImageDirectory $service -GuestVenusDirectory "$env:RUNNER_TEMP/wsx-venus-linux-x64"
           Copy-Item "$package/wsx-community-slice.zip" "$package/wsx-community-windows-x64.zip"
           $zip = [IO.Compression.ZipFile]::OpenRead("$package/wsx-community-windows-x64.zip")
           try {
@@ -219,7 +238,7 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw 'MPL dependency source verification failed' }
           $materialsHash = (Get-FileHash "$package/wsx-community-materials.zip" -Algorithm SHA256).Hash.ToLowerInvariant()
           [IO.File]::WriteAllText("$package/SHA256SUMS", "$hash  wsx-community-windows-x64.zip`n$materialsHash  wsx-community-materials.zip`n")
-          python wsld/scripts/audit-community-package.py "$package/wsx-community-windows-x64.zip" "$package/community-audit.json" --kernel-evidence "$package/kernel-source-evidence.zip" --require-egl-modifier
+          python wsld/scripts/audit-community-package.py "$package/wsx-community-windows-x64.zip" "$package/community-audit.json" --kernel-evidence "$package/kernel-source-evidence.zip" --require-egl-modifier --require-guest-venus
           if ($LASTEXITCODE -ne 0) { throw 'Community package evidence audit failed' }
           "Community version: $env:COMMUNITY_VERSION`nSource commit: $env:SOURCE_COMMIT`nRuntime release: $env:RUNTIME_TAG asset $env:RUNTIME_ASSET`nRuntime SHA-256: $env:RUNTIME_SHA256`nKernel modules: $env:KERNEL_TAG`nWSX-Service image SHA-256: $env:WSX_SERVICE_IMAGE_SHA256`nZIP SHA-256: $hash" | Set-Content "$package/build-provenance.txt"
       - name: Save Cargo registry cache

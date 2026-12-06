@@ -84,6 +84,17 @@ def assemble(package, runtime, kernel, source, output, service_image_directory=N
         if kernel_manifest.get('kernel_index_sha256') != index_sha:
             raise ValueError('Kernel evidence differs from product index')
         material_names = [name for name in product_names if name in core_files or name.startswith(('licenses/', 'gui-third-party/'))]
+        venus_prefix = 'guest-graphics/venus-linux-x64/'
+        venus_recipe = []
+        if venus_prefix + 'build-manifest.json' in product_set:
+            material_names.extend(name for name in product_names if name.startswith(venus_prefix)
+                                  and name != venus_prefix + 'libvulkan_virtio.so')
+            venus_recipe = ['integration/venus-webgpu/' + name for name in
+                            ('README.md', 'build-arch.sh', 'build.py', 'mesa-26.3.1.patch')]
+            venus_recipe.append('core/guest/browser-interop.py')
+            venus = json.loads(product.read(venus_prefix + 'build-manifest.json'))
+            if file_hash(source / 'integration/venus-webgpu/mesa-26.3.1.patch') != venus['patch_sha256']:
+                raise ValueError('Packaged Venus patch identity differs from source')
         if 'kernel_source_downloads' in kernel_manifest:
             link_name = 'KERNEL-SOURCE-LINKS.md'
             if link_name not in product_set or archive_hash(product, link_name) != archive_hash(evidence, link_name):
@@ -120,6 +131,8 @@ def assemble(package, runtime, kernel, source, output, service_image_directory=N
                 with product.open(name) as src, result.open(notice, 'w', force_zip64=True) as dst:
                     while chunk := src.read(1024 * 1024): dst.write(chunk)
             result.write(kernel, 'kernel-source-evidence.zip')
+            for name in venus_recipe:
+                result.write(source / name, 'guest-venus-source/' + name)
             if service_image_directory:
                 result.write(service_image_directory / 'wsx-service-sources.tar.gz',
                              'wsx-service-sources.tar.gz', compress_type=zipfile.ZIP_STORED)

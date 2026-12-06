@@ -1,0 +1,393 @@
+--- a/src/virtio/vulkan/vn_device_memory.c
++++ b/src/virtio/vulkan/vn_device_memory.c
+@@ -8,6 +8,8 @@
+  * Copyright © 2016 Bas Nieuwenhuizen
+  */
+
++#include <stdio.h>
++#include <stdlib.h>
+ #include "vn_device_memory.h"
+
+ #include "vk_debug_utils.h"
+@@ -134,8 +136,13 @@
+    VkResult result = vn_renderer_bo_create_from_dma_buf(
+       dev->renderer, alloc_info->allocationSize, fd, mem_type->propertyFlags,
+       &bo);
+-   if (result != VK_SUCCESS)
+-      return result;
++   if (result != VK_SUCCESS) {
++      if (getenv("WSX_VENUS_TRACE_EXTERNAL_IMAGES"))
++         fprintf(stderr, "WSX Venus PRIME import failed: result=%d bytes=%llu memory_type=%u flags=0x%x\n",
++                 result, (unsigned long long)alloc_info->allocationSize,
++                 alloc_info->memoryTypeIndex, mem_type->propertyFlags);
++      return result;
++   }
+
+    vn_ring_roundtrip(dev->primary_ring);
+
+@@ -152,6 +159,10 @@
+    };
+    result = vn_device_memory_alloc_simple(dev, mem, &memory_allocate_info);
+    if (result != VK_SUCCESS) {
++      if (getenv("WSX_VENUS_TRACE_EXTERNAL_IMAGES"))
++         fprintf(stderr, "WSX Venus host memory import failed: result=%d resource=%u bytes=%llu memory_type=%u flags=0x%x\n",
++                 result, bo->res_id, (unsigned long long)alloc_info->allocationSize,
++                 alloc_info->memoryTypeIndex, mem_type->propertyFlags);
+       vn_renderer_bo_unref(dev->renderer, bo);
+       return result;
+    }
+--- a/src/virtio/vulkan/vn_image.c
++++ b/src/virtio/vulkan/vn_image.c
+@@ -9,6 +9,7 @@
+  */
+
+ #include "vn_image.h"
++#include "util/os_misc.h"
+
+ #include "vk_format.h"
+ #include "vn_protocol_driver_image.h"
+@@ -525,6 +526,86 @@
+    vk_pnext_set_next(cur, NULL);
+
+    return &local_info->create;
++}
++
++/* Normalize only the three observed Chrome/ANGLE Zink canvas descriptors.
++ * Keep the renderer's exact dedicated image comparison in force.
++ */
++static bool
++vn_wsx_zink_canvas_info(const VkImageCreateInfo *info,
++                        VkExternalMemoryHandleTypeFlagBits renderer_handle_type,
++                        struct vn_image_create_info *local)
++{
++   static const VkFormat view_formats[] = {
++      VK_FORMAT_R8G8B8A8_UNORM,
++      VK_FORMAT_A8B8G8R8_SRGB_PACK32,
++   };
++   const VkImageUsageFlags canvas_usage =
++      VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT |
++      VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
++      VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT;
++   const VkImageUsageFlags feedback = VK_IMAGE_USAGE_ATTACHMENT_FEEDBACK_LOOP_BIT_EXT;
++   if (info->tiling != VK_IMAGE_TILING_OPTIMAL ||
++       info->imageType != VK_IMAGE_TYPE_2D ||
++       info->format != VK_FORMAT_R8G8B8A8_UNORM ||
++       info->samples != VK_SAMPLE_COUNT_1_BIT || info->mipLevels != 1 ||
++       info->arrayLayers != 1 || info->extent.depth != 1 ||
++       info->sharingMode != VK_SHARING_MODE_EXCLUSIVE ||
++       info->initialLayout != VK_IMAGE_LAYOUT_UNDEFINED)
++      return false;
++
++   const VkExternalMemoryImageCreateInfo *external = NULL;
++   const VkImageFormatListCreateInfo *formats = NULL;
++   vk_foreach_struct_const(sType, entry, info->pNext) {
++      switch (sType) {
++      case VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_IMAGE_CREATE_INFO:
++         if (external)
++            return false;
++         external = (const void *)entry;
++         break;
++      case VK_STRUCTURE_TYPE_IMAGE_FORMAT_LIST_CREATE_INFO:
++         if (formats)
++            return false;
++         formats = (const void *)entry;
++         break;
++      default:
++         return false;
++      }
++   }
++   if (!external)
++      return false;
++   const bool exporter = !formats && info->flags == 0 &&
++      info->usage == (canvas_usage | VK_IMAGE_USAGE_STORAGE_BIT);
++   const VkExternalMemoryHandleTypeFlags expected_handles =
++      VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT |
++      (exporter ? VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT : 0);
++   if (external->handleTypes != expected_handles)
++      return false;
++
++   if (formats) {
++      if (info->flags != VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT ||
++          info->usage != (canvas_usage | feedback) ||
++          formats->viewFormatCount != ARRAY_SIZE(view_formats) ||
++          memcmp(formats->pViewFormats, view_formats, sizeof(view_formats)))
++         return false;
++   } else if (!exporter &&
++              !(info->flags == VK_IMAGE_CREATE_ALIAS_BIT && info->usage == canvas_usage)) {
++      return false;
++   }
++
++   local->create = *info;
++   local->create.flags = VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT | VK_IMAGE_CREATE_ALIAS_BIT;
++   local->create.usage = canvas_usage | VK_IMAGE_USAGE_STORAGE_BIT | feedback;
++   local->create.pNext = &local->external;
++   local->external = *external;
++   local->external.handleTypes = renderer_handle_type;
++   local->external.pNext = &local->format_list;
++   local->format_list = (VkImageFormatListCreateInfo) {
++      .sType = VK_STRUCTURE_TYPE_IMAGE_FORMAT_LIST_CREATE_INFO,
++      .viewFormatCount = ARRAY_SIZE(view_formats),
++      .pViewFormats = view_formats,
++   };
++   return true;
+ }
+
+ VKAPI_ATTR VkResult VKAPI_CALL
+@@ -600,9 +681,32 @@
+          (VkImage *)&img);
+ #endif
+    } else {
++      VkImageCreateInfo alias_info;
++      const VkImageUsageFlags canvas_usage =
++         VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT |
++         VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
++      if (external_info &&
++          (external_info->handleTypes & VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT) &&
++          pCreateInfo->tiling == VK_IMAGE_TILING_OPTIMAL &&
++          pCreateInfo->imageType == VK_IMAGE_TYPE_2D &&
++          pCreateInfo->format == VK_FORMAT_R8G8B8A8_UNORM &&
++          pCreateInfo->samples == VK_SAMPLE_COUNT_1_BIT &&
++          pCreateInfo->mipLevels == 1 && pCreateInfo->arrayLayers == 1 &&
++          (pCreateInfo->flags & ~VK_IMAGE_CREATE_ALIAS_BIT) == 0 &&
++          (pCreateInfo->usage & ~VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT) ==
++             canvas_usage &&
++          os_get_option("WSX_VENUS_PROBE_CANVAS_ALIAS")) {
++         alias_info = *pCreateInfo;
++         alias_info.flags |= VK_IMAGE_CREATE_ALIAS_BIT;
++         alias_info.usage |= VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT;
++         pCreateInfo = &alias_info;
++      }
+       struct vn_image_create_info local_info;
+-      if (external_info &&
+-          external_info->handleTypes != renderer_handle_type) {
++      if (os_get_option("WSX_VENUS_PROBE_ZINK_CANVAS") &&
++          vn_wsx_zink_canvas_info(pCreateInfo, renderer_handle_type, &local_info)) {
++         pCreateInfo = &local_info.create;
++      } else if (external_info &&
++                 external_info->handleTypes != renderer_handle_type) {
+          pCreateInfo = vn_image_fix_create_info(
+             pCreateInfo, renderer_handle_type, &local_info);
+       }
+--- a/src/virtio/vulkan/vn_physical_device.c
++++ b/src/virtio/vulkan/vn_physical_device.c
+@@ -1147,6 +1147,10 @@
+ #if !DETECT_OS_WINDOWS
+       physical_dev->external_binary_semaphore_handles =
+          VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_SYNC_FD_BIT;
++      const char *opaque_sync = os_get_option("WSX_VENUS_OPAQUE_SEMAPHORE");
++      if (opaque_sync && !strcmp(opaque_sync, "1"))
++         physical_dev->external_binary_semaphore_handles |=
++            VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_OPAQUE_FD_BIT;
+ #endif
+    }
+ }
+@@ -1165,7 +1169,7 @@
+        VK_EXTERNAL_FENCE_HANDLE_TYPE_SYNC_FD_BIT)
+       exts->KHR_external_fence_fd = true;
+
+-   if (physical_dev->external_binary_semaphore_handles ==
++   if (physical_dev->external_binary_semaphore_handles &
+        VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_SYNC_FD_BIT)
+       exts->KHR_external_semaphore_fd = true;
+
+@@ -2815,7 +2819,20 @@
+       if (renderer_handle_type ==
+              VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT &&
+           pImageFormatInfo->tiling !=
+-             VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT) {
++             VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT &&
++          !(external_info->handleType == VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT &&
++            pImageFormatInfo->tiling == VK_IMAGE_TILING_OPTIMAL &&
++            os_get_option("WSX_VENUS_PROBE_OPTIMAL_OPAQUE_IMAGE"))) {
++         if (os_get_option("WSX_VENUS_TRACE_EXTERNAL_IMAGES")) {
++            fprintf(stderr,
++                    "WSX Venus rejected external image: format=%u tiling=%u usage=0x%x flags=0x%x requested=0x%x transport=0x%x\n",
++                    (unsigned)pImageFormatInfo->format,
++                    (unsigned)pImageFormatInfo->tiling,
++                    (unsigned)pImageFormatInfo->usage,
++                    (unsigned)pImageFormatInfo->flags,
++                    (unsigned)external_info->handleType,
++                    (unsigned)renderer_handle_type);
++         }
+          return vn_error(physical_dev->instance,
+                          VK_ERROR_FORMAT_NOT_SUPPORTED);
+       }
+@@ -2999,9 +3016,10 @@
+          ? physical_dev->external_binary_semaphore_handles
+          : physical_dev->external_timeline_semaphore_handles;
+    if (pExternalSemaphoreInfo->handleType & valid_handles) {
+-      pExternalSemaphoreProperties->compatibleHandleTypes = valid_handles;
++      pExternalSemaphoreProperties->compatibleHandleTypes =
++         pExternalSemaphoreInfo->handleType;
+       pExternalSemaphoreProperties->exportFromImportedHandleTypes =
+-         valid_handles;
++         pExternalSemaphoreInfo->handleType;
+       pExternalSemaphoreProperties->externalSemaphoreFeatures =
+          VK_EXTERNAL_SEMAPHORE_FEATURE_EXPORTABLE_BIT |
+          VK_EXTERNAL_SEMAPHORE_FEATURE_IMPORTABLE_BIT;
+--- a/src/virtio/vulkan/vn_sync.c
++++ b/src/virtio/vulkan/vn_sync.c
+@@ -327,8 +327,6 @@
+    const struct vn_sync_payload *payload = sem->payload;
+
+    if (payload->type == VN_SYNC_TYPE_SYNC) {
+-      assert(sem->sync_fd_export && payload == &sem->permanent);
+-
+       const uint64_t sync_val = 1;
+       const struct vn_renderer_wait wait = {
+          .timeout = UINT64_MAX,
+@@ -341,7 +339,13 @@
+          return false;
+
+       result = vn_renderer_sync_reset(dev->renderer, payload->sync);
+-      return result == VK_SUCCESS;
++      if (result != VK_SUCCESS)
++         return false;
++      if (payload == &sem->temporary) {
++         vn_sync_payload_release(dev, &sem->temporary);
++         sem->payload = &sem->permanent;
++      }
++      return true;
+    }
+
+    assert(payload->type == VN_SYNC_TYPE_IMPORTED_SYNC_FD &&
+@@ -368,7 +372,7 @@
+    sem->temporary.type = VN_SYNC_TYPE_INVALID;
+    sem->payload = &sem->permanent;
+
+-   if (sem->sync_fd_export) {
++   if (sem->local_external_sync) {
+       sem->permanent.type = VN_SYNC_TYPE_SYNC;
+       return vn_renderer_sync_create(dev->renderer, initial_val,
+                                      &sem->payload->sync);
+@@ -432,9 +436,10 @@
+
+    const struct VkExportSemaphoreCreateInfo *export_info =
+       vk_find_struct_const(pCreateInfo->pNext, EXPORT_SEMAPHORE_CREATE_INFO);
+-   sem->sync_fd_export =
++   sem->local_external_sync =
+       export_info && (export_info->handleTypes &
+-                      VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_SYNC_FD_BIT);
++                      (VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_SYNC_FD_BIT |
++                       VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_OPAQUE_FD_BIT));
+
+    VkResult result = vn_semaphore_init_payloads(dev, sem, initial_val, alloc);
+    if (result != VK_SUCCESS)
+@@ -443,7 +448,7 @@
+    if (sem->type == VK_SEMAPHORE_TYPE_TIMELINE &&
+        sem->payload->type == VN_SYNC_TYPE_DEVICE_ONLY &&
+        !VN_PERF(NO_SEMAPHORE_FEEDBACK)) {
+-      assert(!sem->sync_fd_export);
++      assert(!sem->local_external_sync);
+
+       result = vn_sync_feedback_init(dev, &sem->feedback, initial_val);
+       if (result != VK_SUCCESS)
+@@ -451,7 +456,7 @@
+    }
+
+    VkSemaphore sem_handle = vn_semaphore_to_handle(sem);
+-   if (!sem->sync_fd_export) {
++   if (!sem->local_external_sync) {
+       vn_async_vkCreateSemaphore(dev->primary_ring, device, pCreateInfo, NULL,
+                                  &sem_handle);
+    }
+@@ -484,7 +489,7 @@
+    if (!sem)
+       return;
+
+-   if (!sem->sync_fd_export) {
++   if (!sem->local_external_sync) {
+       vn_async_vkDestroySemaphore(dev->primary_ring, device, semaphore, NULL);
+    }
+
+@@ -805,12 +810,35 @@
+    struct vn_device *dev = vn_device_from_handle(device);
+    struct vn_semaphore *sem =
+       vn_semaphore_from_handle(pImportSemaphoreFdInfo->semaphore);
+-   ASSERTED const bool sync_file =
++   const bool sync_file =
+       pImportSemaphoreFdInfo->handleType ==
+       VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_SYNC_FD_BIT;
+    const int fd = pImportSemaphoreFdInfo->fd;
+
+-   assert(sync_file);
++   if (!sync_file) {
++      if (pImportSemaphoreFdInfo->handleType !=
++             VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_OPAQUE_FD_BIT ||
++          sem->type != VK_SEMAPHORE_TYPE_BINARY || fd < 0)
++         return vn_error(dev->instance, VK_ERROR_INVALID_EXTERNAL_HANDLE);
++
++      struct vn_renderer_sync *sync;
++      VkResult result =
++         vn_renderer_sync_create_from_syncobj(dev->renderer, fd, false, &sync);
++      if (result != VK_SUCCESS)
++         return vn_error(dev->instance, result);
++
++      close(fd);
++      vn_sync_payload_release(dev, &sem->temporary);
++      struct vn_sync_payload *target = &sem->temporary;
++      if (!(pImportSemaphoreFdInfo->flags & VK_SEMAPHORE_IMPORT_TEMPORARY_BIT)) {
++         target = &sem->permanent;
++         vn_sync_payload_release(dev, target);
++      }
++      target->type = VN_SYNC_TYPE_SYNC;
++      target->sync = sync;
++      sem->payload = target;
++      return VK_SUCCESS;
++   }
+
+    if (!vn_sync_valid_fd(fd))
+       return vn_error(dev->instance, VK_ERROR_INVALID_EXTERNAL_HANDLE);
+@@ -836,11 +864,22 @@
+       pGetFdInfo->handleType == VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_SYNC_FD_BIT;
+    struct vn_sync_payload *payload = sem->payload;
+
+-   assert(sync_file);
++   if (!sync_file) {
++      if (pGetFdInfo->handleType !=
++             VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_OPAQUE_FD_BIT ||
++          payload->type != VN_SYNC_TYPE_SYNC)
++         return vn_error(dev->instance, VK_ERROR_INVALID_EXTERNAL_HANDLE);
++
++      const int fd =
++         vn_renderer_sync_export_syncobj(dev->renderer, payload->sync, false);
++      if (fd < 0)
++         return vn_error(dev->instance, VK_ERROR_INVALID_EXTERNAL_HANDLE);
++      *pFd = fd;
++      return VK_SUCCESS;
++   }
+
+    int fd = -1;
+    if (payload->type == VN_SYNC_TYPE_SYNC) {
+-      assert(sem->sync_fd_export);
+       fd = vn_renderer_sync_export_syncobj(dev->renderer, payload->sync,
+                                            sync_file);
+       vn_renderer_sync_reset(dev->renderer, payload->sync);
+--- a/src/virtio/vulkan/vn_sync.h
++++ b/src/virtio/vulkan/vn_sync.h
+@@ -62,7 +62,7 @@
+    struct vn_object_base base;
+
+    VkSemaphoreType type;
+-   bool sync_fd_export;
++   bool local_external_sync;
+
+    struct vn_sync_payload *payload;
+
+@@ -102,14 +102,14 @@
+ {
+    struct vn_semaphore *sem = vn_semaphore_from_handle(sem_handle);
+    return sem->payload->type == VN_SYNC_TYPE_IMPORTED_SYNC_FD ||
+-          (sem->payload->type == VN_SYNC_TYPE_SYNC && sem->sync_fd_export);
++          sem->payload->type == VN_SYNC_TYPE_SYNC;
+ }
+
+ static inline bool
+ vn_signal_semaphore_is_sync_fd(VkSemaphore sem_handle)
+ {
+    struct vn_semaphore *sem = vn_semaphore_from_handle(sem_handle);
+-   return sem->permanent.type == VN_SYNC_TYPE_SYNC && sem->sync_fd_export;
++   return sem->payload->type == VN_SYNC_TYPE_SYNC;
+ }
+
+ bool

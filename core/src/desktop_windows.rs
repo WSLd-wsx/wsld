@@ -494,6 +494,41 @@ fn guest_path(reg: &str, path: &Path, dir: &Path) -> Result<String, String> {
 }
 const DISTRO_INIT_MOUNT: [&str; 5] = ["/usr/bin/nsenter", "--target", "1", "--mount", "--"];
 
+fn stage_browser_interop(
+    reg: &str,
+    dir: &Path,
+    uid: u64,
+    instance: &str,
+) -> Result<String, String> {
+    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+    let package = exe
+        .parent()
+        .ok_or("Executable directory unavailable")?
+        .join("guest-graphics")
+        .join("venus-linux-x64");
+    if !package.try_exists().map_err(|e| e.to_string())? {
+        return Ok("asset-unavailable".into());
+    }
+    for filename in ["build-manifest.json", "libvulkan_virtio.so", "virtio_icd.json"] {
+        crate::candidate::reject_reparse(&package.join(filename))?;
+    }
+    let launcher = dir.join("browser-interop.py");
+    write_new(&launcher, include_bytes!("../guest/browser-interop.py"))?;
+    let guest_launcher = guest_path(reg, &launcher, dir)?;
+    let guest_package = guest_path(reg, &package, dir)?;
+    let mut command = wsl(reg)?;
+    command.args(DISTRO_INIT_MOUNT).args([
+        "/usr/bin/python3",
+        "-I",
+        &guest_launcher,
+        "--install",
+        &uid.to_string(),
+        &guest_package,
+        instance.trim_matches(['{', '}']),
+    ]);
+    captured(command, dir, "browser-interop", None, 20)
+}
+
 fn guest_control(reg: &str, dir: &Path, request: Value) -> Result<Value, String> {
     let script = guest_path(reg, &dir.join("desktop-control.py"), dir)?;
     let mut c = wsl(reg)?;
@@ -1514,7 +1549,14 @@ fn start_inner(
                 Some((width, height)) => display::observe_initial_fit(reg, &native, width, height),
                 None => display::fit(reg, &native, dir),
             }.map_err(|e| format!("Desktop started, but display fitting failed: {e}. Host retained; use desktop fit to retry"))?;
-            let result = json!({"display":display,"phase":"first_frame_observed","id":item.id,"registration":reg,"native":native,"diagnostics":dir,"sharing_path":owner_rendering_path.as_str(),"kernel_crc_verified":true,"input_apps_and_retirement_validated":false,"audio":audio_status});
+            let browser = match (modifier_abi, preflight["uid"].as_u64()) {
+                (2, Some(uid)) => match stage_browser_interop(reg, dir, uid, instance) {
+                    Ok(status) => json!({"status":status}),
+                    Err(error) => json!({"status":"unavailable","error":error}),
+                },
+                _ => json!({"status":"unsupported-graphics"}),
+            };
+            let result = json!({"display":display,"phase":"first_frame_observed","id":item.id,"registration":reg,"native":native,"diagnostics":dir,"sharing_path":owner_rendering_path.as_str(),"kernel_crc_verified":true,"input_apps_and_retirement_validated":false,"audio":audio_status,"browser_interop":browser});
             phase(dir, "first_frame_observed", result.clone())?;
             return Ok(result);
         }

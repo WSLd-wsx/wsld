@@ -2,7 +2,7 @@ param([Parameter(Mandatory=$true)][string]$ExecutablePackage,
       [Parameter(Mandatory=$true)][string]$RuntimePackage,
       [Parameter(Mandatory=$true)][string]$GuiNotices,
       [Parameter(Mandatory=$true)][string]$Output,
-      [string]$KernelSourceLinks, [string]$ServiceImageDirectory)
+      [string]$KernelSourceLinks, [string]$ServiceImageDirectory, [string]$GuestVenusDirectory)
 $ErrorActionPreference = 'Stop'
 if (Test-Path -LiteralPath $Output) { throw 'Output already exists' }
 & "$PSScriptRoot\verify-change-license.ps1" -Directory (Split-Path $PSScriptRoot -Parent)
@@ -65,6 +65,16 @@ if ($ServiceImageDirectory) {
     if ($hash -cne $env:WSX_SERVICE_IMAGE_SHA256) { throw 'Service image differs from executable build input' }
     Copy-Item -LiteralPath $image -Destination $serviceRoot
     Copy-Item -LiteralPath (Join-Path $ServiceImageDirectory 'wsx-service-packages.tsv') -Destination $serviceRoot
+}
+if ($GuestVenusDirectory) {
+    $manifest = Get-Content -LiteralPath (Join-Path $GuestVenusDirectory 'build-manifest.json') -Raw | ConvertFrom-Json
+    if ($manifest.mesa_version -cne '26.3.1') { throw 'Unexpected Guest Venus release' }
+    foreach ($name in @('libvulkan_virtio.so','virtio_icd.json')) {
+        $actual = (Get-FileHash -LiteralPath (Join-Path $GuestVenusDirectory $name) -Algorithm SHA256).Hash.ToLowerInvariant()
+        if ($actual -cne $manifest.files.$name) { throw "Guest Venus manifest mismatch: $name" }
+    }
+    $guestGraphics = New-Item -ItemType Directory (Join-Path $content 'guest-graphics')
+    Copy-Item -LiteralPath $GuestVenusDirectory -Destination (Join-Path $guestGraphics 'venus-linux-x64') -Recurse
 }
 Copy-Item -LiteralPath $GuiNotices -Destination (Join-Path $content 'gui-third-party') -Recurse
 Add-Type -AssemblyName System.IO.Compression

@@ -23,7 +23,7 @@ def digest(stream):
     return h.hexdigest()
 
 
-def audit(package, output, kernel_evidence=None, require_egl_modifier=False):
+def audit(package, output, kernel_evidence=None, require_egl_modifier=False, require_guest_venus=False):
     if output.exists():
         raise ValueError('Audit output already exists')
     with package.open('rb') as f:
@@ -45,6 +45,19 @@ def audit(package, output, kernel_evidence=None, require_egl_modifier=False):
                     'win32-sync-fd-bridge-v1', 'stock-opaque-modifier-v1',
                     'stock-opaque-modifier-v2'}.issubset(capabilities):
                 raise ValueError('Community zero-copy runtime is missing the EGL modifier ABI 2 pair')
+        venus = None
+        prefix = 'guest-graphics/venus-linux-x64/'
+        if require_guest_venus or prefix + 'build-manifest.json' in files:
+            venus = json.loads(read(prefix + 'build-manifest.json'))
+            names = ('libvulkan_virtio.so', 'virtio_icd.json')
+            if venus.get('mesa_version') != '26.3.1' or set(venus.get('files', {})) != set(names):
+                raise ValueError('Invalid Guest Venus manifest')
+            for name in names:
+                actual = hashlib.sha256(read(prefix + name, 16 * 1024 * 1024)).hexdigest()
+                if actual != venus['files'][name]:
+                    raise ValueError('Guest Venus checksum mismatch: ' + name)
+            read(prefix + 'arch-build-packages.txt')
+            read(prefix + 'mesa-licenses/MIT')
         for name in HOST:
             item = files.get('licenses/native-host/' + name)
             if item is None or item.file_size < 1:
@@ -126,6 +139,8 @@ def audit(package, output, kernel_evidence=None, require_egl_modifier=False):
               'gui_missing_notice_count': int(match.group(1)),
               'host_dependency_count': len(packages), 'guest_dependency_count': len(guest_lines),
               'scope': 'Component owners are responsible for license and source completeness; this report checks package evidence and does not establish desktop acceptance.'}
+    if venus is not None:
+        result['guest_venus'] = venus
     output.write_text(json.dumps(result, indent=2, sort_keys=True) + '\n', encoding='utf-8')
     return result
 
@@ -136,9 +151,10 @@ def main():
     parser.add_argument('output', type=Path)
     parser.add_argument('--kernel-evidence', type=Path)
     parser.add_argument('--require-egl-modifier', action='store_true')
+    parser.add_argument('--require-guest-venus', action='store_true')
     args = parser.parse_args()
     print(json.dumps(audit(args.package, args.output, args.kernel_evidence,
-                           args.require_egl_modifier), sort_keys=True))
+                           args.require_egl_modifier, args.require_guest_venus), sort_keys=True))
 
 
 if __name__ == '__main__':

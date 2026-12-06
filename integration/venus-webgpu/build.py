@@ -1,0 +1,87 @@
+#!/usr/bin/env python3
+"""Build a side-by-side Mesa Venus ICD for Chromium Vulkan WebGPU."""
+import argparse
+import hashlib
+import json
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+import tarfile
+
+VERSION = "26.3.1"
+ARCHIVE_SHA = "4e4e438eac7b840a9383988cbb7c08dad8041da544b9319fc26d319fa7348961"
+PROTOCOL_COMMIT = "ca19b6358d7cc491bc3e4de76f04c6700876a8fa"
+PROTOCOL_REMOTE = "https://gitlab.freedesktop.org/virgl/venus-protocol.git"
+PATCH = Path(__file__).with_name("mesa-26.3.1.patch").resolve()
+
+
+def sha(path):
+    with path.open("rb") as stream:
+        return hashlib.file_digest(stream, "sha256").hexdigest()
+
+
+def run(*command, cwd):
+    subprocess.run(command, cwd=cwd, check=True)
+
+
+def build(archive, output, jobs):
+    archive = archive.resolve(strict=True)
+    if sha(archive) != ARCHIVE_SHA:
+        raise ValueError("Mesa 26.3.1 archive SHA-256 mismatch")
+    output = output.resolve()
+    output.mkdir(parents=True, exist_ok=False)
+    source = output / f"mesa-{VERSION}"
+    with tarfile.open(archive, "r:xz") as tar:
+        tar.extractall(output, filter="data")
+    run("git", "apply", "--check", str(PATCH), cwd=source)
+    run("git", "apply", str(PATCH), cwd=source)
+    protocol = source / "subprojects/venus-protocol-1.1.3"
+    protocol.mkdir()
+    run("git", "init", "--quiet", cwd=protocol)
+    run("git", "fetch", "--quiet", "--depth", "1", PROTOCOL_REMOTE, PROTOCOL_COMMIT,
+        cwd=protocol)
+    run("git", "checkout", "--quiet", "--detach", PROTOCOL_COMMIT, cwd=protocol)
+
+    work = output / "build"
+    meson = (sys.executable, "-m", "mesonbuild.mesonmain")
+    run(*meson, "setup", str(work), str(source), "--wrap-mode=nodownload",
+        "-Dbuildtype=release", "-Dplatforms=wayland", "-Dgallium-drivers=[]",
+        "-Dvulkan-drivers=virtio", "-Dvulkan-layers=[]", "-Dopengl=false",
+        "-Dglx=disabled", "-Degl=disabled", "-Dgbm=disabled", "-Dllvm=disabled",
+        "-Dvideo-codecs=[]", "-Dbuild-tests=false", "-Dvalgrind=disabled",
+        "-Dlibunwind=disabled", "-Ddisplay-info=disabled", cwd=source)
+    relative = "src/virtio/vulkan/libvulkan_virtio.so"
+    run("ninja", "-C", str(work), "-j", str(jobs), relative, cwd=source)
+    prefix = output / "prefix"
+    prefix.mkdir()
+    driver = prefix / "libvulkan_virtio.so"
+    shutil.copy2(work / relative, driver)
+    shutil.copytree(source / "licenses", prefix / "mesa-licenses")
+    icd = prefix / "virtio_icd.json"
+    icd.write_text(json.dumps({
+        "file_format_version": "1.0.0",
+        "ICD": {"library_path": "./libvulkan_virtio.so", "api_version": "1.4.0"},
+    }, indent=2) + "\n", encoding="utf-8")
+    (prefix / "build-manifest.json").write_text(json.dumps({
+        "mesa_version": VERSION,
+        "mesa_archive_sha256": ARCHIVE_SHA,
+        "venus_protocol_commit": PROTOCOL_COMMIT,
+        "patch_sha256": sha(PATCH),
+        "files": {path.name: sha(path) for path in (driver, icd)},
+    }, indent=2) + "\n", encoding="utf-8")
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("archive", type=Path)
+    parser.add_argument("output", type=Path)
+    parser.add_argument("--jobs", type=int, default=4)
+    args = parser.parse_args()
+    if args.jobs < 1:
+        parser.error("--jobs must be positive")
+    build(args.archive, args.output, args.jobs)
+
+
+if __name__ == "__main__":
+    main()
