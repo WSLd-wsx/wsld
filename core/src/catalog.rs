@@ -54,43 +54,22 @@ pub(crate) fn semver(value: &str) -> Result<[u64; 3], String> {
     }
     Ok([numeric(items[0])?, numeric(items[1])?, numeric(items[2])?])
 }
-pub(crate) fn order(value: &str) -> Result<[u64; 4], String> {
-    let (base, revision) = value.split_once("-r").ok_or("Expected VERSION-rREVISION")?;
-    let v = semver(base)?;
-    let r = numeric(revision)?;
-    if r == 0 {
-        return Err("Revision must be positive".into());
-    }
-    Ok([v[0], v[1], v[2], r])
-}
 pub(crate) fn order_for(distro: &str, value: &str) -> Result<[u64; 4], String> {
-    if distro == "WSX-omarchy" && !value.contains("-r") {
-        let (base, run) = match value.split_once('-') {
-            Some((base, run)) => {
-                let run = numeric(run)?;
-                if run == 0 {
-                    return Err("Run ID must be positive".into());
-                }
-                (base, run)
-            }
-            None => (value, 0),
-        };
-        let [major, minor, patch] = semver(base)?;
-        return Ok([major, minor, patch, run]);
-    }
-    if distro != "WSX-ubuntu" {
-        return order(value);
-    }
-    let (base, revision) = match value.split_once("-r") {
-        Some((base, revision)) => {
-            let revision = numeric(revision)?;
+    let (base, revision) = match value.split_once('-') {
+        Some((base, suffix)) => {
+            let revision = numeric(suffix.strip_prefix('r').unwrap_or(suffix))?;
             if revision == 0 {
-                return Err("Revision must be positive".into());
+                return Err("Revision or run ID must be positive".into());
             }
             (base, revision)
         }
-        None => (value, 0),
+        None if matches!(distro, "WSX-ubuntu" | "WSX-omarchy") => (value, 0),
+        None => return Err("Expected VERSION-rREVISION or VERSION-RUN_ID".into()),
     };
+    if distro != "WSX-ubuntu" {
+        let [major, minor, patch] = semver(base)?;
+        return Ok([major, minor, patch, revision]);
+    }
     let [year, month, point]: [&str; 3] = base.split('.').collect::<Vec<_>>().try_into()
         .map_err(|_| "Expected Ubuntu YY.MM.POINT")?;
     let month = match month {
@@ -104,11 +83,11 @@ pub(crate) fn order_for(distro: &str, value: &str) -> Result<[u64; 4], String> {
     Ok([numeric(year)?, month, numeric(point)?, revision])
 }
 pub(crate) fn rolling_ubuntu(distribution: &str, version: &str) -> bool {
-    distribution == "WSX-ubuntu" && !version.contains("-r")
+    distribution == "WSX-ubuntu" && !version.contains('-')
 }
 
 pub(crate) fn image_tag(distribution: &str, version: &str) -> String {
-    let prefix = if rolling_ubuntu(distribution, version) {
+    let prefix = if distribution == "WSX-ubuntu" && !version.contains("-r") {
         "WSX-Ubuntu"
     } else if distribution == "WSX-omarchy" && !version.contains("-r") {
         "WSX-Omarchy"
@@ -520,7 +499,7 @@ pub fn distributions() -> Value {
     json!([
         {"id":"WSX-omarchy","ordering":"numeric major.minor.patch[-rREVISION]","installation":"requires verified public compatibility"},
         {"id":"WSX-cachyos-plasma","ordering":null,"installation":"latest blocked: rolling version policy unresolved"},
-        {"id":"WSX-ubuntu","ordering":"Ubuntu YY.MM.POINT[-rREVISION]","installation":"requires verified public compatibility"}
+        {"id":"WSX-ubuntu","ordering":"Ubuntu YY.MM.POINT[-rREVISION|-RUN_ID]","installation":"requires verified public compatibility"}
     ])
 }
 #[derive(Deserialize)]
@@ -582,6 +561,21 @@ pub fn resolve_file(input: &str, index: &Path) -> Result<Value, String> {
 mod tests {
     use super::*;
     #[test]
+    fn run_ids_use_the_same_parser_for_each_distribution() {
+        for (distro, version) in [
+            ("WSX-ubuntu", "26.04.1"),
+            ("WSX-omarchy", "4.6.0"),
+            ("WSX-cachyos-plasma", "2026.11.5"),
+        ] {
+            let run = format!("{version}-47494029732");
+            assert_eq!(order_for(distro, &run).unwrap()[3], 47494029732);
+            assert_eq!(Request::parse(&image_tag(distro, &run)).unwrap().version.as_deref(), Some(run.as_str()));
+            assert!(order_for(distro, &format!("{version}-0")).is_err());
+        }
+        assert!(!rolling_ubuntu("WSX-ubuntu", "26.04.1-47494029732"));
+    }
+
+    #[test]
     fn ubuntu_tags_preserve_the_zero_padded_release_month() {
         let request = Request::parse("WSX-ubuntu-26.04.1-r3").unwrap();
         assert_eq!(request.version.as_deref(), Some("26.04.1-r3"));
@@ -615,7 +609,8 @@ mod tests {
         ] {
             assert!(Request::parse(bad).is_err(), "{bad}");
         }
-        assert!(order("4.10.0-r1").unwrap() > order("4.9.99-r10").unwrap());
+        assert!(order_for("WSX-omarchy", "4.10.0-r1").unwrap()
+            > order_for("WSX-omarchy", "4.9.99-r10").unwrap());
     }
     #[test]
     fn payload_size_hash_and_path_rejection() {
