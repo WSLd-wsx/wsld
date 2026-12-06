@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Stage a WSX Venus ICD and launch native Chromium-family browsers."""
+import configparser
 import hashlib
 import json
 import os
@@ -11,8 +12,11 @@ import sys
 from tempfile import NamedTemporaryFile
 
 CHROME_WRAPPER = Path('/opt/google/chrome/google-chrome')
+CHROMIUM_SNAP = Path('/snap/bin/chromium')
 FEATURE = 'ForceEnableWebGpuInterop'
 COMPONENTS = ('libvulkan_virtio.so', 'virtio_icd.json')
+MARKER = 'X-WSX-Browser-Interop=true'
+SNAP_APPS = Path('/var/lib/snapd/desktop/applications')
 BROWSERS = {
     'chrome': ('Google Chrome', 'google-chrome', ('google-chrome-stable', 'google-chrome')),
     'chromium': ('Chromium', 'chromium', ('chromium', 'chromium-browser')),
@@ -34,7 +38,51 @@ def digest(data):
     return hashlib.sha256(data).hexdigest()
 
 
+def write_entry(path, content):
+    if path.is_symlink():
+        return
+    if path.exists() and MARKER not in path.read_text().splitlines():
+        return
+    payload = content.replace('[Desktop Entry]\n', f'[Desktop Entry]\n{MARKER}\n', 1).encode()
+    if not path.exists() or path.read_bytes() != payload:
+        replace(path, payload)
+
+
+def override_entry(source, destination, command=None):
+    if not source.is_file():
+        return
+    content = source.read_text()
+    if command:
+        header, separator, actions = content.partition('\n[Desktop Action ')
+        header = re.sub(r'^Exec=.*$', lambda _: f'Exec={command}', header, count=1, flags=re.M)
+        header = re.sub(r'^DBusActivatable=true$', 'DBusActivatable=false', header, flags=re.M)
+        content = header + separator + actions
+    write_entry(destination, content)
+
+
+def configure_firefox(home):
+    base = home / 'snap/firefox/common/.mozilla/firefox'
+    profiles = configparser.ConfigParser(interpolation=None)
+    if not profiles.read(base / 'profiles.ini'):
+        return
+    for profile in profiles.values():
+        if profile.get('Default') != '1' or profile.get('IsRelative') != '1' or not profile.get('Path'):
+            continue
+        directory = (base / profile['Path']).resolve()
+        if not directory.is_relative_to(base.resolve()) or not directory.is_dir():
+            continue
+        preferences = directory / 'user.js'
+        if preferences.is_symlink():
+            continue
+        existing = preferences.read_bytes() if preferences.exists() else b''
+        if not re.search(rb'user_pref\s*\(\s*["\x27]dom\.webgpu\.enabled["\x27]', existing):
+            replace(preferences, existing.rstrip(b'\n') + (b'\n' if existing else b'')
+                    + b'user_pref("dom.webgpu.enabled", true);\n')
+
+
 def find_browser(kind):
+    if kind == 'chromium' and os.access(CHROMIUM_SNAP, os.X_OK):
+        return CHROMIUM_SNAP
     _, _, names = BROWSERS[kind]
     return next((Path('/usr/bin') / name for name in names
                  if os.access(Path('/usr/bin') / name, os.X_OK)), None)
@@ -53,20 +101,19 @@ def loadable(path):
 def stage(uid, package, instance):
     if os.getuid() != 0 or uid < 1000:
         raise ValueError('Expected an unprivileged desktop account')
-    if os.uname().machine != 'x86_64':
-        return 'unsupported-architecture'
     account = pwd.getpwuid(uid)
     launcher = Path(__file__).read_bytes()
-    manifest = json.loads((package / 'build-manifest.json').read_bytes())
-    if manifest.get('mesa_version') != '26.3.1' or set(manifest.get('files', [])) != set(COMPONENTS):
-        raise ValueError('Invalid Venus ICD manifest')
     files = {}
-    for name in COMPONENTS:
-        with (package / name).open('rb') as stream:
-            payload = stream.read((16 << 20) + 1)
-        if not payload or len(payload) > 16 << 20 or digest(payload) != manifest['files'][name]:
-            raise ValueError(f'Invalid Venus ICD component: {name}')
-        files[name] = payload
+    if package is not None and os.uname().machine == 'x86_64':
+        manifest = json.loads((package / 'build-manifest.json').read_bytes())
+        if manifest.get('mesa_version') != '26.3.1' or set(manifest.get('files', [])) != set(COMPONENTS):
+            raise ValueError('Invalid Venus ICD manifest')
+        for name in COMPONENTS:
+            with (package / name).open('rb') as stream:
+                payload = stream.read((16 << 20) + 1)
+            if not payload or len(payload) > 16 << 20 or digest(payload) != manifest['files'][name]:
+                raise ValueError(f'Invalid Venus ICD component: {name}')
+            files[name] = payload
 
     # The remainder writes into the account's home and may never run as root.
     os.initgroups(account.pw_name, account.pw_gid)
@@ -74,6 +121,13 @@ def stage(uid, package, instance):
     os.setuid(account.pw_uid)
     home = Path(account.pw_dir)
     data = home / '.local/share'
+    apps = data / 'applications'
+    apps.mkdir(parents=True, exist_ok=True)
+    store = 'snap-store_snap-store.desktop'
+    override_entry(SNAP_APPS / store, apps / store)
+    if not files:
+        return 'desktop-entries-only'
+    configure_firefox(home)
     runtime = data / 'wsx/browser-interop'
     runtime.mkdir(mode=0o700, parents=True, exist_ok=True)
     identity = digest(launcher + b''.join(files.values()))
@@ -86,22 +140,21 @@ def stage(uid, package, instance):
     replace(version / 'instance', instance.encode())
     if not loadable(version / 'libvulkan_virtio.so'):
         return 'incompatible-guest-abi'
-    apps = data / 'applications'
-    apps.mkdir(parents=True, exist_ok=True)
-    marker = 'X-WSX-Browser-Interop=true'
     # The Desktop Entry Exec grammar does not use shell quoting.
     quoted = str(script).replace('\\', '\\\\').replace('"', '\\"').replace('`', '\\`').replace('$', '\\$').replace('%', '%%')
     for kind, (label, icon, names) in BROWSERS.items():
         entry = apps / f'wsx-{kind}-vulkan.desktop'
-        if entry.exists() and marker not in entry.read_text().splitlines():
-            continue
         browser = find_browser(kind) or Path('/usr/bin') / names[0]
-        replace(entry, ('[Desktop Entry]\nType=Application\n'
-                        f'Name={label} (WSX)\n'
-                        'Comment=Launch with the WSX Vulkan runtime\n'
-                        f'Exec=/usr/bin/python3 -I "{quoted}" --launch {kind} %U\n'
-                        f'TryExec={browser}\nIcon={icon}\nCategories=Network;WebBrowser;\n'
-                        f'{marker}\n').encode())
+        command = f'/usr/bin/python3 -I "{quoted}" --launch {kind} %U'
+        write_entry(entry, ('[Desktop Entry]\nType=Application\n'
+                            f'Name={label} (WSX)\n'
+                            'Comment=Launch with the WSX Vulkan runtime\n'
+                            f'Exec={command}\n'
+                            f'TryExec={browser}\nIcon={icon}\nCategories=Network;WebBrowser;\n'))
+        sources = ((SNAP_APPS / 'chromium_chromium.desktop',) if browser == CHROMIUM_SNAP else
+                   (Path('/usr/share/applications') / f'{name}.desktop' for name in names))
+        for source in sources:
+            override_entry(source, apps / source.name, command)
     return 'ready'
 
 
@@ -121,6 +174,31 @@ def browser_options(flags):
     return [*preserved, '--enable-features=' + ','.join(dict.fromkeys([*enabled, FEATURE]))]
 
 
+def snap_driver(directory):
+    # Strict snaps can read their own common directory across revisions.
+    target = Path.home() / 'snap/chromium/common/wsx-venus' / directory.name
+    target.mkdir(mode=0o700, parents=True, exist_ok=True)
+    for name in COMPONENTS:
+        data = (directory / name).read_bytes()
+        destination = target / name
+        if not destination.is_file() or destination.read_bytes() != data:
+            replace(destination, data)
+    return target
+
+
+def gnome_owns_instance(instance):
+    marker = f'WSX_DESKTOP_INSTANCE={instance}'.encode()
+    for proc in Path('/proc').glob('[0-9]*'):
+        try:
+            if (proc.stat().st_uid == os.getuid()
+                    and (proc / 'comm').read_text().strip() == 'gnome-shell'
+                    and marker in (proc / 'environ').read_bytes().split(b'\0')):
+                return True
+        except OSError:
+            continue
+    return False
+
+
 def adapted_launch(kind, browser, base):
     directory = Path(__file__).resolve().parent
     base = os.environ.copy()
@@ -129,8 +207,9 @@ def adapted_launch(kind, browser, base):
                              capture_output=True, text=True, timeout=5)
     session_vars = session.stdout.splitlines()
     admitted = (session.returncode == 0
-                and f'WSX_DESKTOP_INSTANCE={pinned_instance}' in session_vars
-                and any(line.startswith('WAYLAND_DISPLAY=') for line in session_vars))
+                and any(line.startswith('WAYLAND_DISPLAY=') for line in session_vars)
+                and (f'WSX_DESKTOP_INSTANCE={pinned_instance}' in session_vars
+                     or gnome_owns_instance(pinned_instance)))
     config = Path(base.get('XDG_CONFIG_HOME') or Path.home() / '.config') / f'{kind}-flags.conf'
     with browser.open('rb') as stream:
         wrapper = stream.read(16 * 1024)
@@ -153,17 +232,19 @@ def adapted_launch(kind, browser, base):
     ozone = next((flag for flag in reversed(flags) if flag.startswith('--ozone-platform=')), None)
     if ozone and ozone != '--ozone-platform=wayland':
         return None
+    chromium_snap = kind == 'chromium' and browser == CHROMIUM_SNAP
     sandbox_package = (browser.resolve().is_relative_to('/snap') or
                        b'/snap/bin/' in wrapper or b'snap run ' in wrapper or
                        browser.name == 'chromium-browser')
-    if sandbox_package:
+    if sandbox_package and not chromium_snap:
         return None
     proc = subprocess.run([browser, '--version'], capture_output=True, text=True, timeout=5)
     version = re.match(r'(?:Google Chrome|Chromium) (\d+)\.\d+', proc.stdout.strip())
     if (adapted and admitted and version and int(version[1]) >= 158
             and (directory / 'virtio_icd.json').is_file()
             and loadable(directory / 'libvulkan_virtio.so')):
-        env = dict(base, VK_DRIVER_FILES=str(directory / 'virtio_icd.json'),
+        driver = snap_driver(directory) if chromium_snap else directory
+        env = dict(base, VK_DRIVER_FILES=str(driver / 'virtio_icd.json'),
                    WSX_VENUS_OPAQUE_SEMAPHORE='1', WSX_VENUS_PROBE_OPTIMAL_OPAQUE_IMAGE='1',
                    WSX_VENUS_PROBE_CANVAS_ALIAS='1', WSX_VENUS_PROBE_ZINK_CANVAS='1')
         # The installed wrapper already supplies its own non-feature flags.
@@ -195,7 +276,7 @@ def launch(kind, urls):
 
 if __name__ == '__main__':
     if sys.argv[1:2] == ['--install'] and len(sys.argv) == 5:
-        print(stage(int(sys.argv[2]), Path(sys.argv[3]), sys.argv[4]))
+        print(stage(int(sys.argv[2]), None if sys.argv[3] == '-' else Path(sys.argv[3]), sys.argv[4]))
     elif sys.argv[1:2] == ['--launch'] and len(sys.argv) >= 3 and sys.argv[2] in BROWSERS:
         launch(sys.argv[2], sys.argv[3:])
     else:

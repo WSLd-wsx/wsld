@@ -1,5 +1,6 @@
 import importlib.util
 from pathlib import Path
+from tempfile import TemporaryDirectory
 import unittest
 
 
@@ -24,6 +25,38 @@ class BrowserInteropTests(unittest.TestCase):
         self.assertIsNone(INTEROP.browser_options([
             '--disable-features=SomeFeature,ForceEnableWebGpuInterop',
         ]))
+
+    def test_refreshes_owned_desktop_entry_and_preserves_actions(self):
+        with TemporaryDirectory() as directory:
+            source = Path(directory) / 'system.desktop'
+            destination = Path(directory) / 'user.desktop'
+            source.write_text('[Desktop Entry]\nName=Chromium\nExec=chromium %U\n'
+                              'DBusActivatable=true\n[Desktop Action Private]\n'
+                              'Exec=chromium --incognito\n')
+            destination.write_text('[Desktop Entry]\nName=Custom\n')
+            INTEROP.override_entry(source, destination, 'wsx %U')
+            self.assertIn('Name=Custom', destination.read_text())
+            destination.unlink()
+            INTEROP.override_entry(source, destination, 'wsx %U')
+            INTEROP.override_entry(source, destination, 'wsx-new %U')
+            result = destination.read_text()
+            self.assertIn('Exec=wsx-new %U\n', result)
+            self.assertIn('DBusActivatable=false\n', result)
+            self.assertIn('Exec=chromium --incognito\n', result)
+
+    def test_firefox_preference_is_idempotent(self):
+        with TemporaryDirectory() as directory:
+            home = Path(directory)
+            base = home / 'snap/firefox/common/.mozilla/firefox'
+            profile = base / 'example.default'
+            profile.mkdir(parents=True)
+            (base / 'profiles.ini').write_text('[Profile0]\nDefault=1\nIsRelative=1\nPath=example.default\n')
+            preferences = profile / 'user.js'
+            preferences.write_text('user_pref("test.preference", true);\n')
+            INTEROP.configure_firefox(home)
+            INTEROP.configure_firefox(home)
+            self.assertEqual(preferences.read_text(), 'user_pref("test.preference", true);\n'
+                             'user_pref("dom.webgpu.enabled", true);\n')
 
 
 if __name__ == '__main__':
