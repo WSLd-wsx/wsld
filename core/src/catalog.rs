@@ -63,8 +63,7 @@ pub(crate) fn order_for(distro: &str, value: &str) -> Result<[u64; 4], String> {
             }
             (base, revision)
         }
-        None if matches!(distro, "WSX-ubuntu" | "WSX-omarchy") => (value, 0),
-        None => return Err("Expected VERSION-rREVISION or VERSION-RUN_ID".into()),
+        None => (value, 0),
     };
     if distro != "WSX-ubuntu" {
         let [major, minor, patch] = semver(base)?;
@@ -570,6 +569,7 @@ mod tests {
             let run = format!("{version}-47494029732");
             assert_eq!(order_for(distro, &run).unwrap()[3], 47494029732);
             assert_eq!(Request::parse(&image_tag(distro, &run)).unwrap().version.as_deref(), Some(run.as_str()));
+            assert_eq!(Request::parse(&image_tag(distro, version)).unwrap().version.as_deref(), Some(version));
             assert!(order_for(distro, &format!("{version}-0")).is_err());
         }
         assert!(!rolling_ubuntu("WSX-ubuntu", "26.04.1-47494029732"));
