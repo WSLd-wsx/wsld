@@ -34,11 +34,47 @@ qualification covers native Chrome on Omarchy 4.6 with ABI 2.
 
 ## Graphics acceptance
 
-Run the [WebGPU CTS](https://gpuweb.github.io/cts/) with hardware acceleration
-in Chrome, Chromium and Firefox. Record the browser version, backend, guest
-ICD build, Host build, Windows GPU and driver for each run. Use the
-[Khronos Vulkan CTS](https://github.com/KhronosGroup/VK-GL-CTS) for Vulkan
-conformance and use vkmark, vkcube and glmark2 for native graphics smoke tests.
+### Main driver acceptance
+
+Use the [Khronos Vulkan CTS](https://github.com/KhronosGroup/VK-GL-CTS/blob/main/external/vulkancts/README.md)
+as the primary driver acceptance suite. Run the full official
+`vk-default.txt` must-pass list from the same release as the CTS binary
+for the target Vulkan version. Select the WSX Guest ICD and confirm its
+physical device and driver in the CTS information results before
+interpreting the outcome. Record the CTS source revision, Windows GPU
+and driver, WSL kernel, Guest ICD build and paired Host build. Preserve
+the full QPA and console log. Use the upstream verification tools for a
+conformance submission.
+
+```sh
+integration/venus-webgpu/run-vulkan-cts.sh \
+  /path/to/deqp-vk /path/to/cts/resources /path/to/virtio_icd.json \
+  /path/to/vulkancts/mustpass/main/vk-default.txt ./vulkan-cts-evidence
+```
+
+A subset is a diagnostic run. Record excluded cases and fractions
+explicitly and retain their QPA results. Use vkmark, vkcube and glmark2
+for shorter native smoke tests.
+
+### Guest and Host interoperability
+
+Exercise real image export and import through the paired renderer. Include
+opaque memory and advertised DMA-BUF/modifier combinations, dedicated
+allocation identity, semaphore wait and signal, and ownership transfer.
+Verify shared pixels after the consumer samples the image. Check the actual
+Windows client frame after first presentation and again after canvas resize
+or compositor reload. Record capability query results separately from
+allocations, submissions and visible presentation. Repeat on each supported
+GPU family.
+
+### Browser regressions
+
+Keep a short hardware-accelerated WebGL 1 and WebGL 2 draw/readback check,
+a real WebGPU canvas with alpha and resize, and the Stem Visualizer demo.
+Run these across the supported browser launch paths. Record the browser
+version and backend. Use the [WebGPU CTS](https://gpuweb.github.io/cts/) and
+[WebGL CTS](https://registry.khronos.org/webgl/conformance-suites/) to
+investigate browser conformance and regressions.
 
 Serve this directory on guest loopback with
 `python3 -m http.server 8765 --bind 127.0.0.1`. Open

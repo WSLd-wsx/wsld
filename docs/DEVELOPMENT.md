@@ -47,6 +47,12 @@ updated Native runtime and rebuild the kernel-module release before running
 the Community release workflow. Core still negotiates the original modifier
 with older verified components and uses the available linear path when needed.
 
+## Graphics acceptance
+
+Use the Vulkan CTS as the main driver test. Qualify Guest/Host image and
+semaphore sharing and Windows presentation separately, then run browser
+smoke tests. See the [graphics acceptance procedure](../integration/venus-webgpu/README.md#graphics-acceptance).
+
 ## Guest protocol regression
 
 See [ADR 013](ADR-013.md) for the current wire boundary and evidence.

@@ -158,7 +158,7 @@ int virtio_gpu_init(struct virtio_device *vdev, struct drm_device *dev)
 	spin_lock_init(&vgdev->display_info_lock);
 	spin_lock_init(&vgdev->resource_export_lock);
 	spin_lock_init(&vgdev->host_visible_lock);
-	ida_init(&vgdev->ctx_id_ida);
+	atomic64_set(&vgdev->ctx_id_sequence, 0);
 	ida_init(&vgdev->resource_ida);
 	init_waitqueue_head(&vgdev->resp_wq);
 	virtio_gpu_init_vq(&vgdev->ctrlq, virtio_gpu_dequeue_ctrl_func);
@@ -326,7 +326,7 @@ int virtio_gpu_driver_open(struct drm_device *dev, struct drm_file *file)
 {
 	struct virtio_gpu_device *vgdev = dev->dev_private;
 	struct virtio_gpu_fpriv *vfpriv;
-	int handle;
+	s64 previous_ctx_id;
 
 	/* The cancellation proof excludes all userspace resource submissions. */
 	if (vgdev->wsx_query_only)
@@ -340,15 +340,20 @@ int virtio_gpu_driver_open(struct drm_device *dev, struct drm_file *file)
 	if (!vfpriv)
 		return -ENOMEM;
 
-	mutex_init(&vfpriv->context_lock);
-
-	handle = ida_alloc(&vgdev->ctx_id_ida, GFP_KERNEL);
-	if (handle < 0) {
+	/*
+	 * A queued context destroy can finish on the host after the file
+	 * closes, once its resource mappings are released. Keep context IDs
+	 * unique for this device lifetime so an open cannot race retirement.
+	 */
+	previous_ctx_id = atomic64_fetch_add_unless(&vgdev->ctx_id_sequence,
+						  1, U32_MAX);
+	if (previous_ctx_id == U32_MAX) {
 		kfree(vfpriv);
-		return handle;
+		return -ENOSPC;
 	}
 
-	vfpriv->ctx_id = handle + 1;
+	mutex_init(&vfpriv->context_lock);
+	vfpriv->ctx_id = previous_ctx_id + 1;
 	file->driver_priv = vfpriv;
 	return 0;
 }
@@ -366,7 +371,6 @@ void virtio_gpu_driver_postclose(struct drm_device *dev, struct drm_file *file)
 		virtio_gpu_notify(vgdev);
 	}
 
-	ida_free(&vgdev->ctx_id_ida, vfpriv->ctx_id - 1);
 	mutex_destroy(&vfpriv->context_lock);
 	kfree(vfpriv);
 	file->driver_priv = NULL;

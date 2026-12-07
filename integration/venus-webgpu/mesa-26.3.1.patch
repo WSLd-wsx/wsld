@@ -214,7 +214,78 @@
         VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_SYNC_FD_BIT)
        exts->KHR_external_semaphore_fd = true;
 
-@@ -2815,7 +2819,20 @@
+@@ -2197,10 +2201,33 @@
+ }
+
+ static inline void
+-vn_sanitize_format_properties(VkFormat format,
++vn_sanitize_format_properties(const struct vn_physical_device *physical_dev,
++                              VkFormat format,
+                               VkFormatProperties *props,
+                               VkFormatProperties3 *props3)
+ {
++   const struct vk_device_extension_table *extensions =
++      &physical_dev->base.vk.supported_extensions;
++   VkFormatFeatureFlags hidden_video_features = 0;
++
++   /* The renderer can expose codecs that the Venus guest cannot use. */
++   if (!extensions->KHR_video_decode_queue) {
++      hidden_video_features |= VK_FORMAT_FEATURE_VIDEO_DECODE_OUTPUT_BIT_KHR |
++                               VK_FORMAT_FEATURE_VIDEO_DECODE_DPB_BIT_KHR;
++   }
++   if (!extensions->KHR_video_encode_queue) {
++      hidden_video_features |= VK_FORMAT_FEATURE_VIDEO_ENCODE_INPUT_BIT_KHR |
++                               VK_FORMAT_FEATURE_VIDEO_ENCODE_DPB_BIT_KHR;
++   }
++
++   props->linearTilingFeatures &= ~hidden_video_features;
++   props->optimalTilingFeatures &= ~hidden_video_features;
++   if (props3) {
++      const VkFormatFeatureFlags2 hidden_video_features2 = hidden_video_features;
++      props3->linearTilingFeatures &= ~hidden_video_features2;
++      props3->optimalTilingFeatures &= ~hidden_video_features2;
++   }
++
+    // YCbCr formats only support a subset of format feature flags
+    static const VkFormatFeatureFlags allowed_ycbcr_feats =
+       VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT |
+@@ -2278,7 +2305,7 @@
+
+    vn_call_vkGetPhysicalDeviceFormatProperties2(ring, physicalDevice, format,
+                                                 pFormatProperties);
+-   vn_sanitize_format_properties(format, props, props3);
++   vn_sanitize_format_properties(physical_dev, format, props, props3);
+
+    simple_mtx_lock(&physical_dev->mutex);
+    if (entry && !entry->valid) {
+@@ -2777,6 +2804,26 @@
+    const VkExternalMemoryHandleTypeFlags supported_handle_types =
+       physical_dev->external_memory.supported_handle_types;
+
++   /* A renderer can accept linear color attachments through a private
++    * extension that Venus does not expose. Use the guest's format features
++    * for linear queries and keep DRM modifier queries on the renderer path.
++    */
++   if (pImageFormatInfo->tiling == VK_IMAGE_TILING_LINEAR &&
++       (pImageFormatInfo->usage & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT)) {
++      VkFormatProperties2 format_props = {
++         .sType = VK_STRUCTURE_TYPE_FORMAT_PROPERTIES_2,
++      };
++      vn_GetPhysicalDeviceFormatProperties2(physicalDevice,
++                                            pImageFormatInfo->format,
++                                            &format_props);
++      if (!(format_props.formatProperties.linearTilingFeatures &
++            VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT)) {
++         pImageFormatProperties->imageFormatProperties =
++            (VkImageFormatProperties){0};
++         return vn_error(physical_dev->instance, VK_ERROR_FORMAT_NOT_SUPPORTED);
++      }
++   }
++
+    const struct wsi_image_create_info *wsi_info = vk_find_struct_const(
+       pImageFormatInfo->pNext, WSI_IMAGE_CREATE_INFO_MESA);
+    if (wsi_info &&
+@@ -2815,7 +2862,20 @@
        if (renderer_handle_type ==
               VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT &&
            pImageFormatInfo->tiling !=
@@ -236,7 +307,7 @@
           return vn_error(physical_dev->instance,
                           VK_ERROR_FORMAT_NOT_SUPPORTED);
        }
-@@ -2999,9 +3016,10 @@
+@@ -2999,9 +3059,10 @@
           ? physical_dev->external_binary_semaphore_handles
           : physical_dev->external_timeline_semaphore_handles;
     if (pExternalSemaphoreInfo->handleType & valid_handles) {

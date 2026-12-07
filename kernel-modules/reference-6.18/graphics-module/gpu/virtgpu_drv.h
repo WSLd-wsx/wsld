@@ -26,6 +26,7 @@
 #ifndef VIRTIO_DRV_H
 #define VIRTIO_DRV_H
 
+#include <linux/atomic.h>
 #include <linux/dma-direction.h>
 #include <linux/virtio.h>
 #include <linux/virtio_ids.h>
@@ -277,7 +278,7 @@ struct virtio_gpu_device {
 
 	struct virtio_gpu_fence_driver fence_drv;
 
-	struct ida	ctx_id_ida;
+	atomic64_t	ctx_id_sequence;
 
 	bool has_virgl_3d;
 	bool has_edid;

@@ -15,9 +15,9 @@ four target kernel source files match those exact bytes, not by version label.
 The input lock and files participate in the build generation and preserve the
 original upstream notices. This source match does not prove module loadability.
 
-`reference-6.18` contains the exact 131 source inputs retained from the
-previous 6.18.58.1 module build. It is not a general Linux kernel module source
-tree. `sources.lock.json` pins the individual bytes, and the build generation
+`reference-6.18` contains the 131 source inputs based on the previous
+6.18.58.1 module build, including the WSX context ID lifetime fix.
+`sources.lock.json` pins the individual bytes, and the build generation
 includes the lock and source tree. Preserve each file's original copyright and
 SPDX notices. The
 Linux kernel `COPYING` is retained as `COPYING.kernel`; per-file notices may
