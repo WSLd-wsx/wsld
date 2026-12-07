@@ -1,0 +1,158 @@
+<!doctype html>
+<!-- SPDX-License-Identifier: MIT -->
+<meta charset="utf-8">
+<title>WSX WebGPU canvas regression</title>
+<style>
+  body { background: #172033; color: white; font: 16px sans-serif; margin: 20px; }
+  main { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 12px; }
+  figure { margin: 0; }
+  canvas { width: 210px; height: 112px; display: block; background: #172033; }
+</style>
+<main></main>
+<pre id="result">Running WebGPU tests…</pre>
+<script type="module">
+if (!globalThis.GPUTextureUsage) {
+  window.wsxCanvasRegression = {error: 'WebGPU is unavailable'};
+  document.querySelector('#result').textContent = window.wsxCanvasRegression.error;
+  throw Error(window.wsxCanvasRegression.error);
+}
+const dimensions = [1005, 1015];
+const render = GPUTextureUsage.RENDER_ATTACHMENT;
+const copy = GPUTextureUsage.COPY_SRC;
+const common = render | copy;
+const checks = [
+  { name: 'RGBA8 opaque', format: 'rgba8unorm', alphaMode: 'opaque', usage: common },
+  { name: 'RGBA8 transparent', format: 'rgba8unorm', alphaMode: 'premultiplied', usage: common },
+  { name: 'RGBA8 presentation only', format: 'rgba8unorm', alphaMode: 'premultiplied', usage: render },
+  { name: 'RGBA8 sRGB view', format: 'rgba8unorm', view: 'rgba8unorm-srgb', alphaMode: 'opaque', usage: common, coreOnly: true },
+  { name: 'BGRA8 opaque', format: 'bgra8unorm', alphaMode: 'opaque', usage: common },
+  { name: 'BGRA8 sRGB view', format: 'bgra8unorm', view: 'bgra8unorm-srgb', alphaMode: 'opaque', usage: common, coreOnly: true },
+  { name: 'RGBA8 resized', format: 'rgba8unorm', alphaMode: 'premultiplied', usage: common,
+    sizes: [[641, 359], [257, 129], dimensions] },
+  { name: 'RGBA8 storage', format: 'rgba8unorm', alphaMode: 'opaque',
+    usage: GPUTextureUsage.STORAGE_BINDING | copy, storage: true },
+  { name: 'BGRA8 storage', format: 'bgra8unorm', alphaMode: 'opaque',
+    usage: GPUTextureUsage.STORAGE_BINDING | copy, storage: true, feature: 'bgra8unorm-storage' },
+];
+
+async function paint(device, context, profile, width, height) {
+  const texture = context.getCurrentTexture();
+  const view = texture.createView(profile.view ? {format: profile.view} : {});
+  const encoder = device.createCommandEncoder();
+  const alpha = profile.alphaMode === 'opaque' ? 1 : 0.5;
+  if (profile.storage) {
+    const shader = device.createShaderModule({code: `
+      @group(0) @binding(0) var output: texture_storage_2d<${profile.format}, write>;
+      @compute @workgroup_size(8, 8) fn main(@builtin(global_invocation_id) p: vec3u) {
+        if (all(p.xy < textureDimensions(output))) {
+          textureStore(output, p.xy, vec4f(0, 1, 0, 1));
+        }
+      }
+    `});
+    const pipeline = device.createComputePipeline({
+      layout: 'auto', compute: {module: shader, entryPoint: 'main'},
+    });
+    const bindGroup = device.createBindGroup({
+      layout: pipeline.getBindGroupLayout(0), entries: [{binding: 0, resource: view}],
+    });
+    const pass = encoder.beginComputePass();
+    pass.setPipeline(pipeline);
+    pass.setBindGroup(0, bindGroup);
+    pass.dispatchWorkgroups(Math.ceil(width / 8), Math.ceil(height / 8));
+    pass.end();
+  } else {
+    encoder.beginRenderPass({colorAttachments: [{
+      view, loadOp: 'clear', storeOp: 'store', clearValue: [0, alpha, 0, alpha],
+    }]}).end();
+  }
+  const readback = profile.usage & copy
+    ? device.createBuffer({size: 4, usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ})
+    : null;
+  if (readback) encoder.copyTextureToBuffer({texture}, {buffer: readback}, [1, 1, 1]);
+  device.queue.submit([encoder.finish()]);
+  if (!readback) return null;
+  await readback.mapAsync(GPUMapMode.READ);
+  const pixel = [...new Uint8Array(readback.getMappedRange())];
+  readback.destroy();
+  return pixel;
+}
+
+function verifyPixel(pixel, alphaMode) {
+  if (!pixel) return;
+  const expected = alphaMode === 'opaque' ? [0, 255, 0, 255] : [0, 128, 0, 128];
+  if (!pixel.every((channel, i) => Math.abs(channel - expected[i]) <= 1))
+    throw Error(`Unexpected pixel ${pixel}; expected ${expected}`);
+}
+
+function present() {
+  return new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+}
+
+async function check(profile, adapter) {
+  if (profile.feature && !adapter.features.has(profile.feature))
+    return {name: profile.name, status: 'unavailable', feature: profile.feature};
+  const device = await adapter.requestDevice({
+    requiredFeatures: profile.feature ? [profile.feature] : [],
+  });
+  let loss;
+  device.lost.then(event => { if (event.reason !== 'destroyed') loss = event.message || event.reason; });
+  const tile = document.createElement('figure');
+  const canvas = document.createElement('canvas');
+  const label = document.createElement('figcaption');
+  label.textContent = profile.name;
+  tile.append(canvas, label);
+  document.querySelector('main').append(tile);
+  [canvas.width, canvas.height] = dimensions;
+  const context = canvas.getContext('webgpu');
+  device.pushErrorScope('validation');
+  try {
+    context.configure({
+      device, format: profile.format, alphaMode: profile.alphaMode, usage: profile.usage,
+      viewFormats: profile.view ? [profile.view] : [],
+    });
+    const pixel = await paint(device, context, profile, ...dimensions);
+    const resized = [];
+    for (const size of profile.sizes || []) {
+      await present();
+      [canvas.width, canvas.height] = size;
+      resized.push({size, pixel: await paint(device, context, profile, ...size)});
+    }
+    await device.queue.onSubmittedWorkDone();
+    await present();
+    const error = await device.popErrorScope();
+    if (loss || error) throw Error(loss || error.message);
+    verifyPixel(pixel, profile.alphaMode);
+    for (const check of resized) verifyPixel(check.pixel, profile.alphaMode);
+    return {name: profile.name, status: 'pass', pixel, resized};
+  } catch (error) {
+    return {name: profile.name, status: 'fail', error: loss || String(error)};
+  }
+}
+
+const output = {results: []};
+try {
+  const params = new URLSearchParams(location.search);
+  const featureLevel = params.get('featureLevel') || 'compatibility';
+  const selected = params.get('case');
+  output.featureLevel = featureLevel;
+  const profiles = selected === null ? checks : checks.filter(profile => profile.name === selected);
+  if (!profiles.length) throw Error(`Unknown case: ${selected}`);
+  for (const profile of profiles) {
+    if (profile.coreOnly && featureLevel === 'compatibility') {
+      output.results.push({name: profile.name, status: 'unavailable', feature: 'core view formats'});
+      continue;
+    }
+    try {
+      const adapter = await navigator.gpu?.requestAdapter({featureLevel});
+      if (!adapter || adapter.info.isFallbackAdapter) throw Error('Hardware WebGPU adapter unavailable');
+      output.results.push(await check(profile, adapter));
+    } catch (error) {
+      output.results.push({name: profile.name, status: 'fail', error: String(error)});
+    }
+  }
+} catch (error) {
+  output.error = String(error);
+}
+window.wsxCanvasRegression = output;
+document.querySelector('#result').textContent = JSON.stringify(output, null, 2);
+</script>
