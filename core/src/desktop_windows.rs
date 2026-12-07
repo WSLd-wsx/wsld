@@ -1496,6 +1496,16 @@ fn start_inner(
         }
     }
 
+    // Omarchy reads the browser desktop entry during compositor startup.
+    // Install the launcher before its prewarm service can claim the profile.
+    let browser = match preflight["uid"].as_u64() {
+        Some(uid) => match stage_browser_interop(reg, dir, uid, instance, modifier_abi == 2) {
+            Ok(status) => json!({"status":status}),
+            Err(error) => json!({"status":"unavailable","error":error}),
+        },
+        None => json!({"status":"desktop-user-unavailable"}),
+    };
+
     let mut session_args = vec!["-d", reg, "-u", "root", "--cd", "/", "--exec"];
     session_args.extend(DISTRO_INIT_MOUNT);
     if audio_status["status"] == "ready" {
@@ -1553,13 +1563,6 @@ fn start_inner(
                 Some((width, height)) => display::observe_initial_fit(reg, &native, width, height),
                 None => display::fit(reg, &native, dir),
             }.map_err(|e| format!("Desktop started, but display fitting failed: {e}. Host retained; use desktop fit to retry"))?;
-            let browser = match preflight["uid"].as_u64() {
-                Some(uid) => match stage_browser_interop(reg, dir, uid, instance, modifier_abi == 2) {
-                    Ok(status) => json!({"status":status}),
-                    Err(error) => json!({"status":"unavailable","error":error}),
-                },
-                None => json!({"status":"desktop-user-unavailable"}),
-            };
             let result = json!({"display":display,"phase":"first_frame_observed","id":item.id,"registration":reg,"native":native,"diagnostics":dir,"sharing_path":owner_rendering_path.as_str(),"kernel_crc_verified":true,"input_apps_and_retirement_validated":false,"audio":audio_status,"browser_interop":browser});
             phase(dir, "first_frame_observed", result.clone())?;
             return Ok(result);

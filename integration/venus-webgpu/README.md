@@ -7,12 +7,15 @@ discovery does not use the distribution name. The default Mesa and the
 original rootfs image remain available. Guests that lack the matching
 userspace ABI continue to use their existing graphics stack.
 
-The managed **Google Chrome (WSX)** and **Chromium (WSX)** desktop entries
-find installed native browsers at launch. They use the side-by-side Venus
+WSX adapts the existing **Google Chrome** and **Chromium** desktop entries
+for installed browsers. They use the side-by-side Venus
 ICD in the admitted desktop session and add the WebGPU interop feature for
 browser versions 158 and newer. The Omarchy wrapper integration retains
 the user's other flags and replaces the GLES compatibility selection for
-that launch. Elsewhere, browsers with an explicit backend in their user
+that launch. Omarchy's original Chrome entry invokes a standalone launcher
+compatible with its browser hotkey and Web App command. Omarchy's
+prewarm service skips the launcher, so Chrome starts with the adapted
+environment when the user opens it. Elsewhere, browsers with an explicit backend in their user
 flags and browsers with interop explicitly disabled launch normally.
 An already running browser must fully exit before it can load the new
 runtime. Snap and Flatpak require separate integration.

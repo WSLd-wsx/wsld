@@ -58,6 +58,33 @@ class BrowserInteropTests(unittest.TestCase):
             self.assertEqual(preferences.read_text(), 'user_pref("test.preference", true);\n'
                              'user_pref("dom.webgpu.enabled", true);\n')
 
+    def test_omarchy_chrome_entry_and_actions_use_one_executable(self):
+        with TemporaryDirectory() as directory:
+            source = Path(directory) / 'system.desktop'
+            destination = Path(directory) / 'user.desktop'
+            shim = '/home/guest/.local/share/wsx/browser-interop/hash/wsx-omarchy-chrome'
+            source.write_text('[Desktop Entry]\nExec=/usr/bin/google-chrome-stable %U\n'
+                              '[Desktop Action NewWindow]\nExec=/usr/bin/google-chrome-stable\n'
+                              '[Desktop Action Private]\nExec=/usr/bin/google-chrome-stable --incognito\n')
+            INTEROP.override_entry(source, destination, f'{shim} %U', shim)
+            commands = [line[5:] for line in destination.read_text().splitlines()
+                        if line.startswith('Exec=')]
+            self.assertEqual(commands, [f'{shim} %U', shim, f'{shim} --incognito'])
+
+    def test_removes_only_the_old_wsx_owned_browser_entries(self):
+        with TemporaryDirectory() as directory:
+            apps = Path(directory)
+            old = apps / 'wsx-chrome-vulkan.desktop'
+            custom = apps / 'wsx-chromium-vulkan.desktop'
+            original = apps / 'google-chrome.desktop'
+            INTEROP.write_entry(old, '[Desktop Entry]\nName=Old Chrome entry\n')
+            INTEROP.write_entry(original, '[Desktop Entry]\nName=Google Chrome\n')
+            custom.write_text('[Desktop Entry]\nName=Custom\n')
+            INTEROP.remove_legacy_entries(apps)
+            self.assertFalse(old.exists())
+            self.assertTrue(original.exists())
+            self.assertTrue(custom.exists())
+
 
 if __name__ == '__main__':
     unittest.main()

@@ -13,20 +13,23 @@ from tempfile import NamedTemporaryFile
 
 CHROME_WRAPPER = Path('/opt/google/chrome/google-chrome')
 CHROMIUM_SNAP = Path('/snap/bin/chromium')
+OMARCHY_BROWSER = Path('/usr/bin/omarchy-cmd-default-browser')
+OMARCHY_CHROME_LAUNCHER = 'wsx-omarchy-chrome'
 FEATURE = 'ForceEnableWebGpuInterop'
 COMPONENTS = ('libvulkan_virtio.so', 'virtio_icd.json')
 MARKER = 'X-WSX-Browser-Interop=true'
 SNAP_APPS = Path('/var/lib/snapd/desktop/applications')
 BROWSERS = {
-    'chrome': ('Google Chrome', 'google-chrome', ('google-chrome-stable', 'google-chrome')),
-    'chromium': ('Chromium', 'chromium', ('chromium', 'chromium-browser')),
+    'chrome': ('google-chrome-stable', 'google-chrome'),
+    'chromium': ('chromium', 'chromium-browser'),
 }
 
 
-def replace(path, data):
+def replace(path, data, mode=0o600):
     with NamedTemporaryFile(dir=path.parent, delete=False) as stream:
         temporary = Path(stream.name)
         try:
+            os.fchmod(stream.fileno(), mode)
             stream.write(data)
             stream.close()
             temporary.replace(path)
@@ -48,7 +51,7 @@ def write_entry(path, content):
         replace(path, payload)
 
 
-def override_entry(source, destination, command=None):
+def override_entry(source, destination, command=None, chrome_launcher=None):
     if not source.is_file():
         return
     content = source.read_text()
@@ -56,8 +59,18 @@ def override_entry(source, destination, command=None):
         header, separator, actions = content.partition('\n[Desktop Action ')
         header = re.sub(r'^Exec=.*$', lambda _: f'Exec={command}', header, count=1, flags=re.M)
         header = re.sub(r'^DBusActivatable=true$', 'DBusActivatable=false', header, flags=re.M)
+        if chrome_launcher:
+            actions = re.sub(r'^Exec=(?:/usr/bin/)?google-chrome(?:-stable)?(?=\s|$)',
+                             lambda _: f'Exec={chrome_launcher}', actions, flags=re.M)
         content = header + separator + actions
     write_entry(destination, content)
+
+
+def remove_legacy_entries(apps):
+    for kind in BROWSERS:
+        path = apps / f'wsx-{kind}-vulkan.desktop'
+        if not path.is_symlink() and path.is_file() and MARKER in path.read_text().splitlines():
+            path.unlink(missing_ok=True)
 
 
 def configure_firefox(home):
@@ -83,8 +96,7 @@ def configure_firefox(home):
 def find_browser(kind):
     if kind == 'chromium' and os.access(CHROMIUM_SNAP, os.X_OK):
         return CHROMIUM_SNAP
-    _, _, names = BROWSERS[kind]
-    return next((Path('/usr/bin') / name for name in names
+    return next((Path('/usr/bin') / name for name in BROWSERS[kind]
                  if os.access(Path('/usr/bin') / name, os.X_OK)), None)
 
 
@@ -123,6 +135,7 @@ def stage(uid, package, instance):
     data = home / '.local/share'
     apps = data / 'applications'
     apps.mkdir(parents=True, exist_ok=True)
+    remove_legacy_entries(apps)
     store = 'snap-store_snap-store.desktop'
     override_entry(SNAP_APPS / store, apps / store)
     if not files:
@@ -142,19 +155,26 @@ def stage(uid, package, instance):
         return 'incompatible-guest-abi'
     # The Desktop Entry Exec grammar does not use shell quoting.
     quoted = str(script).replace('\\', '\\\\').replace('"', '\\"').replace('`', '\\`').replace('$', '\\$').replace('%', '%%')
-    for kind, (label, icon, names) in BROWSERS.items():
-        entry = apps / f'wsx-{kind}-vulkan.desktop'
-        browser = find_browser(kind) or Path('/usr/bin') / names[0]
+    for kind, names in BROWSERS.items():
+        browser = find_browser(kind)
+        if browser is None:
+            continue
         command = f'/usr/bin/python3 -I "{quoted}" --launch {kind} %U'
-        write_entry(entry, ('[Desktop Entry]\nType=Application\n'
-                            f'Name={label} (WSX)\n'
-                            'Comment=Launch with the WSX Vulkan runtime\n'
-                            f'Exec={command}\n'
-                            f'TryExec={browser}\nIcon={icon}\nCategories=Network;WebBrowser;\n'))
+        chrome_launcher = None
+        if kind == 'chrome' and OMARCHY_BROWSER.is_file():
+            # Omarchy's hotkey and web-app launcher read only the first Exec
+            # token. Its stock prewarm service skips wrappers, so it cannot
+            # claim Chrome's profile before this launcher applies the ICD.
+            shim = version / OMARCHY_CHROME_LAUNCHER
+            if re.fullmatch(r'/[a-zA-Z0-9_./-]+', str(shim)):
+                replace(shim, launcher.replace(b'#!/usr/bin/env python3\n',
+                                              b'#!/usr/bin/python3 -I\n', 1), 0o700)
+                chrome_launcher = str(shim)
+                command = f'{chrome_launcher} %U'
         sources = ((SNAP_APPS / 'chromium_chromium.desktop',) if browser == CHROMIUM_SNAP else
                    (Path('/usr/share/applications') / f'{name}.desktop' for name in names))
         for source in sources:
-            override_entry(source, apps / source.name, command)
+            override_entry(source, apps / source.name, command, chrome_launcher)
     return 'ready'
 
 
@@ -255,10 +275,11 @@ def adapted_launch(kind, browser, base):
     return None
 
 
-def launch(kind, urls):
+def launch(kind, urls, omarchy=False):
     if os.geteuid() == 0:
         raise ValueError('The browser must run as the desktop user')
-    if any(url.startswith('-') for url in urls):
+    if any(url.startswith('-') and not (omarchy and (
+            url in ('--new-window', '--incognito') or url.startswith('--app='))) for url in urls):
         raise ValueError('Expected browser URLs')
     browser = find_browser(kind)
     if browser is None:
@@ -275,7 +296,9 @@ def launch(kind, urls):
 
 
 if __name__ == '__main__':
-    if sys.argv[1:2] == ['--install'] and len(sys.argv) == 5:
+    if Path(sys.argv[0]).name == OMARCHY_CHROME_LAUNCHER:
+        launch('chrome', sys.argv[1:] or ['--new-window'], omarchy=True)
+    elif sys.argv[1:2] == ['--install'] and len(sys.argv) == 5:
         print(stage(int(sys.argv[2]), None if sys.argv[3] == '-' else Path(sys.argv[3]), sys.argv[4]))
     elif sys.argv[1:2] == ['--launch'] and len(sys.argv) >= 3 and sys.argv[2] in BROWSERS:
         launch(sys.argv[2], sys.argv[3:])
