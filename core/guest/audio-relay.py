@@ -7,10 +7,33 @@ import os
 from pathlib import Path
 import signal
 import socket
+import struct
 import sys
 
 UPSTREAM = "/mnt/wslg/PulseServer"
 MAX_CONNECTIONS = 16
+
+
+async def pulse_ready(path):
+    reader, writer = await asyncio.open_unix_connection(path)
+    try:
+        # PA_COMMAND_AUTH with native protocol 35 and shared memory disabled.
+        # A Pulse error reply also proves the server is processing requests.
+        auth = struct.pack(
+            "!cIcIcIcI256s", b"L", 8, b"L", 42, b"L", 35, b"x", 256, bytes(256)
+        )
+        writer.write(struct.pack("!5I", len(auth), 0xFFFFFFFF, 0, 0, 0) + auth)
+        await writer.drain()
+        header = await reader.readexactly(20)
+        size, channel, _, _, _ = struct.unpack("!5I", header)
+        if channel != 0xFFFFFFFF or size < 10:
+            raise OSError("Invalid Pulse control packet")
+        reply = await reader.readexactly(10)
+        command_type, command, tag_type, tag = struct.unpack("!cIcI", reply)
+        if command_type != b"L" or command not in (0, 2) or tag_type != b"L" or tag != 42:
+            raise OSError("Invalid Pulse authentication reply")
+    finally:
+        writer.close()
 
 
 async def pump(reader, writer):
@@ -100,13 +123,11 @@ async def relay(directory):
     deadline = loop.time() + 12
     while not stop.is_set():
         try:
-            _, writer = await asyncio.wait_for(asyncio.open_unix_connection(UPSTREAM), 1)
-            writer.close()
-            await writer.wait_closed()
+            await asyncio.wait_for(pulse_ready(UPSTREAM), 1)
             break
-        except (OSError, asyncio.TimeoutError):
+        except (OSError, asyncio.IncompleteReadError, asyncio.TimeoutError) as error:
             if loop.time() >= deadline:
-                raise RuntimeError("WSLg audio upstream did not become ready")
+                raise RuntimeError("WSLg audio upstream did not answer the Pulse readiness probe") from error
             await asyncio.sleep(0.1)
     if stop.is_set():
         return
