@@ -4,6 +4,7 @@ version = "0.2.1"
 edition = "2021"
 license = "BUSL-1.1"
 [features]
+local-runtime = []
 remote-kernel-acceptance = []
 opaque-probe-acceptance = []
 simulate-opaque-unavailable = []

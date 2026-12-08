@@ -1,5 +1,5 @@
 //! Validation for the proposed versioned Guest adapter bundle.
-//! The expected digest must come from an independently trusted catalog.
+//! Community checks the installed manifest. Other editions pin it to a build-time catalog.
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
@@ -117,21 +117,30 @@ fn catalog_allows(raw: &[u8], implementation: &str, manifest_digest: &str) -> Re
     Ok(())
 }
 
-/// Admit only bytes listed in the catalog embedded by the trusted product build.
+fn product_catalog() -> Option<&'static [u8]> {
+    if cfg!(feature = "local-runtime") {
+        None
+    } else {
+        Some(include_bytes!(concat!(env!("OUT_DIR"), "/trusted-guest-adapter-catalog.json")))
+    }
+}
+
+/// Validate a bundle before sending it to the Guest bootstrap.
 pub fn admitted_stage_request(id: &str, manifest: &[u8], implementation: &str,
                               files: &BTreeMap<String, Vec<u8>>) -> Result<serde_json::Value, String> {
     let pin = digest(manifest);
-    catalog_allows(include_bytes!(concat!(env!("OUT_DIR"), "/trusted-guest-adapter-catalog.json")), implementation, &pin)?;
+    if let Some(catalog) = product_catalog() {
+        catalog_allows(catalog, implementation, &pin)?;
+    }
     stage_request(id, manifest, &pin, implementation, files)
 }
 
-/// Read the exact product bundle and admit it against the embedded catalog.
-/// A trusted build controls the catalog; the bundle directory supplies bytes.
+/// Read and validate the installed adapter bundle.
 pub fn load_admitted_bundle(directory: &Path, implementation: &str) -> Result<(Vec<u8>, BTreeMap<String, Vec<u8>>), String> {
-    load_bundle(directory, implementation, include_bytes!(concat!(env!("OUT_DIR"), "/trusted-guest-adapter-catalog.json")))
+    load_bundle(directory, implementation, product_catalog())
 }
 
-fn load_bundle(directory: &Path, implementation: &str, catalog: &[u8]) -> Result<(Vec<u8>, BTreeMap<String, Vec<u8>>), String> {
+fn load_bundle(directory: &Path, implementation: &str, catalog: Option<&[u8]>) -> Result<(Vec<u8>, BTreeMap<String, Vec<u8>>), String> {
     if !valid_implementation(implementation) { return Err("Invalid Guest adapter implementation".into()); }
     #[cfg(windows)]
     crate::candidate::reject_reparse(directory)?;
@@ -153,7 +162,9 @@ fn load_bundle(directory: &Path, implementation: &str, catalog: &[u8]) -> Result
     };
     let manifest = read("manifest.json", MAX_MANIFEST as u64)?;
     let pin = digest(&manifest);
-    catalog_allows(catalog, implementation, &pin)?;
+    if let Some(catalog) = catalog {
+        catalog_allows(catalog, implementation, &pin)?;
+    }
     let declaration: Manifest = serde_json::from_slice(&manifest).map_err(|e| format!("Invalid adapter manifest: {e}"))?;
     let names = adapter_files(implementation, declaration.schema_version)?;
     let mut files = BTreeMap::new();
@@ -165,7 +176,7 @@ fn load_bundle(directory: &Path, implementation: &str, catalog: &[u8]) -> Result
 pub fn verify(manifest_bytes: &[u8], expected_digest: &str, implementation: &str,
               files: &BTreeMap<String, Vec<u8>>) -> Result<(), String> {
     if manifest_bytes.len() > MAX_MANIFEST || !valid_digest(expected_digest) || digest(manifest_bytes) != expected_digest {
-        return Err("Adapter manifest differs from the trusted catalog".into());
+        return Err("Adapter manifest digest mismatch".into());
     }
     let manifest: Manifest = serde_json::from_slice(manifest_bytes).map_err(|e| format!("Invalid adapter manifest: {e}"))?;
     if manifest.kind != "wsx-guest-adapter" || manifest.protocol_major != 2 ||
@@ -350,10 +361,15 @@ mod tests {
         std::fs::write(directory.join("manifest.json"), &raw).unwrap();
         for (name, bytes) in &files { std::fs::write(directory.join(name), bytes).unwrap(); }
         let catalog = serde_json::to_vec(&serde_json::json!({"schema_version":1,"adapters":[{"implementation":"hyprland","manifest_sha256":digest(&raw)}]})).unwrap();
-        assert_eq!(load_bundle(&directory, "hyprland", &catalog).unwrap(), (raw, files));
-        assert!(load_bundle(&directory, "plasma", &catalog).is_err());
+        let expected = (raw, files);
+        assert_eq!(load_bundle(&directory, "hyprland", Some(&catalog)).unwrap(), expected);
+        #[cfg(feature = "local-runtime")]
+        assert_eq!(load_admitted_bundle(&directory, "hyprland").unwrap(), expected);
+        assert!(load_bundle(&directory, "plasma", Some(&catalog)).is_err());
         std::fs::write(directory.join("desktop.py"), b"tampered").unwrap();
-        assert!(load_bundle(&directory, "hyprland", &catalog).is_err());
+        #[cfg(feature = "local-runtime")]
+        assert!(load_admitted_bundle(&directory, "hyprland").is_err());
+        assert!(load_bundle(&directory, "hyprland", Some(&catalog)).is_err());
         std::fs::remove_dir_all(directory).unwrap();
     }
 

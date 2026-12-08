@@ -125,3 +125,26 @@ the input check to fail. Reproduce the tested inputs or validate a new local
 build before submitting its record. This check establishes build input parity.
 Desktop and device behavior is covered by the functional acceptance performed
 on the local package and the tests executed during the remote build.
+
+### Independent Community runtime updates
+
+After upgrading once to a Core build that supports local runtime validation,
+download the Community `wsx-runtime.zip` from the project release channel.
+Stop active desktop owners and the Community launcher, then extract the
+runtime ZIP into a new directory with `scripts/extract-community-runtime.py`.
+In a copy of the Community installation, replace these directories as complete
+sets from the extracted `runtime` directory:
+
+- `graphics/product`
+- `guest-adapters`
+- `licenses/native-host` and `licenses/guest-adapters`
+
+Launch the copied installation with its existing EXEs. Keep the previous
+installation for rollback. Core validates the component hashes against the
+local manifests and checks the ABI and required capabilities. The hashes
+detect corruption and mixed components. Trust the identified project release
+as the source of the ZIP.
+
+The operation leaves kernel modules, WSX-Service, and the Guest Venus driver
+in place. Update those separately if their compatibility requirements change.
+Community release builds still check and record their exact build inputs.

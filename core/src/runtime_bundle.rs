@@ -54,14 +54,18 @@ fn catalog_digest(catalog: &[u8], mode: &str) -> Result<String, String> {
     selected.ok_or_else(|| "Native runtime is not present in the trusted product catalog".into())
 }
 
-/// The catalog is an executable build input, never read from a writable runtime directory.
+/// Community checks the installed manifest and component bytes. Other editions
+/// also pin the manifest to their build-time catalog.
 #[allow(dead_code)]
 pub(crate) fn verify_packaged(directory: &Path, manifest: &[u8], mode: &str,
     guest_major: u64, guest_minor: u64, capabilities: &[String]) -> Result<String, String> {
-    let catalog = include_bytes!(concat!(env!("OUT_DIR"), "/trusted-runtime-catalog.json"));
-    let pin = catalog_digest(catalog, mode)?;
+    let pin = if cfg!(feature = "local-runtime") {
+        format!("{:x}", Sha256::digest(manifest))
+    } else {
+        catalog_digest(include_bytes!(concat!(env!("OUT_DIR"), "/trusted-runtime-catalog.json")), mode)?
+    };
     let actual = verify(directory, manifest, &pin, guest_major, guest_minor, capabilities)?;
-    if actual != mode { return Err("Native runtime route differs from the trusted catalog".into()); }
+    if actual != mode { return Err("Native runtime declaration does not match the selected route".into()); }
     Ok(actual)
 }
 
@@ -140,11 +144,8 @@ pub(crate) fn stage_packaged(source: &Path, lifetime: &Path, mode: &str,
     Ok(())
 }
 
-/// Verify the actual files against manifest bytes whose digest was obtained from
-/// an independently trusted product package or authenticated release metadata.
-/// A digest read from the same writable directory is not a trust anchor. This
-/// check does not establish hardware support, live Guest readiness, kernel
-/// compatibility, race-free replacement, or safe GPU retirement.
+/// Check the manifest digest, component bytes and protocol. The source of the
+/// expected digest determines whether the manifest is independently pinned.
 #[allow(dead_code)]
 pub(crate) fn verify(
     directory: &Path,
@@ -299,10 +300,18 @@ mod tests {
         let bad_bytes = serde_json::to_vec(&bad).unwrap();
         let bad_pin = format!("{:x}", Sha256::digest(&bad_bytes));
         assert!(verify(&root, &bad_bytes, &bad_pin, 1, 0, &caps).is_err());
+        #[cfg(feature = "local-runtime")]
+        {
+            assert_eq!(verify_packaged(&root, &bytes, "staging-copy", 1, 0, &caps).unwrap(), "staging-copy");
+            assert!(verify_packaged(&root, &bytes, "zero-copy", 1, 0, &caps).is_err());
+            assert!(verify_packaged(&root, &bad_bytes, "staging-copy", 1, 0, &caps).is_err());
+        }
         std::fs::remove_file(root.join(names[1])).unwrap();
         assert!(verify(&root,&bytes,&pin,1,0,&caps).is_err());
         std::fs::write(root.join(names[1]), names[1]).unwrap();
         std::fs::write(root.join(names[0]), "corrupt").unwrap();
+        #[cfg(feature = "local-runtime")]
+        assert!(verify_packaged(&root, &bytes, "staging-copy", 1, 0, &caps).is_err());
         assert!(verify(&root,&bytes,&pin,1,0,&caps).is_err());
         std::fs::write(root.join(names[0]), names[0]).unwrap();
         value["mode"] = json!("zero-copy"); value["files"]["../escape"] = json!({"sha256":"0".repeat(64),"bytes":1});
