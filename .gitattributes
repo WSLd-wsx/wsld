@@ -6,4 +6,6 @@
 /gui/upstream-notices/** -text
 /core/data/UNICODE-LICENSE.txt -text
 /integration/LICENSE -text
+# The Venus build manifest hashes the exact patch bytes on Linux and Windows.
+/integration/venus-webgpu/mesa-26.3.1.patch -text
 /Cargo.lock text eol=lf
