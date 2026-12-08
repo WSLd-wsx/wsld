@@ -3,6 +3,11 @@
 set -euo pipefail
 output=$(realpath -m "${1:?output directory required}")
 mkdir "$output"
+(
+    . /etc/os-release
+    printf 'platform\t%s-%s-%s\n' "$ID" "$VERSION_ID" "$(uname -m)"
+    dpkg-query -W -f='${binary:Package}\t${Version}\n' debootstrap debian-archive-keyring tar gzip
+) > "$output/wsx-service-build-platform.tsv"
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 rootfs="$work/rootfs"

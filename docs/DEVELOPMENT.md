@@ -75,3 +75,53 @@ output in memory rather than creating discovery logs at every refresh.
 Desktop operation journals and Native Host lifecycle evidence are retained
 separately: they support recovery and retirement checks and must not be removed
 or disabled as ordinary diagnostic logging. WebView2 controls its own cache.
+
+### Locally tested Community releases
+
+Build on your local Windows installation with Rust 1.95.0 and the MSVC
+toolset and Windows SDK versions selected for the `windows-2022` runner.
+The local and runner Windows versions are recorded in release provenance.
+Provide Ubuntu 24.04 x86-64 with Docker for the Linux build inputs. Use a
+clean checkout of the exact `main` commit to release.
+The Windows runner and the local VM both call
+`scripts/build-community-package.ps1`. The script builds the CLI and GUI,
+runs the same test and package audits, and writes the toolchain receipt in
+the build evidence directory.
+
+Prepare inputs locally with the same recipes as CI:
+
+- Build the service image with `sudo bash scripts/build-service-image.sh OUTPUT`
+  after installing `debootstrap` and `debian-archive-keyring`. Build the guest
+  driver with `bash scripts/build-community-venus.sh OUTPUT`.
+- Download the selected `wsx-runtime.zip` from the private Host release and
+  extract it with `scripts/extract-community-runtime.py`. Download the kernel
+  assets from the chosen published release, stage the stable subset with
+  `scripts/stage-kernel-assets.py --wsl-stable`, and use
+  `scripts/collect-community-kernel-evidence.py` to produce the evidence ZIP and
+  source links. Use the paths and arguments in the Community workflow.
+- Run `scripts/build-community-package.ps1` with the selected source commit,
+  intended release version, asset tags, and the paths produced above. Use
+  its Windows ZIP for local functional acceptance.
+
+After acceptance, record the tested inputs with the same paths. This example
+runs from the clean source root in PowerShell:
+
+```powershell
+$lock = python scripts/community-build-inputs.py --source . --evidence $Evidence `
+  --runtime $RuntimeZip --host-tag $HostTag --kernel-tag $KernelTag `
+  --kernel-modules "$RuntimeRoot/runtime/kernel-modules" --service $Service `
+  --venus $Venus --package "$Package/wsx-community-windows-x64.zip"
+if ($LASTEXITCODE -ne 0) { throw 'Cannot record the tested build inputs' }
+$lock | Set-Content -Encoding utf8 tested-community-inputs.json
+gh workflow run community-release.yml --ref main -f release=true -f "tested_inputs=$lock"
+```
+
+The publishing run uses the dispatched commit and the recorded Host and kernel
+tags. It compares the executable version, toolchain, dependency inventories,
+component digests, and package file layout before publishing. It records both
+the local test ZIP digest and the separate remote ZIP digest in release
+provenance. Changes to a package mirror or an installed toolchain can cause
+the input check to fail. Reproduce the tested inputs or validate a new local
+build before submitting its record. This check establishes build input parity.
+Desktop and device behavior is covered by the functional acceptance performed
+on the local package and the tests executed during the remote build.

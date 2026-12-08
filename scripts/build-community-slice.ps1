@@ -12,6 +12,20 @@ $env:WSX_GUEST_ADAPTER_CATALOG = (Resolve-Path -LiteralPath $GuestAdapterCatalog
 Invoke-WsxNative $Cargo @('test','--locked','--target','x86_64-pc-windows-msvc','--manifest-path',"$RepoRoot\community\Cargo.toml",'--lib')
 Invoke-WsxNative $Cargo @('build','--release','--locked','--target','x86_64-pc-windows-msvc','--manifest-path',"$RepoRoot\community\Cargo.toml")
 $source = Join-Path $env:CARGO_TARGET_DIR 'x86_64-pc-windows-msvc\release\wsx-community-slice.exe'
+$git = (Get-Command git.exe).Source
+$sourceCommit = (Invoke-WsxNative $git @('-C',$RepoRoot,'rev-parse','HEAD')).Trim()
+$toolchainEvidence = @{
+    source = $sourceCommit
+    version = (Get-Item -LiteralPath $source).VersionInfo.ProductVersion
+    rustc = (Invoke-WsxNative $env:RUSTC @('--version','--verbose')) -join "`n"
+    cargo = (Invoke-WsxNative $Cargo @('--version','--verbose')) -join "`n"
+    msvc = $vcVersion
+    msvc_compiler_sha256 = (Get-FileHash -LiteralPath $env:CC -Algorithm SHA256).Hash.ToLowerInvariant()
+    msvc_linker_sha256 = (Get-FileHash -LiteralPath $env:CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER -Algorithm SHA256).Hash.ToLowerInvariant()
+    windows_sdk = $sdkVersion
+    windows_platform = "$([System.Runtime.InteropServices.RuntimeInformation]::OSArchitecture)-$([Environment]::OSVersion.Version.Build)"
+}
+$toolchainEvidence | ConvertTo-Json | Set-Content -Encoding utf8 (Join-Path $Evidence 'community-build-toolchain.json')
 $package = New-Item -ItemType Directory (Join-Path $Evidence 'package')
 foreach ($name in @('wsld.exe','wsx.exe','wsxdesk.exe')) { Copy-Item -LiteralPath $source -Destination (Join-Path $package $name) }
 Copy-Item -LiteralPath $RuntimeCatalog -Destination (Join-Path $package 'runtime-catalog.json')

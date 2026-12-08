@@ -6,6 +6,10 @@ on:
         description: Publish a pre-release (leave unchecked to create a draft)
         type: boolean
         default: false
+      tested_inputs:
+        description: JSON record from the locally tested build (required to publish)
+        type: string
+        required: false
 permissions:
   contents: write
 concurrency:
@@ -20,13 +24,28 @@ jobs:
     outputs:
       source_commit: ${{ steps.source.outputs.sha }}
     steps:
-      - name: Resolve latest WSLD main commit
+      - name: Verify Community source selected at dispatch
         id: source
         env:
-          GH_TOKEN: ${{ github.token }}
+          TESTED_INPUTS: ${{ inputs.tested_inputs }}
+          PUBLISH: ${{ inputs.release }}
         run: |
-          commit=$(gh api repos/WSLd-wsx/wsld/commits/main --jq .sha)
+          set -euo pipefail
+          commit=$GITHUB_SHA
           [[ $commit =~ ^[0-9a-f]{40}$ ]]
+          python3 - <<'PYTHON'
+          import json, os, re
+          raw = os.environ['TESTED_INPUTS']
+          if not raw:
+              if os.environ['PUBLISH'] == 'true':
+                  raise SystemExit('Publishing requires the locally tested build input record')
+          else:
+              record = json.loads(raw)
+              if record.get('schema_version') != 1 or record.get('source') != os.environ['GITHUB_SHA']:
+                  raise SystemExit('Dispatched source differs from the locally tested build')
+              if not re.fullmatch(r'[0-9a-f]{64}', record.get('tested_zip_sha256', '')):
+                  raise SystemExit('Expected the SHA-256 of the locally tested ZIP')
+          PYTHON
           echo "sha=$commit" >> "$GITHUB_OUTPUT"
           echo "WSLD source commit: $commit" >> "$GITHUB_STEP_SUMMARY"
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
@@ -45,14 +64,7 @@ jobs:
           if-no-files-found: error
           retention-days: 1
       - name: Build the Linux Venus ICD
-        run: |
-          set -euo pipefail
-          mkdir "$RUNNER_TEMP/wsx-venus"
-          docker run --rm --platform linux/amd64 \
-            -v "$GITHUB_WORKSPACE/integration/venus-webgpu:/recipe:ro" \
-            -v "$RUNNER_TEMP/wsx-venus:/output" \
-            archlinux@sha256:25f10772416c8021a1a6bbdc2598c76b71645cc405335b52c02d13bdf37059a3 \
-            bash /recipe/build-arch.sh
+        run: bash scripts/build-community-venus.sh "$RUNNER_TEMP/wsx-venus"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: wsx-venus-linux-x64
@@ -69,6 +81,8 @@ jobs:
         shell: pwsh
         run: |
           "WSX_BUILD_CACHE=$(Join-Path $env:RUNNER_TEMP 'wsx-product-msvc')" >> $env:GITHUB_ENV
+      - name: Preserve source bytes on Windows
+        run: git config --global core.autocrlf false
       - name: Checkout pinned public Core source
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
@@ -90,6 +104,29 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw 'Rust toolchain installation failed' }
           rustup default 1.95.0
           if ($LASTEXITCODE -ne 0) { throw 'Rust toolchain selection failed' }
+      - name: Load locally tested build inputs
+        shell: pwsh
+        env:
+          TESTED_INPUTS: ${{ inputs.tested_inputs }}
+        run: |
+          if ($env:TESTED_INPUTS) {
+            $record = $env:TESTED_INPUTS | ConvertFrom-Json
+            if ($record.host_tag -cnotmatch '^host-[A-Za-z0-9._-]+$' -or
+                $record.kernel_tag -cnotmatch '^wsx-kernel-(rebuild-)?[0-9]+-[0-9]+$' -or
+                $record.host_sha256 -cnotmatch '^[0-9a-f]{64}$' -or
+                $record.version -cnotmatch '^[0-9]+\.[0-9]+\.[0-9]+$' -or
+                $record.toolchain.msvc -cnotmatch '^14\.\d+\.\d+$' -or
+                $record.toolchain.windows_sdk -cnotmatch '^10\.0\.\d+\.\d+$') {
+              throw 'Invalid locally tested build inputs'
+            }
+            [IO.File]::WriteAllText("$env:RUNNER_TEMP/wsx-community-tested-inputs.json", $env:TESTED_INPUTS)
+            "WSX_TESTED_HOST_TAG=$($record.host_tag)" >> $env:GITHUB_ENV
+            "WSX_TESTED_HOST_SHA256=$($record.host_sha256)" >> $env:GITHUB_ENV
+            "WSX_TESTED_KERNEL_TAG=$($record.kernel_tag)" >> $env:GITHUB_ENV
+            "WSX_TESTED_VERSION=$($record.version)" >> $env:GITHUB_ENV
+            "WSX_EXPECTED_MSVC=$($record.toolchain.msvc)" >> $env:GITHUB_ENV
+            "WSX_EXPECTED_WINDOWS_SDK=$($record.toolchain.windows_sdk)" >> $env:GITHUB_ENV
+          }
       - name: Select the next Community version
         id: version
         shell: pwsh
@@ -111,6 +148,9 @@ jobs:
             throw 'Community version exceeds the Windows version resource range'
           }
           $version = "$($highest.Major).$($highest.Minor).$($highest.Build + 1)"
+          if ($env:WSX_TESTED_VERSION -and $version -cne $env:WSX_TESTED_VERSION) {
+            throw "Next Community version $version differs from the tested version"
+          }
           "number=$version" >> $env:GITHUB_OUTPUT
           "Community version: $version" >> $env:GITHUB_STEP_SUMMARY
       - name: Download and verify private runtime inputs
@@ -129,7 +169,9 @@ jobs:
           try {
             $repository = gh api "repos/$env:RUNTIME_REPOSITORY" --jq 'select(.private == true) | .full_name' 2>$null
             $repositoryStatus = $LASTEXITCODE
-            $release = gh release view --repo $env:RUNTIME_REPOSITORY --json isDraft,isPrerelease,tagName,assets 2>$null
+            $releaseArgs = @('release', 'view')
+            if ($env:WSX_TESTED_HOST_TAG) { $releaseArgs += $env:WSX_TESTED_HOST_TAG }
+            $release = gh @releaseArgs --repo $env:RUNTIME_REPOSITORY --json isDraft,isPrerelease,tagName,assets 2>$null
             $releaseStatus = $LASTEXITCODE
           } finally { $ErrorActionPreference = $previous }
           if ($repositoryStatus -ne 0 -or $repository -cne $env:RUNTIME_REPOSITORY) {
@@ -145,6 +187,9 @@ jobs:
           $runtimeTag = $metadata.tagName
           $runtimeAsset = $assets[0].name
           $runtimeSha = $Matches[1]
+          if ($env:WSX_TESTED_HOST_SHA256 -and $runtimeSha -cne $env:WSX_TESTED_HOST_SHA256) {
+            throw 'Host runtime SHA-256 differs from the locally tested artifact'
+          }
           "tag=$runtimeTag" >> $env:GITHUB_OUTPUT
           "asset=$runtimeAsset" >> $env:GITHUB_OUTPUT
           "sha256=$runtimeSha" >> $env:GITHUB_OUTPUT
@@ -167,8 +212,12 @@ jobs:
           $ErrorActionPreference = 'Stop'
           $download = "$env:RUNNER_TEMP/wsx-kernel-assets"
           New-Item -ItemType Directory -Path $download | Out-Null
-          $kernelTag = python wsld/scripts/select-kernel-release.py
-          if ($LASTEXITCODE -ne 0 -or $kernelTag -cnotmatch '^wsx-kernel-(rebuild-)?[0-9]+-[0-9]+$') { throw 'Cannot select kernel release' }
+          $kernelTag = $env:WSX_TESTED_KERNEL_TAG
+          if (-not $kernelTag) {
+            $kernelTag = python wsld/scripts/select-kernel-release.py
+            if ($LASTEXITCODE -ne 0) { throw 'Cannot select kernel release' }
+          }
+          if ($kernelTag -cnotmatch '^wsx-kernel-(rebuild-)?[0-9]+-[0-9]+$') { throw 'Cannot select kernel release' }
           gh release download $kernelTag --repo WSLd-wsx/wsld --pattern 'modules_*.tar.gz' --pattern 'modules_*.json' --pattern 'source-materials-*.json' --pattern 'source-review-*.json' --pattern 'module-sources-*.tar.gz' --pattern 'kernel-config-*.txt' --pattern 'kernel-source-*.tar.gz' --pattern 'build-inputs-*.tar.gz' --pattern 'evidence-*.tar.gz' --pattern 'build-evidence-*.tar.gz' --dir $download
           if ($LASTEXITCODE -ne 0) { throw 'Cannot download kernel module release assets' }
           "Kernel module release: $kernelTag" >> $env:GITHUB_STEP_SUMMARY
@@ -207,40 +256,40 @@ jobs:
           KERNEL_TAG: ${{ steps.kernel.outputs.tag }}
           COMMUNITY_VERSION: ${{ steps.version.outputs.number }}
         run: |
-          $root = "$env:RUNNER_TEMP/wsx-product-runtime"
-          $evidence = "$env:RUNNER_TEMP/wsx-community-build"
-          $package = "$env:RUNNER_TEMP/wsx-community-package"
-          $service = "$env:RUNNER_TEMP/wsx-service-image"
-          $env:WSX_SERVICE_IMAGE_SHA256 = (Get-FileHash -LiteralPath "$service/wsx-service-rootfs.tar" -Algorithm SHA256).Hash.ToLowerInvariant()
-          $env:TAURI_CONFIG = @{version = $env:COMMUNITY_VERSION} | ConvertTo-Json -Compress
-          & ./wsld/scripts/build-community-slice.ps1 -Evidence $evidence -RuntimePackage "$root/runtime" -RuntimeCatalog "$root/runtime-catalog.json" -GuestAdapterCatalog "$root/guest-adapter-catalog.json"
-          $versionInfo = (Get-Item -LiteralPath "$evidence/package/wsxdesk.exe").VersionInfo
-          if ($versionInfo.ProductVersion -cne $env:COMMUNITY_VERSION -or $versionInfo.FileVersion -cne $env:COMMUNITY_VERSION) {
-            throw 'Community executable version differs from the selected release version'
+          $root = $env:RUNNER_TEMP
+          $build = @{
+            Root = "$root/wsx-product-runtime"; Evidence = "$root/wsx-community-build"
+            Package = "$root/wsx-community-package"; Service = "$root/wsx-service-image"
+            Venus = "$root/wsx-venus-linux-x64"; RuntimeZip = "$root/wsx-runtime-download/$env:RUNTIME_ASSET"
+            KernelEvidence = "$root/wsx-kernel-source-evidence.zip"; KernelLinks = "$root/KERNEL-SOURCE-LINKS.md"
+            Source = $env:SOURCE_COMMIT; Version = $env:COMMUNITY_VERSION
+            HostTag = $env:RUNTIME_TAG; KernelTag = $env:KERNEL_TAG
           }
-          & ./wsld/scripts/package-community-slice.ps1 -ExecutablePackage "$evidence/package" -RuntimePackage "$root/runtime" -GuiNotices "$evidence/gui-notices" -Output $package -KernelSourceLinks "$env:RUNNER_TEMP/KERNEL-SOURCE-LINKS.md" -ServiceImageDirectory $service -GuestVenusDirectory "$env:RUNNER_TEMP/wsx-venus-linux-x64"
-          Copy-Item "$package/wsx-community-slice.zip" "$package/wsx-community-windows-x64.zip"
-          $zip = [IO.Compression.ZipFile]::OpenRead("$package/wsx-community-windows-x64.zip")
-          try {
-            $executables = @($zip.Entries | Where-Object { $_.FullName -match '^[^/]+\.exe$' } | ForEach-Object { $_.FullName } | Sort-Object)
-            if (($executables -join ',') -cne 'wsld.exe,wsx.exe,wsxdesk.exe') {
-              throw "Unexpected community ZIP executables: $($executables -join ', ')"
-            }
-            $serviceEntry = $zip.GetEntry('service/wsx-service-rootfs.tar')
-            if ($null -eq $serviceEntry) { throw 'Community ZIP is missing the WSX-Service image' }
-            "WSX-Service image in Windows ZIP: $($serviceEntry.CompressedLength) bytes" >> $env:GITHUB_STEP_SUMMARY
-          } finally { $zip.Dispose() }
-          $hash = (Get-FileHash "$package/wsx-community-windows-x64.zip" -Algorithm SHA256).Hash.ToLowerInvariant()
-          Copy-Item "$env:RUNNER_TEMP/wsx-kernel-source-evidence.zip" "$package/kernel-source-evidence.zip"
-          python wsld/scripts/assemble-community-materials.py --package "$package/wsx-community-windows-x64.zip" --runtime "$env:RUNNER_TEMP/wsx-runtime-download/$env:RUNTIME_ASSET" --kernel-evidence "$package/kernel-source-evidence.zip" --source wsld --service-image-directory $service --output "$package/wsx-community-materials.zip"
-          if ($LASTEXITCODE -ne 0) { throw 'Community component material verification failed' }
-          python wsld/scripts/community-mpl-sources.py verify --lock wsld/community/Cargo.lock --tree "$evidence/mpl-dependency-tree.txt" --package "$package/wsx-community-windows-x64.zip" --materials "$package/wsx-community-materials.zip"
-          if ($LASTEXITCODE -ne 0) { throw 'MPL dependency source verification failed' }
-          $materialsHash = (Get-FileHash "$package/wsx-community-materials.zip" -Algorithm SHA256).Hash.ToLowerInvariant()
-          [IO.File]::WriteAllText("$package/SHA256SUMS", "$hash  wsx-community-windows-x64.zip`n$materialsHash  wsx-community-materials.zip`n")
-          python wsld/scripts/audit-community-package.py "$package/wsx-community-windows-x64.zip" "$package/community-audit.json" --kernel-evidence "$package/kernel-source-evidence.zip" --require-egl-modifier --require-guest-venus
-          if ($LASTEXITCODE -ne 0) { throw 'Community package evidence audit failed' }
-          "Community version: $env:COMMUNITY_VERSION`nSource commit: $env:SOURCE_COMMIT`nRuntime release: $env:RUNTIME_TAG asset $env:RUNTIME_ASSET`nRuntime SHA-256: $env:RUNTIME_SHA256`nKernel modules: $env:KERNEL_TAG`nWSX-Service image SHA-256: $env:WSX_SERVICE_IMAGE_SHA256`nZIP SHA-256: $hash" | Set-Content "$package/build-provenance.txt"
+          & ./wsld/scripts/build-community-package.ps1 @build
+      - name: Verify inputs against the locally tested build
+        if: ${{ inputs.tested_inputs != '' }}
+        shell: pwsh
+        env:
+          RUNTIME_TAG: ${{ steps.runtime.outputs.tag }}
+          RUNTIME_ASSET: ${{ steps.runtime.outputs.asset }}
+          KERNEL_TAG: ${{ steps.kernel.outputs.tag }}
+        run: |
+          $root = $env:RUNNER_TEMP
+          $record = "$root/wsx-community-tested-inputs.json"
+          $inputArgs = @('--source','wsld','--evidence',"$root/wsx-community-build",
+            '--runtime',"$root/wsx-runtime-download/$env:RUNTIME_ASSET",
+            '--host-tag',$env:RUNTIME_TAG,'--kernel-tag',$env:KERNEL_TAG,
+            '--kernel-modules',"$root/wsx-product-runtime/runtime/kernel-modules",
+            '--service',"$root/wsx-service-image",'--venus',"$root/wsx-venus-linux-x64",
+            '--package',"$root/wsx-community-package/wsx-community-windows-x64.zip",
+            '--expected',$record)
+          python wsld/scripts/community-build-inputs.py @inputArgs
+          if ($LASTEXITCODE -ne 0) { throw 'Locally tested build input verification failed' }
+          "Locally tested build inputs: $(Get-Content -Raw -LiteralPath $record)" |
+            Add-Content "$root/wsx-community-package/build-provenance.txt"
+          $remoteToolchain = Get-Content -Raw -LiteralPath "$root/wsx-community-build/community-build-toolchain.json" | ConvertFrom-Json
+          "Remote Windows build platform: $($remoteToolchain.windows_platform)" |
+            Add-Content "$root/wsx-community-package/build-provenance.txt"
       - name: Save Cargo registry cache
         if: ${{ steps.registry-cache.outputs.cache-hit != 'true' }}
         uses: actions/cache/save@0400d5f644dc74513175e3cd8d07132dd4860809 # v4.2.4

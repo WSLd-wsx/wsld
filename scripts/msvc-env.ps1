@@ -16,10 +16,15 @@ if (-not (Test-Path $vswhere)) { throw 'Visual Studio locator is not installed; 
 $vs = & $vswhere -latest -products '*' -all -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
 if (-not $vs) { throw 'Visual Studio installation not found' }
 $vcVersion = (Get-Content (Join-Path $vs 'VC\Auxiliary\Build\Microsoft.VCToolsVersion.default.txt')).Trim()
+if ($env:WSX_EXPECTED_MSVC) {
+    if ($env:WSX_EXPECTED_MSVC -notmatch '^14\.\d+\.\d+$') { throw 'Invalid tested MSVC version' }
+    $vcVersion = $env:WSX_EXPECTED_MSVC
+}
 $vc = Join-Path $vs "VC\Tools\MSVC\$vcVersion"
 $sdk = Join-Path ${env:ProgramFiles(x86)} 'Windows Kits\10'
 $sdkVersion = (Get-ChildItem (Join-Path $sdk 'Lib') -Directory |
     Where-Object {
+        (-not $env:WSX_EXPECTED_WINDOWS_SDK -or $_.Name -ceq $env:WSX_EXPECTED_WINDOWS_SDK) -and
         $_.Name -match '^10\.0\.\d+\.\d+$' -and
         (Test-Path (Join-Path $sdk "Include\$($_.Name)\um\Windows.h") -PathType Leaf) -and
         (Test-Path (Join-Path $sdk "Include\$($_.Name)\ucrt\stdio.h") -PathType Leaf) -and
