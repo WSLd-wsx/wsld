@@ -11,6 +11,11 @@ SPEC.loader.exec_module(INTEROP)
 
 
 class BrowserInteropTests(unittest.TestCase):
+    def test_windows_checkout_creates_executable_linux_shebang(self):
+        source = b'#!/usr/bin/env python3\r\nprint(1)\r\n'
+        self.assertEqual(INTEROP.launcher_bytes(source, executable=True),
+                         b'#!/usr/bin/python3 -I\nprint(1)\n')
+
     def test_combines_features_and_preserves_other_flags(self):
         self.assertEqual(INTEROP.browser_options([
             '--ozone-platform=wayland', '--enable-features=OverlayScrollbar',
@@ -34,15 +39,15 @@ class BrowserInteropTests(unittest.TestCase):
                               'DBusActivatable=true\n[Desktop Action Private]\n'
                               'Exec=chromium --incognito\n')
             destination.write_text('[Desktop Entry]\nName=Custom\n')
-            INTEROP.override_entry(source, destination, 'wsx %U')
+            INTEROP.override_entry(source, destination, lambda _: 'wsx')
             self.assertIn('Name=Custom', destination.read_text())
             destination.unlink()
-            INTEROP.override_entry(source, destination, 'wsx %U')
-            INTEROP.override_entry(source, destination, 'wsx-new %U')
+            INTEROP.override_entry(source, destination, lambda _: 'wsx')
+            INTEROP.override_entry(source, destination, lambda _: 'wsx-new')
             result = destination.read_text()
-            self.assertIn('Exec=wsx-new %U\n', result)
+            self.assertIn('Exec=wsx-new --desktop chromium %U\n', result)
             self.assertIn('DBusActivatable=false\n', result)
-            self.assertIn('Exec=chromium --incognito\n', result)
+            self.assertIn('Exec=wsx-new --desktop chromium --incognito\n', result)
 
     def test_firefox_preference_is_idempotent(self):
         with TemporaryDirectory() as directory:
@@ -66,10 +71,34 @@ class BrowserInteropTests(unittest.TestCase):
             source.write_text('[Desktop Entry]\nExec=/usr/bin/google-chrome-stable %U\n'
                               '[Desktop Action NewWindow]\nExec=/usr/bin/google-chrome-stable\n'
                               '[Desktop Action Private]\nExec=/usr/bin/google-chrome-stable --incognito\n')
-            INTEROP.override_entry(source, destination, f'{shim} %U', shim)
+            INTEROP.override_entry(source, destination, lambda _: shim)
             commands = [line[5:] for line in destination.read_text().splitlines()
                         if line.startswith('Exec=')]
-            self.assertEqual(commands, [f'{shim} %U', shim, f'{shim} --incognito'])
+            self.assertEqual(commands, [f'{shim} --desktop /usr/bin/google-chrome-stable %U',
+                                        f'{shim} --desktop /usr/bin/google-chrome-stable',
+                                        f'{shim} --desktop /usr/bin/google-chrome-stable --incognito'])
+
+    def test_preserves_snap_command_and_field_codes(self):
+        with TemporaryDirectory() as directory:
+            source = Path(directory) / 'chromium_chromium.desktop'
+            destination = Path(directory) / 'user.desktop'
+            command = ('env BAMF_DESKTOP_FILE_HINT=/var/lib/snapd/desktop/applications/chromium.desktop '
+                       '/snap/bin/chromium "--profile-directory=Profile 2" %U')
+            source.write_text(f'[Desktop Entry]\nName=Chromium\nExec={command}\n')
+            self.assertTrue(INTEROP.override_entry(source, destination, lambda _: 'wsx'))
+            self.assertIn(f'Exec=wsx --desktop {command}', destination.read_text())
+            self.assertEqual(INTEROP.desktop_exec(command), (
+                'chromium', ['/snap/bin/chromium', '--profile-directory=Profile 2', '%U'],
+                {'BAMF_DESKTOP_FILE_HINT': '/var/lib/snapd/desktop/applications/chromium.desktop'},
+            ))
+
+    def test_leaves_unsupported_launch_commands_alone(self):
+        with TemporaryDirectory() as directory:
+            source = Path(directory) / 'org.chromium.Chromium.desktop'
+            destination = Path(directory) / 'user.desktop'
+            source.write_text('[Desktop Entry]\nExec=/usr/bin/flatpak run org.chromium.Chromium %U\n')
+            self.assertFalse(INTEROP.override_entry(source, destination, lambda _: 'wsx'))
+            self.assertFalse(destination.exists())
 
     def test_removes_only_the_old_wsx_owned_browser_entries(self):
         with TemporaryDirectory() as directory:

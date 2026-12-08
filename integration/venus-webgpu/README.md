@@ -7,18 +7,21 @@ discovery does not use the distribution name. The default Mesa and the
 original rootfs image remain available. Guests that lack the matching
 userspace ABI continue to use their existing graphics stack.
 
-WSX adapts the existing **Google Chrome** and **Chromium** desktop entries
-for installed browsers. They use the side-by-side Venus
-ICD in the admitted desktop session and add the WebGPU interop feature for
-browser versions 158 and newer. The Omarchy wrapper integration retains
-the user's other flags and replaces the GLES compatibility selection for
-that launch. Omarchy's original Chrome entry invokes a standalone launcher
-compatible with its browser hotkey and Web App command. Omarchy's
-prewarm service skips the launcher, so Chrome starts with the adapted
-environment when the user opens it. Elsewhere, browsers with an explicit backend in their user
-flags and browsers with interop explicitly disabled launch normally.
-An already running browser must fully exit before it can load the new
-runtime. Snap and Flatpak require separate integration.
+WSX discovers installed **Google Chrome** and **Chromium** desktop entries
+in system XDG application directories. User-level overrides keep each original
+desktop ID, command arguments, URL field codes, and supported actions. Existing
+user-managed entries are preserved. The launch wrapper checks the active WSX
+Wayland session and the browser version (158 or newer) before it selects the
+side-by-side Venus ICD and appends the interop feature. An explicit WebGPU
+backend, a different Ozone platform, or an explicit interop disable keeps the
+original launch behavior.
+
+Omarchy's browser hotkey and Web App command use the standalone launcher.
+The stock prewarm service skips that launcher, so it does not start Chrome
+before the adapted environment is available. An already running browser must
+fully exit before it can load the new runtime. Chromium Snap has a dedicated
+ICD staging path in its common data directory. Flatpak launch entries keep
+their original behavior.
 
 The [Mesa release archive](https://archive.mesa3d.org/mesa-26.3.1.tar.xz)
 and [Venus protocol sources](https://gitlab.freedesktop.org/virgl/venus-protocol/-/tree/ca19b6358d7cc491bc3e4de76f04c6700876a8fa)

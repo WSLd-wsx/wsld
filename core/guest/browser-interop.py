@@ -7,6 +7,8 @@ import os
 from pathlib import Path
 import pwd
 import re
+import shlex
+import shutil
 import subprocess
 import sys
 from tempfile import NamedTemporaryFile
@@ -37,6 +39,14 @@ def replace(path, data, mode=0o600):
             temporary.unlink(missing_ok=True)
 
 
+def launcher_bytes(source, executable=False):
+    # Windows checkouts can embed CRLF, which Linux rejects in a shebang.
+    source = source.replace(b'\r\n', b'\n')
+    if executable:
+        return source.replace(b'#!/usr/bin/env python3\n', b'#!/usr/bin/python3 -I\n', 1)
+    return source
+
+
 def digest(data):
     return hashlib.sha256(data).hexdigest()
 
@@ -51,19 +61,74 @@ def write_entry(path, content):
         replace(path, payload)
 
 
-def override_entry(source, destination, command=None, chrome_launcher=None):
+def desktop_command(argv):
+    """Recognize native browsers and the supported Snap launch command."""
+    env = {}
+    if argv and argv[0] in ('env', '/usr/bin/env', '/bin/env'):
+        argv = argv[1:]
+        while argv and re.match(r'^[A-Za-z_][A-Za-z0-9_]*=', argv[0]):
+            key, value = argv[0].split('=', 1)
+            env[key] = value
+            argv = argv[1:]
+    if not argv:
+        return None
+    executable = Path(argv[0])
+    kind = next((kind for kind, names in BROWSERS.items() if executable.name in names), None)
+    if kind:
+        return kind, argv, env
+    return None
+
+
+def desktop_exec(value):
+    try:
+        return desktop_command(shlex.split(value))
+    except ValueError:
+        return None
+
+
+def override_entry(source, destination, launcher=None):
     if not source.is_file():
-        return
+        return False
     content = source.read_text()
-    if command:
-        header, separator, actions = content.partition('\n[Desktop Action ')
-        header = re.sub(r'^Exec=.*$', lambda _: f'Exec={command}', header, count=1, flags=re.M)
-        header = re.sub(r'^DBusActivatable=true$', 'DBusActivatable=false', header, flags=re.M)
-        if chrome_launcher:
-            actions = re.sub(r'^Exec=(?:/usr/bin/)?google-chrome(?:-stable)?(?=\s|$)',
-                             lambda _: f'Exec={chrome_launcher}', actions, flags=re.M)
-        content = header + separator + actions
+    if launcher is not None:
+        group = ''
+        main = False
+        lines = []
+        for line in content.splitlines():
+            if line.startswith('['):
+                group = line
+            if line.startswith('Exec=') and (group == '[Desktop Entry]' or group.startswith('[Desktop Action ')):
+                value = line[5:]
+                match = desktop_exec(value)
+                if match:
+                    kind = match[0]
+                    line = f'Exec={launcher(kind)} --desktop {value}'
+                    main |= group == '[Desktop Entry]'
+            elif line == 'DBusActivatable=true' and group == '[Desktop Entry]':
+                line = 'DBusActivatable=false'
+            lines.append(line)
+        if not main:
+            return False
+        content = '\n'.join(lines) + '\n'
     write_entry(destination, content)
+    return True
+
+
+def system_desktop_entries():
+    # Desktop IDs are relative paths with slashes replaced by dashes.
+    defaults = '/usr/local/share:/usr/share'
+    directories = (os.environ.get('XDG_DATA_DIRS') or defaults).split(':')
+    directories.extend([*defaults.split(':'), str(SNAP_APPS.parent)])
+    seen = set()
+    for directory in directories:
+        base = Path(directory) / 'applications'
+        if not base.is_absolute() or not base.is_dir():
+            continue
+        for entry in sorted(base.rglob('*.desktop')):
+            ident = entry.relative_to(base).as_posix().replace('/', '-')
+            if ident not in seen:
+                seen.add(ident)
+                yield ident, entry
 
 
 def remove_legacy_entries(apps):
@@ -114,7 +179,7 @@ def stage(uid, package, instance):
     if os.getuid() != 0 or uid < 1000:
         raise ValueError('Expected an unprivileged desktop account')
     account = pwd.getpwuid(uid)
-    launcher = Path(__file__).read_bytes()
+    launcher_source = launcher_bytes(Path(__file__).read_bytes())
     files = {}
     if package is not None and os.uname().machine == 'x86_64':
         manifest = json.loads((package / 'build-manifest.json').read_bytes())
@@ -143,38 +208,32 @@ def stage(uid, package, instance):
     configure_firefox(home)
     runtime = data / 'wsx/browser-interop'
     runtime.mkdir(mode=0o700, parents=True, exist_ok=True)
-    identity = digest(launcher + b''.join(files.values()))
+    identity = digest(launcher_source + b''.join(files.values()))
     version = runtime / identity
     version.mkdir(mode=0o700, exist_ok=True)
     for name, payload in files.items():
         replace(version / name, payload)
     script = version / 'launch.py'
-    replace(script, launcher)
+    replace(script, launcher_source)
     replace(version / 'instance', instance.encode())
     if not loadable(version / 'libvulkan_virtio.so'):
         return 'incompatible-guest-abi'
     # The Desktop Entry Exec grammar does not use shell quoting.
     quoted = str(script).replace('\\', '\\\\').replace('"', '\\"').replace('`', '\\`').replace('$', '\\$').replace('%', '%%')
-    for kind, names in BROWSERS.items():
-        browser = find_browser(kind)
-        if browser is None:
+    launcher = f'/usr/bin/python3 -I "{quoted}"'
+    chrome_launcher = launcher
+    if OMARCHY_BROWSER.is_file():
+        # Omarchy invokes only the first token for its hotkey and Web Apps.
+        shim = version / OMARCHY_CHROME_LAUNCHER
+        if re.fullmatch(r'/[a-zA-Z0-9_./-]+', str(shim)):
+            replace(shim, launcher_bytes(launcher_source, executable=True), 0o700)
+            chrome_launcher = str(shim)
+    for ident, source in system_desktop_entries():
+        try:
+            override_entry(source, apps / ident,
+                           lambda kind: chrome_launcher if kind == 'chrome' else launcher)
+        except (OSError, UnicodeError):
             continue
-        command = f'/usr/bin/python3 -I "{quoted}" --launch {kind} %U'
-        chrome_launcher = None
-        if kind == 'chrome' and OMARCHY_BROWSER.is_file():
-            # Omarchy's hotkey and web-app launcher read only the first Exec
-            # token. Its stock prewarm service skips wrappers, so it cannot
-            # claim Chrome's profile before this launcher applies the ICD.
-            shim = version / OMARCHY_CHROME_LAUNCHER
-            if re.fullmatch(r'/[a-zA-Z0-9_./-]+', str(shim)):
-                replace(shim, launcher.replace(b'#!/usr/bin/env python3\n',
-                                              b'#!/usr/bin/python3 -I\n', 1), 0o700)
-                chrome_launcher = str(shim)
-                command = f'{chrome_launcher} %U'
-        sources = ((SNAP_APPS / 'chromium_chromium.desktop',) if browser == CHROMIUM_SNAP else
-                   (Path('/usr/share/applications') / f'{name}.desktop' for name in names))
-        for source in sources:
-            override_entry(source, apps / source.name, command, chrome_launcher)
     return 'ready'
 
 
@@ -219,9 +278,8 @@ def gnome_owns_instance(instance):
     return False
 
 
-def adapted_launch(kind, browser, base):
+def adapted_launch(kind, browser, base, arguments=()):
     directory = Path(__file__).resolve().parent
-    base = os.environ.copy()
     pinned_instance = (directory / 'instance').read_text().strip()
     session = subprocess.run(['/usr/bin/systemctl', '--user', 'show-environment'],
                              capture_output=True, text=True, timeout=5)
@@ -244,18 +302,22 @@ def adapted_launch(kind, browser, base):
         executable = CHROME_WRAPPER
         if not config.is_file():
             flags = base.get('CHROME_USER_FLAGS', '').split()
-    # Native Chromium launchers may load flags themselves. A user-selected
-    # WebGPU backend receives the original launch behavior in that case.
-    elif any(flag.split('=', 1)[0] in ('--use-webgpu-adapter', '--force-webgpu-compat') for flag in flags):
+    if '--' in arguments:
         return None
-    adapted = browser_options(flags)
-    ozone = next((flag for flag in reversed(flags) if flag.startswith('--ozone-platform=')), None)
+    desktop_flags = [flag for flag in arguments if flag.startswith('--')]
+    explicit = [*flags, *desktop_flags]
+    if any(flag.split('=', 1)[0] in ('--use-webgpu-adapter', '--force-webgpu-compat') for flag in explicit):
+        return None
+    # Preserve desktop action arguments and merge feature settings at the end.
+    adapted = browser_options([*flags, *(flag for flag in desktop_flags
+                                         if flag.startswith(('--enable-features=', '--disable-features=')))])
+    ozone = next((flag for flag in reversed(explicit) if flag.startswith('--ozone-platform=')), None)
     if ozone and ozone != '--ozone-platform=wayland':
         return None
     chromium_snap = kind == 'chromium' and browser == CHROMIUM_SNAP
     sandbox_package = (browser.resolve().is_relative_to('/snap') or
                        b'/snap/bin/' in wrapper or b'snap run ' in wrapper or
-                       browser.name == 'chromium-browser')
+                       '/flatpak/' in str(browser.resolve()) or b'flatpak run ' in wrapper)
     if sandbox_package and not chromium_snap:
         return None
     proc = subprocess.run([browser, '--version'], capture_output=True, text=True, timeout=5)
@@ -284,19 +346,33 @@ def launch(kind, urls, omarchy=False):
     browser = find_browser(kind)
     if browser is None:
         raise SystemExit('A native Chrome or Chromium installation is required')
-    base = os.environ.copy()
-    try:
-        candidate = adapted_launch(kind, browser, base)
-        if candidate:
-            executable, flags, env = candidate
-            os.execve(executable, [str(executable), *flags, *urls], env)
-    except (OSError, ValueError, subprocess.SubprocessError):
-        pass
-    os.execve(browser, [str(browser), *urls], base)
+    launch_desktop([str(browser), *urls])
+
+
+def launch_desktop(argv):
+    if os.geteuid() == 0:
+        raise ValueError('The browser must run as the desktop user')
+    original = os.environ.copy()
+    command = desktop_command(argv)
+    if command:
+        kind, browser_argv, additions = command
+        base = dict(original, **additions)
+        path = shutil.which(browser_argv[0], path=base.get('PATH'))
+        if path:
+            try:
+                candidate = adapted_launch(kind, Path(path), base, browser_argv[1:])
+                if candidate:
+                    executable, flags, env = candidate
+                    os.execve(executable, [str(executable), *browser_argv[1:], *flags], env)
+            except (OSError, ValueError, subprocess.SubprocessError):
+                pass
+    os.execvpe(argv[0], argv, original)
 
 
 if __name__ == '__main__':
-    if Path(sys.argv[0]).name == OMARCHY_CHROME_LAUNCHER:
+    if sys.argv[1:2] == ['--desktop'] and len(sys.argv) > 2:
+        launch_desktop(sys.argv[2:])
+    elif Path(sys.argv[0]).name == OMARCHY_CHROME_LAUNCHER:
         launch('chrome', sys.argv[1:] or ['--new-window'], omarchy=True)
     elif sys.argv[1:2] == ['--install'] and len(sys.argv) == 5:
         print(stage(int(sys.argv[2]), None if sys.argv[3] == '-' else Path(sys.argv[3]), sys.argv[4]))
