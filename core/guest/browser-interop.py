@@ -54,10 +54,14 @@ def digest(data):
 def write_entry(path, content):
     if path.is_symlink():
         return
-    if path.exists() and MARKER not in path.read_text().splitlines():
+    try:
+        existing = path.read_bytes()
+    except FileNotFoundError:
+        existing = b''
+    if existing and MARKER.encode() not in existing.splitlines():
         return
     payload = content.replace('[Desktop Entry]\n', f'[Desktop Entry]\n{MARKER}\n', 1).encode()
-    if not path.exists() or path.read_bytes() != payload:
+    if existing != payload:
         replace(path, payload)
 
 
