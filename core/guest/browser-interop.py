@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Stage a WSX Venus ICD and launch native Chromium-family browsers."""
+"""Stage a WSX Venus ICD and adapt browser desktop launches."""
 import configparser
 import hashlib
 import json
@@ -15,15 +15,22 @@ from tempfile import NamedTemporaryFile
 
 CHROME_WRAPPER = Path('/opt/google/chrome/google-chrome')
 CHROMIUM_SNAP = Path('/snap/bin/chromium')
+FIREFOX_SNAP = Path('/snap/bin/firefox')
+SEEDED_FIREFOX = Path('/usr/lib/wsx/launch-seeded-firefox')
+SNAP_MESA_2604 = Path('/snap/mesa-2604/current/meta/snap.yaml')
 OMARCHY_BROWSER = Path('/usr/bin/omarchy-cmd-default-browser')
 OMARCHY_CHROME_LAUNCHER = 'wsx-omarchy-chrome'
 FEATURE = 'ForceEnableWebGpuInterop'
 COMPONENTS = ('libvulkan_virtio.so', 'virtio_icd.json')
 MARKER = 'X-WSX-Browser-Interop=true'
 SNAP_APPS = Path('/var/lib/snapd/desktop/applications')
+APPLICATION_DIRS = ('/usr/local/share/applications', '/usr/share/applications', str(SNAP_APPS))
+REFRESH_UNIT = 'wsx-browser-interop-refresh'
+UNIT_MARKER = '# Managed by WSX browser interop\n'
 BROWSERS = {
     'chrome': ('google-chrome-stable', 'google-chrome'),
     'chromium': ('chromium', 'chromium-browser'),
+    'firefox': ('firefox', 'firefox-esr'),
 }
 
 
@@ -77,6 +84,8 @@ def desktop_command(argv):
     if not argv:
         return None
     executable = Path(argv[0])
+    if executable == SEEDED_FIREFOX:
+        return 'firefox', argv, env
     kind = next((kind for kind, names in BROWSERS.items() if executable.name in names), None)
     if kind:
         return kind, argv, env
@@ -120,12 +129,11 @@ def override_entry(source, destination, launcher=None):
 
 def system_desktop_entries():
     # Desktop IDs are relative paths with slashes replaced by dashes.
-    defaults = '/usr/local/share:/usr/share'
-    directories = (os.environ.get('XDG_DATA_DIRS') or defaults).split(':')
-    directories.extend([*defaults.split(':'), str(SNAP_APPS.parent)])
+    directories = [Path(directory) / 'applications'
+                   for directory in os.environ.get('XDG_DATA_DIRS', '').split(':') if directory]
+    directories.extend(map(Path, APPLICATION_DIRS))
     seen = set()
-    for directory in directories:
-        base = Path(directory) / 'applications'
+    for base in directories:
         if not base.is_absolute() or not base.is_dir():
             continue
         for entry in sorted(base.rglob('*.desktop')):
@@ -222,15 +230,23 @@ def stage(uid, package, instance):
     replace(version / 'instance', instance.encode())
     if not loadable(version / 'libvulkan_virtio.so'):
         return 'incompatible-guest-abi'
+    refresh_browser_entries(script, home)
+    watch_browser_entries(script, home)
+    return 'ready'
+
+
+def refresh_browser_entries(script, home):
+    apps = home / '.local/share/applications'
     # The Desktop Entry Exec grammar does not use shell quoting.
     quoted = str(script).replace('\\', '\\\\').replace('"', '\\"').replace('`', '\\`').replace('$', '\\$').replace('%', '%%')
     launcher = f'/usr/bin/python3 -I "{quoted}"'
     chrome_launcher = launcher
     if OMARCHY_BROWSER.is_file():
         # Omarchy invokes only the first token for its hotkey and Web Apps.
-        shim = version / OMARCHY_CHROME_LAUNCHER
+        shim = script.parent / OMARCHY_CHROME_LAUNCHER
         if re.fullmatch(r'/[a-zA-Z0-9_./-]+', str(shim)):
-            replace(shim, launcher_bytes(launcher_source, executable=True), 0o700)
+            if not shim.is_file():
+                replace(shim, launcher_bytes(script.read_bytes(), executable=True), 0o700)
             chrome_launcher = str(shim)
     for ident, source in system_desktop_entries():
         try:
@@ -238,7 +254,43 @@ def stage(uid, package, instance):
                            lambda kind: chrome_launcher if kind == 'chrome' else launcher)
         except (OSError, UnicodeError):
             continue
-    return 'ready'
+
+
+def watch_browser_entries(script, home):
+    units = home / '.config/systemd/user'
+    path_unit = f'{REFRESH_UNIT}.path'
+    service_unit = f'{REFRESH_UNIT}.service'
+    enabled = units / 'default.target.wants' / path_unit
+    target = Path('..') / path_unit
+    quoted = json.dumps(str(script).replace('%', '%%').replace('$', '$$'), ensure_ascii=False)
+    definitions = {
+        path_unit: '[Path]\n' + ''.join(f'PathChanged={path}\n' for path in APPLICATION_DIRS),
+        service_unit: f'[Service]\nType=oneshot\nExecStart=/usr/bin/python3 -I {quoted} --refresh-desktop\n',
+    }
+    try:
+        if (enabled.is_symlink() and enabled.readlink() != target
+                or enabled.exists() and not enabled.is_symlink()):
+            return
+        for name in definitions:
+            path = units / name
+            if path.is_symlink() or (path.exists() and not path.read_text().startswith(UNIT_MARKER)):
+                return
+        enabled.parent.mkdir(parents=True, exist_ok=True)
+        for name, definition in definitions.items():
+            replace(units / name, (UNIT_MARKER + definition).encode())
+        if not enabled.is_symlink():
+            enabled.symlink_to(target)
+        runtime = Path(f'/run/user/{os.getuid()}')
+        bus = runtime / 'bus'
+        if bus.is_socket():
+            env = dict(os.environ, HOME=str(home), XDG_RUNTIME_DIR=str(runtime),
+                       DBUS_SESSION_BUS_ADDRESS=f'unix:path={bus}')
+            for args in (['daemon-reload'], ['start', path_unit]):
+                subprocess.run(['/usr/bin/systemctl', '--user', *args],
+                               env=env, capture_output=True, check=True, timeout=4)
+    except (OSError, UnicodeError, subprocess.SubprocessError):
+        # Initial discovery is still available if the user manager cannot watch.
+        pass
 
 
 def browser_options(flags):
@@ -257,9 +309,9 @@ def browser_options(flags):
     return [*preserved, '--enable-features=' + ','.join(dict.fromkeys([*enabled, FEATURE]))]
 
 
-def snap_driver(directory):
+def snap_driver(directory, kind):
     # Strict snaps can read their own common directory across revisions.
-    target = Path.home() / 'snap/chromium/common/wsx-venus' / directory.name
+    target = Path.home() / 'snap' / kind / 'common/wsx-venus' / directory.name
     target.mkdir(mode=0o700, parents=True, exist_ok=True)
     for name in COMPONENTS:
         data = (directory / name).read_bytes()
@@ -267,6 +319,22 @@ def snap_driver(directory):
         if not destination.is_file() or destination.read_bytes() != data:
             replace(destination, data)
     return target
+
+
+def firefox_snap_supports_venus():
+    if not SNAP_MESA_2604.is_file():
+        return False
+    version = re.search(r'^version:\s*[\x27"]?(\d+)\.(\d+)\.(\d+)',
+                        SNAP_MESA_2604.read_text(), re.MULTILINE)
+    # Earlier Zink providers crash on mapping device-local Firefox buffers.
+    if not version or tuple(map(int, version.groups())) < (26, 2, 4):
+        return False
+    result = subprocess.run(['/usr/bin/snap', 'connections', 'firefox'],
+                            capture_output=True, text=True, timeout=5)
+    return result.returncode == 0 and any(
+        row.split()[:3] == ['content[gpu-2604]', 'firefox:gpu-2604', 'mesa-2604:gpu-2604']
+        for row in result.stdout.splitlines()
+    )
 
 
 def gnome_owns_instance(instance):
@@ -282,19 +350,45 @@ def gnome_owns_instance(instance):
     return False
 
 
-def adapted_launch(kind, browser, base, arguments=()):
-    directory = Path(__file__).resolve().parent
+def active_wayland_session(directory):
     pinned_instance = (directory / 'instance').read_text().strip()
     session = subprocess.run(['/usr/bin/systemctl', '--user', 'show-environment'],
                              capture_output=True, text=True, timeout=5)
     session_vars = session.stdout.splitlines()
-    admitted = (session.returncode == 0
-                and any(line.startswith('WAYLAND_DISPLAY=') for line in session_vars)
-                and (f'WSX_DESKTOP_INSTANCE={pinned_instance}' in session_vars
-                     or gnome_owns_instance(pinned_instance)))
-    config = Path(base.get('XDG_CONFIG_HOME') or Path.home() / '.config') / f'{kind}-flags.conf'
+    return (session.returncode == 0
+            and any(line.startswith('WAYLAND_DISPLAY=') for line in session_vars)
+            and (f'WSX_DESKTOP_INSTANCE={pinned_instance}' in session_vars
+                 or gnome_owns_instance(pinned_instance)))
+
+
+def adapted_launch(kind, browser, base, arguments=()):
+    directory = Path(__file__).resolve().parent
+    if (not active_wayland_session(directory)
+            or not (directory / 'virtio_icd.json').is_file()
+            or not loadable(directory / 'libvulkan_virtio.so')):
+        return None
     with browser.open('rb') as stream:
         wrapper = stream.read(16 * 1024)
+    sandbox_package = (browser.resolve().is_relative_to('/snap') or
+                       b'/snap/bin/' in wrapper or b'snap run ' in wrapper or
+                       '/flatpak/' in str(browser.resolve()) or b'flatpak run ' in wrapper)
+    if kind == 'firefox':
+        firefox_snap = browser in (FIREFOX_SNAP, SEEDED_FIREFOX)
+        if ((sandbox_package and not firefox_snap)
+                or base.get('MOZ_ENABLE_WAYLAND') == '0'
+                or base.get('GDK_BACKEND', '').split(',')[0] == 'x11'
+                or base.get('LIBGL_ALWAYS_SOFTWARE', '').lower() in ('1', 'true', 'yes', 'on')
+                or any(arg in ('-headless', '--headless') for arg in arguments)):
+            return None
+        if firefox_snap and not firefox_snap_supports_venus():
+            return None
+        driver = snap_driver(directory, kind) if firefox_snap else directory
+        env = dict(base, VK_DRIVER_FILES=str(driver / 'virtio_icd.json'))
+        env.setdefault('MESA_LOADER_DRIVER_OVERRIDE', 'zink')
+        env.setdefault('GALLIUM_DRIVER', 'zink')
+        return browser, [], env
+
+    config = Path(base.get('XDG_CONFIG_HOME') or Path.home() / '.config') / f'{kind}-flags.conf'
     executable = browser
     # Omarchy's wrapper supplies these flags itself. Apply the two per-launch
     # substitutions at the next wrapper so the originals are not reapplied.
@@ -319,17 +413,12 @@ def adapted_launch(kind, browser, base, arguments=()):
     if ozone and ozone != '--ozone-platform=wayland':
         return None
     chromium_snap = kind == 'chromium' and browser == CHROMIUM_SNAP
-    sandbox_package = (browser.resolve().is_relative_to('/snap') or
-                       b'/snap/bin/' in wrapper or b'snap run ' in wrapper or
-                       '/flatpak/' in str(browser.resolve()) or b'flatpak run ' in wrapper)
     if sandbox_package and not chromium_snap:
         return None
     proc = subprocess.run([browser, '--version'], capture_output=True, text=True, timeout=5)
     version = re.match(r'(?:Google Chrome|Chromium) (\d+)\.\d+', proc.stdout.strip())
-    if (adapted and admitted and version and int(version[1]) >= 158
-            and (directory / 'virtio_icd.json').is_file()
-            and loadable(directory / 'libvulkan_virtio.so')):
-        driver = snap_driver(directory) if chromium_snap else directory
+    if adapted and version and int(version[1]) >= 158:
+        driver = snap_driver(directory, kind) if chromium_snap else directory
         env = dict(base, VK_DRIVER_FILES=str(driver / 'virtio_icd.json'),
                    WSX_VENUS_OPAQUE_SEMAPHORE='1', WSX_VENUS_PROBE_OPTIMAL_OPAQUE_IMAGE='1',
                    WSX_VENUS_PROBE_CANVAS_ALIAS='1', WSX_VENUS_PROBE_ZINK_CANVAS='1')
@@ -349,7 +438,7 @@ def launch(kind, urls, omarchy=False):
         raise ValueError('Expected browser URLs')
     browser = find_browser(kind)
     if browser is None:
-        raise SystemExit('A native Chrome or Chromium installation is required')
+        raise SystemExit(f'An installed {kind} browser is required')
     launch_desktop([str(browser), *urls])
 
 
@@ -378,6 +467,10 @@ if __name__ == '__main__':
         launch_desktop(sys.argv[2:])
     elif Path(sys.argv[0]).name == OMARCHY_CHROME_LAUNCHER:
         launch('chrome', sys.argv[1:] or ['--new-window'], omarchy=True)
+    elif sys.argv[1:] == ['--refresh-desktop']:
+        script = Path(__file__).resolve()
+        if os.geteuid() != 0 and active_wayland_session(script.parent):
+            refresh_browser_entries(script, Path.home())
     elif sys.argv[1:2] == ['--install'] and len(sys.argv) == 5:
         print(stage(int(sys.argv[2]), None if sys.argv[3] == '-' else Path(sys.argv[3]), sys.argv[4]))
     elif sys.argv[1:2] == ['--launch'] and len(sys.argv) >= 3 and sys.argv[2] in BROWSERS:

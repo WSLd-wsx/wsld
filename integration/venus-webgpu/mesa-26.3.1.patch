@@ -486,3 +486,52 @@
  }
 
  bool
+diff --git a/meson.build b/meson.build
+--- a/meson.build
++++ b/meson.build
+@@ -2259,18 +2259,8 @@
+     dep_wayland_egl_headers = dep_wayland_egl.partial_dependency(compile_args : true)
+   endif
+   pre_args += '-DWL_HIDE_DEPRECATED'
+-  if cc.has_function(
+-      'wl_display_dispatch_queue_timeout',
+-      prefix : '#include <wayland-client.h>',
+-      dependencies: dep_wayland_client)
+-    pre_args += ['-DHAVE_WL_DISPATCH_QUEUE_TIMEOUT']
+-  endif
+-  if cc.has_function(
+-      'wl_display_create_queue_with_name',
+-      prefix : '#include <wayland-client.h>',
+-      dependencies: dep_wayland_client)
+-    pre_args += ['-DHAVE_WL_CREATE_QUEUE_WITH_NAME']
+-  endif
++  # Use the Mesa fallbacks so the WSX ICD can also run with
++  # Wayland 1.22 in a confined browser runtime.
+   # This can be renamed just `wayland` when we require at least 1.8
+   mod_wl = import('unstable-wayland')
+ endif
+diff --git a/src/vulkan/wsi/wsi_common_wayland.c b/src/vulkan/wsi/wsi_common_wayland.c
+--- a/src/vulkan/wsi/wsi_common_wayland.c
++++ b/src/vulkan/wsi/wsi_common_wayland.c
+@@ -1497,6 +1497,11 @@
+ #define MESA_WL_FIXES_VERSION 1
+ #endif
+
++#ifdef MESA_WL_FIXES_VERSION
++/* The browser may supply an older libwayland-client at runtime. */
++#pragma weak wl_fixes_interface
++#endif
++
+ static void
+ registry_handle_global(void *data, struct wl_registry *registry,
+                        uint32_t name, const char *interface, uint32_t version)
+@@ -1519,7 +1524,8 @@
+          display->wl_syncobj =
+             wl_registry_bind(registry, name, &wp_linux_drm_syncobj_manager_v1_interface, 1);
+ #ifdef MESA_WL_FIXES_VERSION
+-      } else if (strcmp(interface, wl_fixes_interface.name) == 0) {
++      } else if (&wl_fixes_interface &&
++                 strcmp(interface, wl_fixes_interface.name) == 0) {
+          display->wl_fixes =
+             wl_registry_bind(registry, name, &wl_fixes_interface, MIN2(version, MESA_WL_FIXES_VERSION));
+ #endif

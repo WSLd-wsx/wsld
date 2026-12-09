@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Build a side-by-side Mesa Venus ICD for Chromium Vulkan WebGPU."""
+"""Build a side-by-side Mesa Venus ICD for browser GPU acceleration."""
 import argparse
 import hashlib
 import json
@@ -57,6 +57,17 @@ def build(archive, output, jobs):
     prefix.mkdir()
     driver = prefix / "libvulkan_virtio.so"
     shutil.copy2(work / relative, driver)
+    symbols = subprocess.check_output(["readelf", "--dyn-syms", "--wide", driver], text=True)
+    newer_wayland_symbols = {
+        "wl_fixes_interface",
+        "wl_display_create_queue_with_name",
+        "wl_display_dispatch_queue_timeout",
+    }
+    for row in symbols.splitlines():
+        columns = row.split()
+        if (len(columns) >= 8 and columns[4] == "GLOBAL" and columns[6] == "UND"
+                and columns[7].split("@")[0] in newer_wayland_symbols):
+            raise ValueError(f"Venus requires a newer Wayland runtime: {columns[7]}")
     shutil.copytree(source / "licenses", prefix / "mesa-licenses")
     icd = prefix / "virtio_icd.json"
     icd.write_text(json.dumps({
@@ -65,6 +76,7 @@ def build(archive, output, jobs):
     }, indent=2) + "\n", encoding="utf-8")
     (prefix / "build-manifest.json").write_text(json.dumps({
         "mesa_version": VERSION,
+        "wayland_client_abi": "1.22",
         "mesa_archive_sha256": ARCHIVE_SHA,
         "venus_protocol_commit": PROTOCOL_COMMIT,
         "patch_sha256": sha(PATCH),

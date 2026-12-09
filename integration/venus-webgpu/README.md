@@ -7,27 +7,46 @@ discovery does not use the distribution name. The default Mesa and the
 original rootfs image remain available. Guests that lack the matching
 userspace ABI continue to use their existing graphics stack.
 
-WSX discovers installed **Google Chrome** and **Chromium** desktop entries
+WSX discovers **Google Chrome**, **Chromium**, and **Firefox** entries
 in system XDG application directories. User-level overrides keep each original
 desktop ID, command arguments, URL field codes, and supported actions. Existing
-user-managed entries are preserved. The launch wrapper checks the active WSX
-Wayland session and the browser version (158 or newer) before it selects the
-side-by-side Venus ICD and appends the interop feature. An explicit WebGPU
-backend, a different Ozone platform, or an explicit interop disable keeps the
-original launch behavior.
+user-managed entries are preserved. The user manager watches the standard
+system and Snap application directories so that browsers can be installed
+after the desktop starts.
+
+The launch wrapper checks the active WSX Wayland session before selecting
+the side-by-side Venus ICD. Chrome and Chromium require version 158 or newer
+and receive the Chromium interop feature. An explicit WebGPU backend, a
+different Ozone platform, or an explicit interop disable keeps the original
+launch behavior. Native Firefox uses Zink and Venus with its own WebGPU
+configuration.
 
 Omarchy's browser hotkey and Web App command use the standalone launcher.
 The stock prewarm service skips that launcher, so it does not start Chrome
 before the adapted environment is available. An already running browser must
-fully exit before it can load the new runtime. Chromium Snap has a dedicated
-ICD staging path in its common data directory. Flatpak launch entries keep
-their original behavior.
+fully exit before it can load the new runtime. Chromium and Firefox Snaps
+load the staged ICD from their respective common data directories.
+
+Firefox Snap uses the WSX path when its `gpu-2604` plug is connected to
+`mesa-2604` and that provider is version 26.2.4 or newer. Ubuntu 26.10
+was verified from the GNOME application entry with Mozilla Firefox 161.0.1
+from `latest/stable` and Canonical Mesa 26.2.4 from `latest/beta`.
+The Firefox core24 Snap's Mesa 25.2.8 and the core26 provider's Mesa 26.0.3
+both reported `VK_ERROR_MEMORY_MAP_FAILED` during startup. Older provider
+and Flatpak launches retain their package defaults.
+
+Ubuntu 26.10's native Firefox passed with Mesa 26.2.4. Native Firefox on
+Ubuntu 26.04.1 with Mesa 26.0.8 still reports
+`VK_ERROR_MEMORY_MAP_FAILED` with the same WSX ICD. Validate the guest's
+Zink runtime with the browser checks below when qualifying another image.
 
 The [Mesa release archive](https://archive.mesa3d.org/mesa-26.3.1.tar.xz)
 and [Venus protocol sources](https://gitlab.freedesktop.org/virgl/venus-protocol/-/tree/ca19b6358d7cc491bc3e4de76f04c6700876a8fa)
 are fixed build inputs. The package retains the Mesa notices, file hashes,
-patch identity and Arch build package inventory. The patch normalizes the
-tested shared image descriptors before forwarding them to the Host and
+patch identity and Arch build package inventory. The ICD keeps the Wayland
+1.22 client ABI available to older confined runtimes and uses optional
+registry fixes when the browser supplies those symbols. The patch normalizes
+the tested shared image descriptors before forwarding them to the Host and
 preserves the Host's dedicated image import checks.
 
 The browser requires the process-scoped interop flag because

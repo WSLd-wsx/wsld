@@ -1,7 +1,9 @@
 import importlib.util
 from pathlib import Path
+from subprocess import CompletedProcess
 from tempfile import TemporaryDirectory
 import unittest
+from unittest.mock import patch
 
 
 SCRIPT = Path(__file__).resolve().parents[1] / 'core' / 'guest' / 'browser-interop.py'
@@ -63,6 +65,40 @@ class BrowserInteropTests(unittest.TestCase):
             INTEROP.configure_firefox(home)
             self.assertEqual(preferences.read_text(), 'user_pref("test.preference", true);\n'
                              'user_pref("dom.webgpu.enabled", true);\n')
+
+    def test_uses_venus_for_native_firefox_but_not_unrecognized_wrappers(self):
+        for command in ('/usr/lib/wsx/launch-seeded-firefox', '/snap/bin/firefox'):
+            self.assertEqual(INTEROP.desktop_exec(f'{command} %U'), ('firefox', [command, '%U'], {}))
+        with TemporaryDirectory() as directory:
+            base = Path(directory)
+            browser = base / 'firefox'
+            browser.write_text('#!/bin/sh\nexec /snap/bin/firefox "$@"\n')
+            (base / 'virtio_icd.json').touch()
+            with (patch.object(INTEROP, '__file__', str(base / 'launch.py')),
+                  patch.object(INTEROP, 'active_wayland_session', return_value=True),
+                  patch.object(INTEROP, 'loadable', return_value=True)):
+                self.assertIsNone(INTEROP.adapted_launch('firefox', browser, {}))
+                browser.write_text('#!/bin/sh\nexec /opt/firefox/firefox "$@"\n')
+                self.assertIsNone(INTEROP.adapted_launch(
+                    'firefox', browser, {'LIBGL_ALWAYS_SOFTWARE': '1'}))
+                self.assertEqual(INTEROP.adapted_launch('firefox', browser, {}), (
+                    browser, [], {'VK_DRIVER_FILES': str(base / 'virtio_icd.json'),
+                                  'MESA_LOADER_DRIVER_OVERRIDE': 'zink', 'GALLIUM_DRIVER': 'zink'}))
+
+    def test_firefox_snap_checks_provider_version_and_connection(self):
+        with TemporaryDirectory() as directory:
+            metadata = Path(directory) / 'snap.yaml'
+            with (patch.object(INTEROP, 'SNAP_MESA_2604', metadata),
+                  patch.object(INTEROP.subprocess, 'run') as run):
+                metadata.write_text('version: 26.0.3-snap278\n')
+                self.assertFalse(INTEROP.firefox_snap_supports_venus())
+                run.assert_not_called()
+                metadata.write_text("version: '26.2.4-snap284'\n")
+                run.return_value = CompletedProcess([], 0, 'content firefox:gpu-2604 - -\n')
+                self.assertFalse(INTEROP.firefox_snap_supports_venus())
+                run.return_value = CompletedProcess([], 0,
+                    'content[gpu-2604] firefox:gpu-2604 mesa-2604:gpu-2604 -\n')
+                self.assertTrue(INTEROP.firefox_snap_supports_venus())
 
     def test_omarchy_chrome_entry_and_actions_use_one_executable(self):
         with TemporaryDirectory() as directory:
