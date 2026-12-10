@@ -5,13 +5,13 @@ import yaml
 
 
 class CommunitySourceTests(unittest.TestCase):
-    def test_latest_main_is_resolved_once_and_reused(self):
+    def test_dispatch_commit_is_pinned_and_reused(self):
         path = Path(__file__).resolve().parents[1] / '.github/workflows/community-release.yml'
         workflow = yaml.safe_load(path.read_text(encoding='utf-8'))
         self.assertNotIn('wsld_commit', workflow[True]['workflow_dispatch']['inputs'])
         image = workflow['jobs']['service-image']
         source = next(step for step in image['steps'] if step.get('id') == 'source')
-        self.assertIn('repos/WSLd-wsx/wsld/commits/main', source['run'])
+        self.assertIn('commit=$GITHUB_SHA', source['run'])
         self.assertIn('^[0-9a-f]{40}$', source['run'])
         image_checkout = next(step for step in image['steps'] if 'actions/checkout@' in step.get('uses', ''))
         self.assertEqual(image_checkout['with']['ref'], '${{ steps.source.outputs.sha }}')
@@ -51,17 +51,21 @@ class CommunitySourceTests(unittest.TestCase):
         workflow = yaml.safe_load(path.read_text(encoding='utf-8'))
         steps = workflow['jobs']['build']['steps']
         build = next(step for step in steps if step.get('name') == 'Build and package community edition')
-        self.assertIn('community-mpl-sources.py verify', build['run'])
+        self.assertIn('& ./wsld/scripts/build-community-package.ps1 @build', build['run'])
+        package = (path.parents[2] / 'scripts/build-community-package.ps1').read_text(encoding='utf-8')
+        self.assertIn('community-mpl-sources.py" verify', package)
         for value in ('community/Cargo.lock', 'mpl-dependency-tree.txt', 'wsx-community-windows-x64.zip', 'wsx-community-materials.zip'):
-            self.assertIn(value, build['run'])
+            self.assertIn(value, package)
 
     def test_executable_and_release_share_the_selected_version(self):
         path = Path(__file__).resolve().parents[1] / '.github/workflows/community-release.yml'
         steps = yaml.safe_load(path.read_text(encoding='utf-8'))['jobs']['build']['steps']
         build = next(step for step in steps if step.get('name') == 'Build and package community edition')
         self.assertEqual(build['env']['COMMUNITY_VERSION'], '${{ steps.version.outputs.number }}')
-        self.assertIn('$env:TAURI_CONFIG = @{version = $env:COMMUNITY_VERSION}', build['run'])
-        self.assertIn('$versionInfo.ProductVersion -cne $env:COMMUNITY_VERSION', build['run'])
+        self.assertIn('Version = $env:COMMUNITY_VERSION', build['run'])
+        package = (path.parents[2] / 'scripts/build-community-package.ps1').read_text(encoding='utf-8')
+        self.assertIn('$env:TAURI_CONFIG = @{version = $Version}', package)
+        self.assertIn('$versionInfo.ProductVersion -cne $Version', package)
         for name in ('Save test release for review', 'Create draft release for review'):
             step = next(step for step in steps if step.get('name') == name)
             self.assertEqual(step['env']['COMMUNITY_VERSION'], build['env']['COMMUNITY_VERSION'])

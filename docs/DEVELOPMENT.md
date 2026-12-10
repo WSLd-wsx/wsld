@@ -76,11 +76,11 @@ Desktop operation journals and Native Host lifecycle evidence are retained
 separately: they support recovery and retirement checks and must not be removed
 or disabled as ordinary diagnostic logging. WebView2 controls its own cache.
 
-### Locally tested Community releases
+### Build Community locally and publish through GitHub Actions
 
 Build on your local Windows installation with Rust 1.95.0 and the MSVC
 toolset and Windows SDK versions selected for the `windows-2022` runner.
-The local and runner Windows versions are recorded in release provenance.
+The build evidence records the Windows version and toolchain used for that build.
 Provide Ubuntu 24.04 x86-64 with Docker for the Linux build inputs. Use a
 clean checkout of the exact `main` commit to release.
 The Windows runner and the local VM both call
@@ -103,28 +103,19 @@ Prepare inputs locally with the same recipes as CI:
   intended release version, asset tags, and the paths produced above. Use
   its Windows ZIP for local functional acceptance.
 
-After acceptance, record the tested inputs with the same paths. This example
-runs from the clean source root in PowerShell:
+After local acceptance, confirm that the tested source matches remote
+`main`. In GitHub Actions, run **Build WSX Community package** on `main`.
+Enable **Publish a pre-release** to publish, or leave it unchecked to create
+a draft. To publish from the CLI, run:
 
 ```powershell
-$lock = python scripts/community-build-inputs.py --source . --evidence $Evidence `
-  --runtime $RuntimeZip --host-tag $HostTag --kernel-tag $KernelTag `
-  --kernel-modules "$RuntimeRoot/runtime/kernel-modules" --service $Service `
-  --venus $Venus --package "$Package/wsx-community-windows-x64.zip"
-if ($LASTEXITCODE -ne 0) { throw 'Cannot record the tested build inputs' }
-$lock | Set-Content -Encoding utf8 tested-community-inputs.json
-gh workflow run community-release.yml --ref main -f release=true -f "tested_inputs=$lock"
+gh workflow run community-release.yml --ref main -f release=true
 ```
 
-The publishing run uses the dispatched commit and the recorded Host and kernel
-tags. It compares the executable version, toolchain, dependency inventories,
-component digests, and package file layout before publishing. It records both
-the local test ZIP digest and the separate remote ZIP digest in release
-provenance. Changes to a package mirror or an installed toolchain can cause
-the input check to fail. Reproduce the tested inputs or validate a new local
-build before submitting its record. This check establishes build input parity.
-Desktop and device behavior is covered by the functional acceptance performed
-on the local package and the tests executed during the remote build.
+The workflow pins the commit selected at dispatch, resolves the Host and
+kernel releases and the next Community version, then runs the shared build
+and packaging scripts on its own inputs. The published provenance records
+the source commit, component versions, and ZIP digest for the remote build.
 
 ### Independent Community runtime updates
 
