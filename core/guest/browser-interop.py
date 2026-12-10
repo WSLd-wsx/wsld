@@ -16,6 +16,8 @@ from tempfile import NamedTemporaryFile
 CHROME_WRAPPER = Path('/opt/google/chrome/google-chrome')
 CHROMIUM_SNAP = Path('/snap/bin/chromium')
 FIREFOX_SNAP = Path('/snap/bin/firefox')
+NATIVE_FIREFOX = Path('/usr/lib/firefox/firefox')
+SYSTEM_VENUS_ICD = Path('/usr/share/vulkan/icd.d/virtio_icd.json')
 SEEDED_FIREFOX = Path('/usr/lib/wsx/launch-seeded-firefox')
 SNAP_MESA_2604 = Path('/snap/mesa-2604/current/meta/snap.yaml')
 OMARCHY_BROWSER = Path('/usr/bin/omarchy-cmd-default-browser')
@@ -161,13 +163,43 @@ def configure_firefox(home):
         directory = (base / profile['Path']).resolve()
         if not directory.is_relative_to(base.resolve()) or not directory.is_dir():
             continue
-        preferences = directory / 'user.js'
-        if preferences.is_symlink():
+        enable_firefox_webgpu(directory)
+
+
+def enable_firefox_webgpu(directory):
+    user_preferences = directory / 'user.js'
+    existing = b''
+    for path in (user_preferences, directory / 'prefs.js'):
+        if path.is_symlink():
+            return
+        try:
+            data = path.read_bytes()
+        except FileNotFoundError:
             continue
-        existing = preferences.read_bytes() if preferences.exists() else b''
-        if not re.search(rb'user_pref\s*\(\s*["\x27]dom\.webgpu\.enabled["\x27]', existing):
-            replace(preferences, existing.rstrip(b'\n') + (b'\n' if existing else b'')
-                    + b'user_pref("dom.webgpu.enabled", true);\n')
+        if re.search(rb'^\s*user_pref\s*\(\s*["\x27]dom\.webgpu\.enabled["\x27]', data, re.MULTILINE):
+            return
+        if path == user_preferences:
+            existing = data
+    replace(user_preferences, existing.rstrip(b'\n') + (b'\n' if existing else b'')
+            + b'user_pref("dom.webgpu.enabled", true);\n')
+
+
+def configure_cachyos_firefox(home):
+    config = Path(os.environ.get('XDG_CONFIG_HOME') or home / '.config')
+    for base in (config / 'mozilla/firefox', home / '.mozilla/firefox'):
+        profiles = configparser.ConfigParser(interpolation=None)
+        if not profiles.read(base / 'profiles.ini'):
+            continue
+        defaults = {profiles[section].get('Default') for section in profiles.sections()
+                    if section.startswith('Install') and profiles[section].get('Default')}
+        if not defaults:
+            defaults = {row['Path'] for row in profiles.values()
+                        if row.get('Default') == '1' and row.get('IsRelative') == '1' and row.get('Path')}
+        if len(defaults) == 1:
+            directory = (base / defaults.pop()).resolve()
+            if directory.is_relative_to(base.resolve()) and directory.is_dir():
+                enable_firefox_webgpu(directory)
+        return
 
 
 def find_browser(kind):
@@ -215,6 +247,12 @@ def stage(uid, package, instance):
     remove_legacy_entries(apps)
     store = 'snap-store_snap-store.desktop'
     override_entry(SNAP_APPS / store, apps / store)
+    if cachyos_native_firefox():
+        try:
+            configure_cachyos_firefox(home)
+        except (OSError, UnicodeError, configparser.Error):
+            # A profile managed outside WSX must not block desktop startup.
+            pass
     if not files:
         return 'desktop-entries-only'
     configure_firefox(home)
@@ -248,12 +286,46 @@ def refresh_browser_entries(script, home):
             if not shim.is_file():
                 replace(shim, launcher_bytes(script.read_bytes(), executable=True), 0o700)
             chrome_launcher = str(shim)
+    native_firefox = cachyos_native_firefox()
     for ident, source in system_desktop_entries():
         try:
-            override_entry(source, apps / ident,
+            destination = apps / ident
+            if native_firefox and stock_firefox_entry(source):
+                if (not destination.is_symlink() and destination.is_file()
+                        and MARKER.encode() in destination.read_bytes().splitlines()):
+                    destination.unlink()
+                continue
+            override_entry(source, destination,
                            lambda kind: chrome_launcher if kind == 'chrome' else launcher)
         except (OSError, UnicodeError):
             continue
+
+
+def cachyos_native_firefox():
+    # The Plasma Guest session already provides Zink and the system Venus ICD.
+    # Keep the packaged Firefox entry when that stack is available.
+    try:
+        distro = Path('/etc/os-release').read_text().splitlines()
+        if not any(line in ('NAME=CachyOS', 'NAME="CachyOS"') for line in distro):
+            return False
+        library = json.loads(SYSTEM_VENUS_ICD.read_text())['ICD']['library_path']
+        return (os.access(NATIVE_FIREFOX, os.X_OK)
+                and Path(library).name == 'libvulkan_virtio.so'
+                and loadable(library))
+    except (OSError, KeyError, TypeError, ValueError):
+        return False
+
+
+def stock_firefox_entry(source):
+    group = ''
+    for line in source.read_text().splitlines():
+        if line.startswith('['):
+            group = line
+        if group == '[Desktop Entry]' and line.startswith('Exec='):
+            command = desktop_exec(line[5:])
+            return (command is not None and command[0] == 'firefox'
+                    and Path(command[1][0]) == NATIVE_FIREFOX)
+    return False
 
 
 def watch_browser_entries(script, home):

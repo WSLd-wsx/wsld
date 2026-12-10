@@ -66,6 +66,47 @@ class BrowserInteropTests(unittest.TestCase):
             self.assertEqual(preferences.read_text(), 'user_pref("test.preference", true);\n'
                              'user_pref("dom.webgpu.enabled", true);\n')
 
+    def test_cachyos_stock_firefox_preserves_native_menu_and_user_overrides(self):
+        with TemporaryDirectory() as directory:
+            home = Path(directory)
+            source = home / 'firefox.desktop'
+            source.write_text('[Desktop Entry]\nExec=/usr/lib/firefox/firefox %u\n')
+            destination = home / '.local/share/applications/firefox.desktop'
+            destination.parent.mkdir(parents=True)
+            INTEROP.override_entry(source, destination, lambda _: 'wsx')
+            with (patch.object(INTEROP, 'system_desktop_entries', return_value=[(source.name, source)]),
+                  patch.object(INTEROP, 'cachyos_native_firefox', return_value=True)):
+                INTEROP.refresh_browser_entries(home / 'launch.py', home)
+                self.assertFalse(destination.exists())
+                destination.write_text('[Desktop Entry]\nName=Custom Firefox\n')
+                INTEROP.refresh_browser_entries(home / 'launch.py', home)
+                self.assertIn('Name=Custom Firefox', destination.read_text())
+            self.assertEqual(source.read_text(), '[Desktop Entry]\nExec=/usr/lib/firefox/firefox %u\n')
+
+    def test_cachyos_webgpu_targets_release_profile_and_respects_explicit_opt_out(self):
+        with TemporaryDirectory() as directory:
+            home = Path(directory)
+            config = home / '.config'
+            base = config / 'mozilla/firefox'
+            release = base / 'p7g3.custom-owner'
+            legacy = base / 'legacy-name'
+            release.mkdir(parents=True)
+            legacy.mkdir()
+            (base / 'profiles.ini').write_text(
+                '[InstallABC]\nDefault=p7g3.custom-owner\n'
+                '[Profile0]\nDefault=1\nIsRelative=1\nPath=legacy-name\n')
+            prefs = release / 'prefs.js'
+            prefs.write_text('user_pref("dom.webgpu.enabled", false);\n')
+            with patch.dict(INTEROP.os.environ, {'XDG_CONFIG_HOME': str(config)}):
+                INTEROP.configure_cachyos_firefox(home)
+                self.assertFalse((release / 'user.js').exists())
+                prefs.unlink()
+                INTEROP.configure_cachyos_firefox(home)
+                INTEROP.configure_cachyos_firefox(home)
+            self.assertEqual((release / 'user.js').read_text(),
+                             'user_pref("dom.webgpu.enabled", true);\n')
+            self.assertFalse((legacy / 'user.js').exists())
+
     def test_uses_venus_for_native_firefox_but_not_unrecognized_wrappers(self):
         for command in ('/usr/lib/wsx/launch-seeded-firefox', '/snap/bin/firefox'):
             self.assertEqual(INTEROP.desktop_exec(f'{command} %U'), ('firefox', [command, '%U'], {}))
