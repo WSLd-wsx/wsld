@@ -260,6 +260,18 @@ mod tests {
     }
 
     #[test]
+    fn cachyos_iso_stable_release_resolves_by_iso_date() {
+        let stable = "WSX-CachyOS-261123";
+        let rows = [
+            json!({"tag_name": stable, "draft": false, "prerelease": false}),
+            json!({"tag_name": "WSX-CachyOS-261123-48504069794", "draft": false, "prerelease": true}),
+        ];
+        let selected = choices("wsx-cachyos-261123", Channel::Stable, &rows).unwrap();
+        assert_eq!(selected.len(), 1);
+        assert_eq!(selected[0]["tag_name"], stable);
+    }
+
+    #[test]
     fn online_catalog_excludes_nonstable_and_reports_rejected_metadata() {
         let row = |tag: &str, draft: bool, pre: bool| json!({"tag_name":tag,"draft":draft,"prerelease":pre});
         let releases = vec![row("WSX-omarchy-4.0.6-r12", false, false), row("WSX-omarchy-4.0.6-r13", false, true), row("WSX-omarchy-4.0.6-r14", true, false), row("WSX-omarchy-4.0.6-r15", false, false)];

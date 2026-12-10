@@ -49,7 +49,13 @@ fn version_suffix<'a>(input: &'a str, prefix: &str) -> Option<&'a str> {
 }
 
 fn cachyos_iso_order(version: &str) -> Option<[u64; 4]> {
-    let (date, run) = version.split_once('-')?;
+    let (date, run) = match version.split_once('-') {
+        Some((date, run)) => {
+            let run = numeric(run).ok().filter(|run| *run > 0)?;
+            (date, run)
+        }
+        None => (version, 0),
+    };
     if date.len() != 6 || date.starts_with('0') || !date.bytes().all(|digit| digit.is_ascii_digit()) {
         return None;
     }
@@ -63,8 +69,7 @@ fn cachyos_iso_order(version: &str) -> Option<[u64; 4]> {
         1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
         _ => return None,
     };
-    let run = numeric(run).ok()?;
-    (day > 0 && day <= days && run > 0).then_some([year, month, day, run])
+    (day > 0 && day <= days).then_some([year, month, day, run])
 }
 
 fn numeric(value: &str) -> Result<u64, String> {
@@ -538,7 +543,7 @@ fn verify_directory_inner(directory: &Path, skip_source_archives: bool) -> Resul
 pub fn distributions() -> Value {
     json!([
         {"id":"WSX-omarchy","ordering":"numeric MAJOR.MINOR[.PATCH][-rREVISION|-RUN_ID]","installation":"requires verified public compatibility"},
-        {"id":"WSX-cachyos-plasma","ordering":"snapshot YYYY.M.D[-rREVISION] or ISO YYMMDD-RUN_ID","installation":"latest blocked: rolling version policy unresolved"},
+        {"id":"WSX-cachyos-plasma","ordering":"snapshot YYYY.M.D[-rREVISION] or ISO YYMMDD[-RUN_ID]","installation":"latest blocked: rolling version policy unresolved"},
         {"id":"WSX-ubuntu","ordering":"Ubuntu YY.MM[.POINT][-rREVISION|-RUN_ID]","installation":"requires verified public compatibility"}
     ])
 }
@@ -611,6 +616,11 @@ mod tests {
                    [2026, 11, 23, 48334642557]);
         assert!(Request::parse("WSX-CachyOS-261131-48334642557").is_err());
         assert!(Request::parse("WSX-CachyOS-261123-0").is_err());
+        assert!(Request::parse("WSX-CachyOS-261131").is_err());
+        let stable = Request::parse("WSX-CachyOS-261123").unwrap();
+        assert_eq!(stable.version.as_deref(), Some("261123"));
+        assert_eq!(image_tag(&stable.distribution, "261123"), "WSX-CachyOS-261123");
+        assert_eq!(order_for(&stable.distribution, "261123").unwrap(), [2026, 11, 23, 0]);
     }
 
     #[test]
