@@ -222,6 +222,24 @@ mod tests {
             "wsl_boot":"passed","gpu_first_frame":"passed","desktop":"passed","stability":"not_run"}})
     }
     #[test]
+    fn official_cachyos_iso_uses_its_release_tag_and_image_digest() {
+        let mut release = manifest();
+        let tag = "WSX-CachyOS-261123-48334642557";
+        release["distribution_id"] = "WSX-cachyos-plasma".into();
+        release["image_version"] = "261123-48334642557".into();
+        release["upstream_release"] = "261123".into();
+        release["upstream_image_sha256"] = "b".repeat(64).into();
+        release["cpu_requirements"] = serde_json::json!({"architecture_level":"x86-64-v3"});
+        release["archive_format"] = "tar.xz".into();
+        release["asset_name"] = format!("{tag}-x86_64.rootfs.tar.xz").into();
+        release.as_object_mut().unwrap().remove("upstream_commit");
+        assert!(crate::catalog::validate_manifest(&release).is_ok());
+        assert_eq!(crate::catalog::manifest_tag(&release).unwrap(), tag);
+        release.as_object_mut().unwrap().remove("upstream_image_sha256");
+        assert!(crate::catalog::validate_manifest(&release).is_err());
+    }
+
+    #[test]
     fn official_omarchy_iso_uses_the_version_only_release_tag() {
         let mut release = manifest();
         let tag = "WSX-Omarchy-4.0.6";

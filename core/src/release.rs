@@ -237,6 +237,29 @@ mod tests {
     }
     use serde_json::json;
     #[test]
+    fn exact_pre_releases_resolve_with_each_distribution_version_format() {
+        let tags = [
+            "WSX-Ubuntu-26.10-48256439206",
+            "WSX-Omarchy-4.6.0-47494029732",
+            "WSX-CachyOS-261123-48334642557",
+            "WSX-cachyos-plasma-2026.12.3-r1",
+        ];
+        let rows: Vec<_> = tags.iter().map(|tag| {
+            json!({"tag_name": tag, "draft": false, "prerelease": true})
+        }).collect();
+        for tag in tags {
+            let request = tag.to_ascii_lowercase();
+            let selected = choices(&request, Channel::PreRelease, &rows).unwrap();
+            assert_eq!(selected.len(), 1);
+            assert_eq!(selected[0]["tag_name"], tag);
+            assert_eq!(crate::candidate::canonical_tag(&request).unwrap(), tag);
+            assert!(choices(&request, Channel::Stable, &rows).is_err());
+        }
+        assert!(choices("WSX-Ubuntu-261123-48334642557", Channel::PreRelease, &rows).is_err());
+        assert!(choices("WSX-Omarchy-261123-48334642557", Channel::PreRelease, &rows).is_err());
+    }
+
+    #[test]
     fn online_catalog_excludes_nonstable_and_reports_rejected_metadata() {
         let row = |tag: &str, draft: bool, pre: bool| json!({"tag_name":tag,"draft":draft,"prerelease":pre});
         let releases = vec![row("WSX-omarchy-4.0.6-r12", false, false), row("WSX-omarchy-4.0.6-r13", false, true), row("WSX-omarchy-4.0.6-r14", true, false), row("WSX-omarchy-4.0.6-r15", false, false)];

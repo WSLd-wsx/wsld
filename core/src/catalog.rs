@@ -9,6 +9,7 @@ use std::{
     path::{Component, Path},
 };
 pub(crate) const DISTROS: [&str; 3] = ["WSX-cachyos-plasma", "WSX-omarchy", "WSX-ubuntu"];
+const CACHYOS_ISO_PREFIX: &str = "WSX-CachyOS";
 #[derive(Debug, PartialEq, Eq)]
 pub struct Request {
     pub distribution: String,
@@ -16,6 +17,11 @@ pub struct Request {
 }
 impl Request {
     pub fn parse(input: &str) -> Result<Self, String> {
+        if let Some(version) = version_suffix(input, CACHYOS_ISO_PREFIX) {
+            if cachyos_iso_order(version).is_some() {
+                return Ok(Self { distribution: "WSX-cachyos-plasma".into(), version: Some(version.into()) });
+            }
+        }
         for distro in DISTROS {
             if input.eq_ignore_ascii_case(distro) {
                 return Ok(Self {
@@ -23,9 +29,8 @@ impl Request {
                     version: None,
                 });
             }
-            if input.get(..distro.len()).is_some_and(|prefix| prefix.eq_ignore_ascii_case(distro))
-                && input.as_bytes().get(distro.len()) == Some(&b'-') {
-                let version = input[distro.len()+1..].to_ascii_lowercase();
+            if let Some(version) = version_suffix(input, distro) {
+                let version = version.to_ascii_lowercase();
                 order_for(distro, &version)?;
                 return Ok(Self {
                     distribution: distro.into(),
@@ -36,6 +41,32 @@ impl Request {
         Err("Unknown distribution ID or invalid explicit version".into())
     }
 }
+
+fn version_suffix<'a>(input: &'a str, prefix: &str) -> Option<&'a str> {
+    let (head, suffix) = (input.get(..prefix.len())?, input.get(prefix.len()..)?);
+    head.eq_ignore_ascii_case(prefix).then_some(())?;
+    suffix.strip_prefix('-')
+}
+
+fn cachyos_iso_order(version: &str) -> Option<[u64; 4]> {
+    let (date, run) = version.split_once('-')?;
+    if date.len() != 6 || date.starts_with('0') || !date.bytes().all(|digit| digit.is_ascii_digit()) {
+        return None;
+    }
+    let year = 2000 + date[..2].parse::<u64>().ok()?;
+    let month = date[2..4].parse::<u64>().ok()?;
+    let day = date[4..].parse::<u64>().ok()?;
+    let days = match month {
+        2 if year % 4 == 0 => 29,
+        2 => 28,
+        4 | 6 | 9 | 11 => 30,
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        _ => return None,
+    };
+    let run = numeric(run).ok()?;
+    (day > 0 && day <= days && run > 0).then_some([year, month, day, run])
+}
+
 fn numeric(value: &str) -> Result<u64, String> {
     if value.is_empty()
         || !value.bytes().all(|c| c.is_ascii_digit())
@@ -55,6 +86,11 @@ pub(crate) fn semver(value: &str) -> Result<[u64; 3], String> {
     Ok([numeric(items[0])?, numeric(items[1])?, numeric(items[2])?])
 }
 pub(crate) fn order_for(distro: &str, value: &str) -> Result<[u64; 4], String> {
+    if distro == "WSX-cachyos-plasma" {
+        if let Some(order) = cachyos_iso_order(value) {
+            return Ok(order);
+        }
+    }
     let (base, revision) = match value.split_once('-') {
         Some((base, suffix)) => {
             let revision = numeric(suffix.strip_prefix('r').unwrap_or(suffix))?;
@@ -90,12 +126,11 @@ pub(crate) fn rolling_ubuntu(distribution: &str, version: &str) -> bool {
 }
 
 pub(crate) fn image_tag(distribution: &str, version: &str) -> String {
-    let prefix = if distribution == "WSX-ubuntu" && !version.contains("-r") {
-        "WSX-Ubuntu"
-    } else if distribution == "WSX-omarchy" && !version.contains("-r") {
-        "WSX-Omarchy"
-    } else {
-        distribution
+    let prefix = match distribution {
+        "WSX-cachyos-plasma" if cachyos_iso_order(version).is_some() => CACHYOS_ISO_PREFIX,
+        "WSX-ubuntu" if !version.contains("-r") => "WSX-Ubuntu",
+        "WSX-omarchy" if !version.contains("-r") => "WSX-Omarchy",
+        _ => distribution,
     };
     format!("{prefix}-{version}")
 }
@@ -184,15 +219,17 @@ pub(crate) fn validate_manifest(m: &Value) -> Result<(), String> {
     if !hex(field(m, "build_commit")?, 40) {
         return Err("Invalid commit: build_commit".into());
     }
-    if distro == "WSX-ubuntu" {
-        if !hex(field(m, "upstream_image_sha256")?, 64) {
-            return Err("Invalid Ubuntu upstream image digest".into());
-        }
-    } else if !hex(field(m, "upstream_commit")?, 40) {
+    let (requires_image_digest, requires_upstream_commit) = match distro {
+        "WSX-ubuntu" => (true, false),
+        "WSX-cachyos-plasma" if cachyos_iso_order(version).is_some() => (true, false),
+        "WSX-omarchy" => (!version.contains("-r"), true),
+        _ => (false, true),
+    };
+    if requires_upstream_commit && !hex(field(m, "upstream_commit")?, 40) {
         return Err("Invalid commit: upstream_commit".into());
     }
-    if distro == "WSX-omarchy" && !version.contains("-r") && !hex(field(m, "upstream_image_sha256")?, 64) {
-        return Err("Invalid Omarchy upstream ISO digest".into());
+    if requires_image_digest && !hex(field(m, "upstream_image_sha256")?, 64) {
+        return Err("Invalid upstream image digest".into());
     }
     archive_assets(m)?;
     if size(m, "installation_space_required")? < size(m, "unpacked_size")? {
@@ -500,8 +537,8 @@ fn verify_directory_inner(directory: &Path, skip_source_archives: bool) -> Resul
 }
 pub fn distributions() -> Value {
     json!([
-        {"id":"WSX-omarchy","ordering":"numeric major.minor.patch[-rREVISION]","installation":"requires verified public compatibility"},
-        {"id":"WSX-cachyos-plasma","ordering":null,"installation":"latest blocked: rolling version policy unresolved"},
+        {"id":"WSX-omarchy","ordering":"numeric MAJOR.MINOR[.PATCH][-rREVISION|-RUN_ID]","installation":"requires verified public compatibility"},
+        {"id":"WSX-cachyos-plasma","ordering":"snapshot YYYY.M.D[-rREVISION] or ISO YYMMDD-RUN_ID","installation":"latest blocked: rolling version policy unresolved"},
         {"id":"WSX-ubuntu","ordering":"Ubuntu YY.MM[.POINT][-rREVISION|-RUN_ID]","installation":"requires verified public compatibility"}
     ])
 }
@@ -563,6 +600,19 @@ pub fn resolve_file(input: &str, index: &Path) -> Result<Value, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn cachyos_iso_tags_use_the_compact_date_and_run_id() {
+        let tag = "WSX-CachyOS-261123-48334642557";
+        let request = Request::parse(tag).unwrap();
+        assert_eq!(request.distribution, "WSX-cachyos-plasma");
+        assert_eq!(request.version.as_deref(), Some("261123-48334642557"));
+        assert_eq!(image_tag(&request.distribution, request.version.as_deref().unwrap()), tag);
+        assert_eq!(order_for(&request.distribution, request.version.as_deref().unwrap()).unwrap(),
+                   [2026, 11, 23, 48334642557]);
+        assert!(Request::parse("WSX-CachyOS-261131-48334642557").is_err());
+        assert!(Request::parse("WSX-CachyOS-261123-0").is_err());
+    }
+
     #[test]
     fn run_ids_use_the_same_parser_for_each_distribution() {
         for (distro, version) in [
