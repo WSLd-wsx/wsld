@@ -194,7 +194,15 @@
     }
 --- a/src/virtio/vulkan/vn_physical_device.c
 +++ b/src/virtio/vulkan/vn_physical_device.c
-@@ -1147,6 +1147,10 @@
+@@ -16,6 +16,7 @@
+ #include "util/os_misc.h"
+ #include "vk_android.h"
+ #include "vk_common_entrypoints.h"
++#include "vk_format.h"
+ #include "vn_protocol_driver_device.h"
+
+ #include "vn_android.h"
+@@ -1147,6 +1148,10 @@
  #if !DETECT_OS_WINDOWS
        physical_dev->external_binary_semaphore_handles =
           VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_SYNC_FD_BIT;
@@ -205,7 +213,7 @@
  #endif
     }
  }
-@@ -1165,7 +1169,7 @@
+@@ -1165,7 +1170,7 @@
         VK_EXTERNAL_FENCE_HANDLE_TYPE_SYNC_FD_BIT)
        exts->KHR_external_fence_fd = true;
 
@@ -214,7 +222,7 @@
         VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_SYNC_FD_BIT)
        exts->KHR_external_semaphore_fd = true;
 
-@@ -2197,10 +2201,33 @@
+@@ -2197,10 +2202,66 @@
  }
 
  static inline void
@@ -222,7 +230,9 @@
 +vn_sanitize_format_properties(const struct vn_physical_device *physical_dev,
 +                              VkFormat format,
                                VkFormatProperties *props,
-                               VkFormatProperties3 *props3)
+-                              VkFormatProperties3 *props3)
++                              VkFormatProperties3 *props3,
++                              void *pnext)
  {
 +   const struct vk_device_extension_table *extensions =
 +      &physical_dev->base.vk.supported_extensions;
@@ -246,19 +256,52 @@
 +      props3->optimalTilingFeatures &= ~hidden_video_features2;
 +   }
 +
++   /* Vector atomics require an extension exposed by the guest, not just
++    * atomic format bits reported by the renderer. */
++   const bool vector_atomics = extensions->NV_shader_atomic_float16_vector &&
++      physical_dev->base.vk.supported_features.shaderFloat16VectorAtomics &&
++      (format == VK_FORMAT_R16G16_SFLOAT ||
++       format == VK_FORMAT_R16G16B16A16_SFLOAT);
++   if (!vector_atomics && vk_format_get_nr_components(format) > 1) {
++      props->linearTilingFeatures &= ~VK_FORMAT_FEATURE_STORAGE_IMAGE_ATOMIC_BIT;
++      props->optimalTilingFeatures &= ~VK_FORMAT_FEATURE_STORAGE_IMAGE_ATOMIC_BIT;
++      props->bufferFeatures &= ~VK_FORMAT_FEATURE_STORAGE_TEXEL_BUFFER_ATOMIC_BIT;
++      if (props3) {
++         props3->linearTilingFeatures &= ~VK_FORMAT_FEATURE_2_STORAGE_IMAGE_ATOMIC_BIT;
++         props3->optimalTilingFeatures &= ~VK_FORMAT_FEATURE_2_STORAGE_IMAGE_ATOMIC_BIT;
++         props3->bufferFeatures &= ~VK_FORMAT_FEATURE_2_STORAGE_TEXEL_BUFFER_ATOMIC_BIT;
++      }
++
++      VkDrmFormatModifierPropertiesListEXT *modifiers =
++         vk_find_struct(pnext, DRM_FORMAT_MODIFIER_PROPERTIES_LIST_EXT);
++      if (modifiers && modifiers->pDrmFormatModifierProperties) {
++         for (uint32_t i = 0; i < modifiers->drmFormatModifierCount; i++)
++            modifiers->pDrmFormatModifierProperties[i].drmFormatModifierTilingFeatures &=
++               ~VK_FORMAT_FEATURE_STORAGE_IMAGE_ATOMIC_BIT;
++      }
++      VkDrmFormatModifierPropertiesList2EXT *modifiers2 =
++         vk_find_struct(pnext, DRM_FORMAT_MODIFIER_PROPERTIES_LIST_2_EXT);
++      if (modifiers2 && modifiers2->pDrmFormatModifierProperties) {
++         for (uint32_t i = 0; i < modifiers2->drmFormatModifierCount; i++)
++            modifiers2->pDrmFormatModifierProperties[i].drmFormatModifierTilingFeatures &=
++               ~VK_FORMAT_FEATURE_2_STORAGE_IMAGE_ATOMIC_BIT;
++      }
++   }
++
     // YCbCr formats only support a subset of format feature flags
     static const VkFormatFeatureFlags allowed_ycbcr_feats =
        VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT |
-@@ -2278,7 +2305,7 @@
+@@ -2278,7 +2339,8 @@
 
     vn_call_vkGetPhysicalDeviceFormatProperties2(ring, physicalDevice, format,
                                                  pFormatProperties);
 -   vn_sanitize_format_properties(format, props, props3);
-+   vn_sanitize_format_properties(physical_dev, format, props, props3);
++   vn_sanitize_format_properties(physical_dev, format, props, props3,
++                                 pFormatProperties->pNext);
 
     simple_mtx_lock(&physical_dev->mutex);
     if (entry && !entry->valid) {
-@@ -2777,6 +2804,26 @@
+@@ -2777,6 +2839,26 @@
     const VkExternalMemoryHandleTypeFlags supported_handle_types =
        physical_dev->external_memory.supported_handle_types;
 
@@ -285,7 +328,7 @@
     const struct wsi_image_create_info *wsi_info = vk_find_struct_const(
        pImageFormatInfo->pNext, WSI_IMAGE_CREATE_INFO_MESA);
     if (wsi_info &&
-@@ -2815,7 +2862,20 @@
+@@ -2815,7 +2897,20 @@
        if (renderer_handle_type ==
               VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT &&
            pImageFormatInfo->tiling !=
@@ -307,7 +350,7 @@
           return vn_error(physical_dev->instance,
                           VK_ERROR_FORMAT_NOT_SUPPORTED);
        }
-@@ -2999,9 +3059,10 @@
+@@ -2999,9 +3094,10 @@
           ? physical_dev->external_binary_semaphore_handles
           : physical_dev->external_timeline_semaphore_handles;
     if (pExternalSemaphoreInfo->handleType & valid_handles) {
