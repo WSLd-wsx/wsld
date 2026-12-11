@@ -4,7 +4,12 @@ use std::{fs, process::Command};
 fn lock_child() {
     if let Some(path) = std::env::var_os("WSX_TEST_LOCK_DIRECTORY") {
         assert!(wsx_core::store::Store::open(std::path::Path::new(&path)).is_err());
-        assert_eq!(wsx_core::store::read_snapshot(std::path::Path::new(&path)).unwrap().generation, 1);
+        assert_eq!(
+            wsx_core::store::read_snapshot(std::path::Path::new(&path))
+                .unwrap()
+                .generation,
+            1
+        );
     }
 }
 #[test]
@@ -45,8 +50,11 @@ fn snapshots_remain_valid_during_cross_process_atomic_commits() {
     let mut child = Command::new(std::env::current_exe().unwrap())
         .args(["--exact", "snapshot_child", "--nocapture"])
         .env("WSX_TEST_SNAPSHOT_DIRECTORY", &dir)
-        .spawn().unwrap();
-    for _ in 0..40 { store.commit(store.read().unwrap()).unwrap(); }
+        .spawn()
+        .unwrap();
+    for _ in 0..40 {
+        store.commit(store.read().unwrap()).unwrap();
+    }
     assert!(child.wait().unwrap().success());
     drop(store);
     fs::remove_dir_all(dir).unwrap();

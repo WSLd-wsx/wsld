@@ -58,8 +58,16 @@ fn seal(root: &Path) {
         m["asset_name"].as_str().unwrap(),
     ];
     match m["source_delivery_schema"].as_u64() {
-        Some(1) => names.extend(["component-sources.tar", "component-materials.json", "component-source.json"]),
-        Some(2) => names.extend(["image-recipe.tar.gz", "graphics-sources.json", "component-source.json"]),
+        Some(1) => names.extend([
+            "component-sources.tar",
+            "component-materials.json",
+            "component-source.json",
+        ]),
+        Some(2) => names.extend([
+            "image-recipe.tar.gz",
+            "graphics-sources.json",
+            "component-source.json",
+        ]),
         _ => {}
     }
     let mut assets = serde_json::Map::new();
@@ -95,24 +103,52 @@ fn candidate_source_delivery_is_verified_and_closed() {
         let mut m: Value = serde_json::from_slice(&fs::read(&mpath).unwrap()).unwrap();
         m["source_delivery_schema"] = json!(schema);
         fs::write(&mpath, serde_json::to_vec(&m).unwrap()).unwrap();
-        let names = if schema == 1 { ["component-sources.tar", "component-materials.json", "component-source.json"] }
-                    else { ["image-recipe.tar.gz", "graphics-sources.json", "component-source.json"] };
+        let names = if schema == 1 {
+            [
+                "component-sources.tar",
+                "component-materials.json",
+                "component-source.json",
+            ]
+        } else {
+            [
+                "image-recipe.tar.gz",
+                "graphics-sources.json",
+                "component-source.json",
+            ]
+        };
         let receipt = br#"{"origin":"source-build","profile":"omarchy"}"#;
         fs::write(f.0.join(names[0]), b"source fixture").unwrap();
         fs::write(f.0.join(names[2]), receipt).unwrap();
         let second = if schema == 1 {
-            serde_json::to_vec(&json!({"collection_complete":true,"source_receipt_sha256":hash(receipt),
-                "sources":{"sha256":hash(b"source fixture"),"size":14}})).unwrap()
-        } else { br#"{"index":"fixture"}"#.to_vec() };
+            serde_json::to_vec(
+                &json!({"collection_complete":true,"source_receipt_sha256":hash(receipt),
+                "sources":{"sha256":hash(b"source fixture"),"size":14}}),
+            )
+            .unwrap()
+        } else {
+            br#"{"index":"fixture"}"#.to_vec()
+        };
         fs::write(f.0.join(names[1]), &second).unwrap();
-        let files: Vec<Value> = names.iter().map(|n| { let bytes=fs::read(f.0.join(n)).unwrap();
-            json!({"name":n,"sha256":hash(&bytes),"size":bytes.len()}) }).collect();
+        let files: Vec<Value> = names
+            .iter()
+            .map(|n| {
+                let bytes = fs::read(f.0.join(n)).unwrap();
+                json!({"name":n,"sha256":hash(&bytes),"size":bytes.len()})
+            })
+            .collect();
         let source = json!({"build_inputs":{"build_identity":"c".repeat(64),"build_commit":"b".repeat(40)},
             "component_source":serde_json::from_slice::<Value>(receipt).unwrap(),
             "component_source_delivery":{"schema_version":schema,"files":files}});
-        fs::write(f.0.join("sources.json"),serde_json::to_vec(&source).unwrap()).unwrap();
+        fs::write(
+            f.0.join("sources.json"),
+            serde_json::to_vec(&source).unwrap(),
+        )
+        .unwrap();
         seal(&f.0);
-        assert!(wsx_core::catalog::verify_directory(&f.0).is_ok(), "schema {schema}");
+        assert!(
+            wsx_core::catalog::verify_directory(&f.0).is_ok(),
+            "schema {schema}"
+        );
         fs::remove_file(f.0.join(names[0])).unwrap();
         assert!(wsx_core::catalog::verify_candidate_image(&f.0).is_ok());
         assert!(wsx_core::catalog::verify_directory(&f.0).is_err());
@@ -201,13 +237,27 @@ fn completion_path_traversal_and_duplicate_checksums_rejected() {
 fn shared_cache_rehashes_payload_and_rejects_mutation() {
     let f = fixture("4.0.6-r11");
     let marker = fs::read(f.0.join("completion.json")).unwrap();
-    let verify = || wsx_core::candidate::verify_cached_image(&f.0,"WSX-omarchy-4.0.6-r11",&marker);
+    let verify =
+        || wsx_core::candidate::verify_cached_image(&f.0, "WSX-omarchy-4.0.6-r11", &marker);
     assert!(verify().is_ok());
     assert!(verify().is_ok());
-    assert!(wsx_core::candidate::verify_cached_image(&f.0,"WSX-omarchy-4.0.6-r10",&marker).is_err());
-    assert!(wsx_core::candidate::verify_cached_image(&f.0,"WSX-omarchy-4.0.6-r11",b"changed").is_err());
-    fs::write(f.0.join("WSX-omarchy-4.0.6-r11-x86_64.rootfs.tar.zst"),b"corrupted").unwrap();
+    assert!(
+        wsx_core::candidate::verify_cached_image(&f.0, "WSX-omarchy-4.0.6-r10", &marker).is_err()
+    );
+    assert!(
+        wsx_core::candidate::verify_cached_image(&f.0, "WSX-omarchy-4.0.6-r11", b"changed")
+            .is_err()
+    );
+    fs::write(
+        f.0.join("WSX-omarchy-4.0.6-r11-x86_64.rootfs.tar.zst"),
+        b"corrupted",
+    )
+    .unwrap();
     assert!(verify().unwrap_err().contains("SHA-256"));
-    fs::write(f.0.join("WSX-omarchy-4.0.6-r11-x86_64.rootfs.tar.zst"),b"short").unwrap();
+    fs::write(
+        f.0.join("WSX-omarchy-4.0.6-r11-x86_64.rootfs.tar.zst"),
+        b"short",
+    )
+    .unwrap();
     assert!(verify().is_err());
 }

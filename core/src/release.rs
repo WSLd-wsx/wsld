@@ -80,37 +80,69 @@ pub(crate) fn choices(
 pub fn online() -> Result<Value, String> {
     let mut releases = Vec::new();
     for page in 1..=100 {
-        let bytes = crate::candidate::response(&format!("{}/releases?per_page=100&page={page}", crate::candidate::API), None, "application/vnd.github+json", 16 * 1024 * 1024)?;
-        let rows: Vec<Value> = serde_json::from_slice(&bytes).map_err(|e| format!("Invalid release page: {e}"))?;
+        let bytes = crate::candidate::response(
+            &format!(
+                "{}/releases?per_page=100&page={page}",
+                crate::candidate::API
+            ),
+            None,
+            "application/vnd.github+json",
+            16 * 1024 * 1024,
+        )?;
+        let rows: Vec<Value> =
+            serde_json::from_slice(&bytes).map_err(|e| format!("Invalid release page: {e}"))?;
         let done = rows.len() < 100;
         releases.extend(rows);
-        if done { break; }
-        if page == 100 { return Err("Release catalog exceeds page limit".into()); }
+        if done {
+            break;
+        }
+        if page == 100 {
+            return Err("Release catalog exceeds page limit".into());
+        }
     }
-    stable_catalog(releases, |release| inspect_manifest(release, Channel::Stable).map(|_| ()))
+    stable_catalog(releases, |release| {
+        inspect_manifest(release, Channel::Stable).map(|_| ())
+    })
 }
 #[cfg(any(windows, test))]
-fn stable_catalog(releases: Vec<Value>, mut admit: impl FnMut(&Value) -> Result<(), String>) -> Result<Value, String> {
+fn stable_catalog(
+    releases: Vec<Value>,
+    mut admit: impl FnMut(&Value) -> Result<(), String>,
+) -> Result<Value, String> {
     let mut items = Vec::new();
     let mut rejected = Vec::new();
     let mut seen = std::collections::BTreeSet::new();
     for release in releases {
-        if !matches_channel(&release, Channel::Stable) { continue; }
-        let Some(tag) = release["tag_name"].as_str() else { continue; };
-        let Ok(request) = Request::parse(tag) else { continue; };
-        let Some(version) = request.version else { continue; };
-        if !seen.insert(tag.to_owned()) { return Err("Duplicate release tag in catalog".into()); }
+        if !matches_channel(&release, Channel::Stable) {
+            continue;
+        }
+        let Some(tag) = release["tag_name"].as_str() else {
+            continue;
+        };
+        let Ok(request) = Request::parse(tag) else {
+            continue;
+        };
+        let Some(version) = request.version else {
+            continue;
+        };
+        if !seen.insert(tag.to_owned()) {
+            return Err("Duplicate release tag in catalog".into());
+        }
         match admit(&release) {
             Ok(()) => items.push(serde_json::json!({"distribution_id": request.distribution, "version": version, "tag": tag})),
             Err(error) => rejected.push(serde_json::json!({"tag":tag,"reason":error})),
         }
     }
-    items.sort_by(|a,b| a["tag"].as_str().cmp(&b["tag"].as_str()));
-    Ok(serde_json::json!({"schema_version":1,"channel":"stable","releases":items,"rejected":rejected}))
+    items.sort_by(|a, b| a["tag"].as_str().cmp(&b["tag"].as_str()));
+    Ok(
+        serde_json::json!({"schema_version":1,"channel":"stable","releases":items,"rejected":rejected}),
+    )
 }
 
 #[cfg(not(windows))]
-pub fn online() -> Result<Value, String> { Err("Online release listing requires Windows WinHTTP".into()) }
+pub fn online() -> Result<Value, String> {
+    Err("Online release listing requires Windows WinHTTP".into())
+}
 
 #[cfg(windows)]
 pub(crate) fn exact(tag: &str, channel: Channel, token: Option<&str>) -> Result<Value, String> {
@@ -221,19 +253,43 @@ mod tests {
             serde_json::json!({"tag_name":rolling,"draft":false,"prerelease":true}),
             serde_json::json!({"tag_name":revisioned,"draft":false,"prerelease":false}),
         ];
-        assert_eq!(choices("wsx-ubuntu-26.04.1", Channel::PreRelease, &rows).unwrap(), vec![rows[0].clone()]);
-        assert_eq!(choices("WSX-Ubuntu-26.04.1-r14", Channel::Stable, &rows).unwrap(), vec![rows[1].clone()]);
+        assert_eq!(
+            choices("wsx-ubuntu-26.04.1", Channel::PreRelease, &rows).unwrap(),
+            vec![rows[0].clone()]
+        );
+        assert_eq!(
+            choices("WSX-Ubuntu-26.04.1-r14", Channel::Stable, &rows).unwrap(),
+            vec![rows[1].clone()]
+        );
         assert!(choices(rolling, Channel::Stable, &rows).is_err());
-        assert_eq!(crate::candidate::canonical_tag("wsx-ubuntu-26.04.1").unwrap(), rolling);
-        assert_eq!(crate::candidate::canonical_tag("WSX-Ubuntu-26.04.1-r14").unwrap(), revisioned);
+        assert_eq!(
+            crate::candidate::canonical_tag("wsx-ubuntu-26.04.1").unwrap(),
+            rolling
+        );
+        assert_eq!(
+            crate::candidate::canonical_tag("WSX-Ubuntu-26.04.1-r14").unwrap(),
+            revisioned
+        );
     }
 
     #[test]
     fn install_matching_ignores_case_but_preserves_remote_tag() {
         let row = serde_json::json!({"tag_name":"WSX-cachyos-plasma-2026.11.5-r1","draft":false,"prerelease":true});
-        let selected = choices("wsx-CachyOS-Plasma-2026.11.5-R1", Channel::PreRelease, &[row]).unwrap();
+        let selected = choices(
+            "wsx-CachyOS-Plasma-2026.11.5-R1",
+            Channel::PreRelease,
+            &[row],
+        )
+        .unwrap();
         assert_eq!(selected[0]["tag_name"], "WSX-cachyos-plasma-2026.11.5-r1");
-        assert_eq!(crate::install::distro_name(selected[0]["tag_name"].as_str().unwrap(), Channel::PreRelease).unwrap(), "WSX-cachyos-plasma-2026.11.5-r1");
+        assert_eq!(
+            crate::install::distro_name(
+                selected[0]["tag_name"].as_str().unwrap(),
+                Channel::PreRelease
+            )
+            .unwrap(),
+            "WSX-cachyos-plasma-2026.11.5-r1"
+        );
     }
     use serde_json::json;
     #[test]
@@ -244,9 +300,10 @@ mod tests {
             "WSX-CachyOS-261123-48334642557",
             "WSX-cachyos-plasma-2026.12.3-r1",
         ];
-        let rows: Vec<_> = tags.iter().map(|tag| {
-            json!({"tag_name": tag, "draft": false, "prerelease": true})
-        }).collect();
+        let rows: Vec<_> = tags
+            .iter()
+            .map(|tag| json!({"tag_name": tag, "draft": false, "prerelease": true}))
+            .collect();
         for tag in tags {
             let request = tag.to_ascii_lowercase();
             let selected = choices(&request, Channel::PreRelease, &rows).unwrap();
@@ -274,8 +331,20 @@ mod tests {
     #[test]
     fn online_catalog_excludes_nonstable_and_reports_rejected_metadata() {
         let row = |tag: &str, draft: bool, pre: bool| json!({"tag_name":tag,"draft":draft,"prerelease":pre});
-        let releases = vec![row("WSX-omarchy-4.0.6-r12", false, false), row("WSX-omarchy-4.0.6-r13", false, true), row("WSX-omarchy-4.0.6-r14", true, false), row("WSX-omarchy-4.0.6-r15", false, false)];
-        let result = stable_catalog(releases, |row| if row["tag_name"] == "WSX-omarchy-4.0.6-r15" { Err("unverified".into()) } else { Ok(()) }).unwrap();
+        let releases = vec![
+            row("WSX-omarchy-4.0.6-r12", false, false),
+            row("WSX-omarchy-4.0.6-r13", false, true),
+            row("WSX-omarchy-4.0.6-r14", true, false),
+            row("WSX-omarchy-4.0.6-r15", false, false),
+        ];
+        let result = stable_catalog(releases, |row| {
+            if row["tag_name"] == "WSX-omarchy-4.0.6-r15" {
+                Err("unverified".into())
+            } else {
+                Ok(())
+            }
+        })
+        .unwrap();
         assert_eq!(result["releases"].as_array().unwrap().len(), 1);
         assert_eq!(result["rejected"][0]["reason"], "unverified");
         let duplicate = row("WSX-omarchy-4.0.6-r12", false, false);

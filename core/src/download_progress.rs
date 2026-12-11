@@ -11,10 +11,16 @@ impl Progress {
     pub(crate) fn new() -> Self {
         use std::io::IsTerminal;
         let terminal = std::io::stderr().is_terminal();
-        Self { terminal, width: 0, active: false }
+        Self {
+            terminal,
+            width: 0,
+            active: false,
+        }
     }
 
-    pub(crate) fn is_terminal(&self) -> bool { self.terminal }
+    pub(crate) fn is_terminal(&self) -> bool {
+        self.terminal
+    }
 
     pub(crate) fn update(&mut self, compact: &str, text: &str) {
         use std::io::Write;
@@ -31,12 +37,18 @@ impl Progress {
     }
 
     pub(crate) fn finish(&mut self) {
-        if self.active { eprintln!(); self.active = false; self.width = 0; }
+        if self.active {
+            eprintln!();
+            self.active = false;
+            self.width = 0;
+        }
     }
 }
 
 impl Drop for Progress {
-    fn drop(&mut self) { self.finish(); }
+    fn drop(&mut self) {
+        self.finish();
+    }
 }
 
 pub(crate) fn format_progress(

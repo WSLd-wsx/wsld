@@ -2,8 +2,8 @@ use super::*;
 use crate::desktop::distro::{owned_registration, summary, Command as DesktopCommand};
 
 fn same_registration_guid(left: &str, right: &str) -> bool {
-    let left = left.trim_matches(['{','}']);
-    let right = right.trim_matches(['{','}']);
+    let left = left.trim_matches(['{', '}']);
+    let right = right.trim_matches(['{', '}']);
     !left.is_empty() && left.eq_ignore_ascii_case(right)
 }
 
@@ -23,24 +23,49 @@ fn native_session_directory(root: &Path, process: &Value) -> Result<PathBuf, Str
     for entry in fs::read_dir(&desktop).map_err(|e| format!("Inspect desktop sessions: {e}"))? {
         let entry = entry.map_err(|e| e.to_string())?;
         let path = entry.path();
-        if !entry.file_type().map_err(|e| e.to_string())?.is_dir() { continue; }
+        if !entry.file_type().map_err(|e| e.to_string())?.is_dir() {
+            continue;
+        }
         crate::candidate::reject_reparse(&path)?;
         let receipt = path.join("native.json");
-        if !receipt.try_exists().map_err(|e| e.to_string())? { continue; }
-        let record = match read_json(&receipt) { Ok(value) => value, Err(_) => continue };
-        let same = record["pid"] == process["pid"] && record["creation_filetime"] == process["creation_filetime"]
-            && ["executable", "instance", "vm"].iter().all(|key|
-                record[*key].as_str().zip(process[*key].as_str()).is_some_and(|(a,b)|
-                    a.trim_matches(['{','}']).eq_ignore_ascii_case(b.trim_matches(['{','}']))));
-        if same { matches.push(path); }
+        if !receipt.try_exists().map_err(|e| e.to_string())? {
+            continue;
+        }
+        let record = match read_json(&receipt) {
+            Ok(value) => value,
+            Err(_) => continue,
+        };
+        let same = record["pid"] == process["pid"]
+            && record["creation_filetime"] == process["creation_filetime"]
+            && ["executable", "instance", "vm"].iter().all(|key| {
+                record[*key]
+                    .as_str()
+                    .zip(process[*key].as_str())
+                    .is_some_and(|(a, b)| {
+                        a.trim_matches(['{', '}'])
+                            .eq_ignore_ascii_case(b.trim_matches(['{', '}']))
+                    })
+            });
+        if same {
+            matches.push(path);
+        }
     }
-    if matches.len() != 1 { return Err("Live Native Host has no unique matching session receipt".into()); }
+    if matches.len() != 1 {
+        return Err("Live Native Host has no unique matching session receipt".into());
+    }
     Ok(matches.remove(0))
 }
 
 fn native_log_path(session: &Path, executable: &Path, instance: &str) -> PathBuf {
-    let directory = if executable.parent() == Some(session) { std::env::temp_dir() } else { session.to_path_buf() };
-    directory.join(format!("wsx-native-{{{}}}.log", instance.trim_matches(['{', '}'])))
+    let directory = if executable.parent() == Some(session) {
+        std::env::temp_dir()
+    } else {
+        session.to_path_buf()
+    };
+    directory.join(format!(
+        "wsx-native-{{{}}}.log",
+        instance.trim_matches(['{', '}'])
+    ))
 }
 
 fn query_directory(root: &Path) -> Result<PathBuf, String> {
@@ -62,7 +87,11 @@ fn query_directory(root: &Path) -> Result<PathBuf, String> {
 }
 
 fn observe_windows(dir: &Path, request: Value) -> Result<Value, String> {
-    let timeout = if request["wait_for_exit"] == true { 120 } else { 30 };
+    let timeout = if request["wait_for_exit"] == true {
+        120
+    } else {
+        30
+    };
     let mut c = std::process::Command::new(system("WindowsPowerShell/v1.0/powershell.exe")?);
     c.args([
         "-NoProfile",
@@ -82,32 +111,46 @@ fn observe_windows(dir: &Path, request: Value) -> Result<Value, String> {
     .map_err(|e| format!("Invalid distro observation: {e}"))
 }
 
-pub(super) fn verify_concurrent_peers(root: &Path, dir: &Path, current: &Value) -> Result<crate::graphics::MachineGraphicsPaths, String> {
-    let observed = observe_windows(dir, json!({"action":"discover","distribution":current["distribution"]["name"]}))?;
-    let processes = observed["native_processes"].as_array().ok_or("Missing peer Host inventory")?;
+pub(super) fn verify_concurrent_peers(
+    root: &Path,
+    dir: &Path,
+    current: &Value,
+) -> Result<crate::graphics::MachineGraphicsPaths, String> {
+    let observed = observe_windows(
+        dir,
+        json!({"action":"discover","distribution":current["distribution"]["name"]}),
+    )?;
+    let processes = observed["native_processes"]
+        .as_array()
+        .ok_or("Missing peer Host inventory")?;
     if processes.is_empty() {
         return Ok(crate::graphics::MachineGraphicsPaths::Empty);
     }
     if !observed["vm_query_error"].is_null() {
         return Err("Cannot verify the current WSL VM for concurrent desktops".into());
     }
-    let vms = observed["wsl_vms"].as_array().ok_or("Missing current VM inventory")?;
+    let vms = observed["wsl_vms"]
+        .as_array()
+        .ok_or("Missing current VM inventory")?;
     let running = crate::platform::registrations(true)?;
     let registrations = crate::platform::registration::list()?;
     let mut machine_paths = crate::graphics::MachineGraphicsPaths::Empty;
     for process in processes {
-        if process["identity_valid"] != true {return Err("Cannot verify peer Native identity".into());}
-        let exe = Path::new(field(process,"executable")?);
+        if process["identity_valid"] != true {
+            return Err("Cannot verify peer Native identity".into());
+        }
+        let exe = Path::new(field(process, "executable")?);
         let peer_dir = native_session_directory(root, process)?;
         let component_dir = exe.parent().ok_or("Missing peer runtime directory")?;
         crate::candidate::reject_reparse(exe)?;
-        let profile=read_json(&peer_dir.join("wsx-runtime.json"))?;
-        let name=field(&profile,"distribution")?;
-        if name.eq_ignore_ascii_case(field(&current["distribution"],"name")?) {
+        let profile = read_json(&peer_dir.join("wsx-runtime.json"))?;
+        let name = field(&profile, "distribution")?;
+        if name.eq_ignore_ascii_case(field(&current["distribution"], "name")?) {
             return Err("A Native Host for this distro appeared during startup".into());
         }
         crate::graphics::verify_native_identity(exe)?;
-        let identity = crate::graphics::verify_reference(component_dir,"6.18.54.1-microsoft-standard-WSL2")?;
+        let identity =
+            crate::graphics::verify_reference(component_dir, "6.18.54.1-microsoft-standard-WSL2")?;
         if identity["pci_owner_configuration_abi"] != 2 {
             return Err("Peer Host lacks the multi-owner runtime".into());
         }
@@ -117,31 +160,59 @@ pub(super) fn verify_concurrent_peers(root: &Path, dir: &Path, current: &Value) 
             Some(_) => return Err("Peer Host has an unknown graphics route".into()),
         };
         machine_paths = crate::graphics::merge_machine_path(machine_paths, path);
-        let record=read_json(&peer_dir.join("native.json"))?;
-        if record["pid"] != process["pid"] || record["creation_filetime"] != process["creation_filetime"]
-            || record["executable"] != process["executable"] || process["stop_event"] != "ready"
-            || !field(&record,"instance")?.trim_matches(['{','}']).eq_ignore_ascii_case(field(process,"instance")?)
-            || !field(&record,"vm")?.trim_matches(['{','}']).eq_ignore_ascii_case(field(process,"vm")?)
-            || !vms.contains(&process["vm"]) {
+        let record = read_json(&peer_dir.join("native.json"))?;
+        if record["pid"] != process["pid"]
+            || record["creation_filetime"] != process["creation_filetime"]
+            || record["executable"] != process["executable"]
+            || process["stop_event"] != "ready"
+            || !field(&record, "instance")?
+                .trim_matches(['{', '}'])
+                .eq_ignore_ascii_case(field(process, "instance")?)
+            || !field(&record, "vm")?
+                .trim_matches(['{', '}'])
+                .eq_ignore_ascii_case(field(process, "vm")?)
+            || !vms.contains(&process["vm"])
+        {
             return Err("Peer Host identity, VM or lifecycle changed".into());
         }
-        let binding=read_json(&peer_dir.join("registration.json"))?;
-        if !registrations.iter().any(|r| r.name.eq_ignore_ascii_case(name)
-            && same_registration_guid(&r.guid, binding["id"].as_str().unwrap_or(""))
-            && r.disk.to_string_lossy().eq_ignore_ascii_case(binding["disk"].as_str().unwrap_or("")))
-            || !running.iter().any(|n|n.eq_ignore_ascii_case(name)) {
+        let binding = read_json(&peer_dir.join("registration.json"))?;
+        if !registrations.iter().any(|r| {
+            r.name.eq_ignore_ascii_case(name)
+                && same_registration_guid(&r.guid, binding["id"].as_str().unwrap_or(""))
+                && r.disk
+                    .to_string_lossy()
+                    .eq_ignore_ascii_case(binding["disk"].as_str().unwrap_or(""))
+        }) || !running.iter().any(|n| n.eq_ignore_ascii_case(name))
+        {
             return Err("Peer WSL registration or running state changed".into());
         }
-        let log=native_log_path(&peer_dir, exe, field(process,"instance")?);
+        let log = native_log_path(&peer_dir, exe, field(process, "instance")?);
         crate::candidate::reject_reparse(&log)?;
-        if super::super::observed_lifecycle(&log_tail(&log),field(process,"instance")?,true) != "native_running_unverified" {
+        if super::super::observed_lifecycle(&log_tail(&log), field(process, "instance")?, true)
+            != "native_running_unverified"
+        {
             return Err("Peer Native is not available for concurrent startup".into());
         }
-        let caps=if profile["guest_protocol_major"] == 2 {
-            super::protocol_call_v2(name, dir, field(process,"instance")?.trim_matches(['{','}']), "capabilities", json!({}))?
-        } else { super::protocol_call(name,dir,"capabilities",json!({}))? };
-        crate::guest_protocol::negotiate(&caps,&["graphics.distro-device-view-v1".into(),"graphics.distro-input-view-v1".into()],0)
-            .map_err(|e|format!("Peer Guest lacks required concurrent isolation: {e}"))?;
+        let caps = if profile["guest_protocol_major"] == 2 {
+            super::protocol_call_v2(
+                name,
+                dir,
+                field(process, "instance")?.trim_matches(['{', '}']),
+                "capabilities",
+                json!({}),
+            )?
+        } else {
+            super::protocol_call(name, dir, "capabilities", json!({}))?
+        };
+        crate::guest_protocol::negotiate(
+            &caps,
+            &[
+                "graphics.distro-device-view-v1".into(),
+                "graphics.distro-input-view-v1".into(),
+            ],
+            0,
+        )
+        .map_err(|e| format!("Peer Guest lacks required concurrent isolation: {e}"))?;
     }
     // Every accepted receipt above is a pinned opaque-v1 product bundle.
     // Unrecognized or diagnostic peers fail closed rather than being guessed.
@@ -190,7 +261,14 @@ fn admit_native(
     let mut native = process.clone();
     native["distribution"] = registration["name"].clone();
     native["guest_protocol"] = profile["guest_protocol"].clone();
-    let major = profile["guest_protocol_major"].as_u64().unwrap_or(if profile["guest_protocol"] == true { 1 } else { 0 });
+    let major =
+        profile["guest_protocol_major"]
+            .as_u64()
+            .unwrap_or(if profile["guest_protocol"] == true {
+                1
+            } else {
+                0
+            });
     if major > 2 || (major > 0 && profile["guest_protocol"] != true) {
         return Err("Invalid Native Host Guest protocol identity".into());
     }
@@ -200,19 +278,30 @@ fn admit_native(
     native["observation_source"] =
         json!("windows_process_and_stop_event_with_legacy_log_diagnostics");
     native["supports_live_status_protocol"] = json!(false);
-    native["view"] = match process["pid"].as_u64().and_then(|p|u32::try_from(p).ok()) {
-        Some(pid) => match crate::platform::display::Window::open(pid, field(process,"creation_filetime")?)
-            .and_then(|window|window.view_status()) {
+    native["view"] = match process["pid"].as_u64().and_then(|p| u32::try_from(p).ok()) {
+        Some(pid) => {
+            match crate::platform::display::Window::open(pid, field(process, "creation_filetime")?)
+                .and_then(|window| window.view_status())
+            {
                 Ok(state) => json!({"state":state,"protocol":"view-v1"}),
                 Err(error) => json!({"state":"unknown","error":error}),
-            },
+            }
+        }
         None => json!({"state":"unknown"}),
     };
     native["diagnostic_log"] = json!(log);
     Ok(Some(native))
 }
 
-fn guest_observation(distro: &str, instance: Option<&str>, running: bool, dir: &Path, protocol: bool, session_only: bool, major: u64) -> Value {
+fn guest_observation(
+    distro: &str,
+    instance: Option<&str>,
+    running: bool,
+    dir: &Path,
+    protocol: bool,
+    session_only: bool,
+    major: u64,
+) -> Value {
     if !running {
         return json!({"state":"not_queried","reason":"WSL reports distro stopped"});
     }
@@ -228,9 +317,18 @@ fn guest_observation(distro: &str, instance: Option<&str>, running: bool, dir: &
         if protocol {
             let call = |operation: &str, params: Value| -> Result<Value, String> {
                 if major == 2 {
-                    let id = instance.ok_or("Session-pinned Guest protocol requires a Native instance")?;
-                    super::protocol_call_v2(distro, dir, id.trim_matches(['{', '}']), operation, params)
-                } else { super::protocol_call(distro, dir, operation, params) }
+                    let id = instance
+                        .ok_or("Session-pinned Guest protocol requires a Native instance")?;
+                    super::protocol_call_v2(
+                        distro,
+                        dir,
+                        id.trim_matches(['{', '}']),
+                        operation,
+                        params,
+                    )
+                } else {
+                    super::protocol_call(distro, dir, operation, params)
+                }
             };
             if session_only {
                 return Ok(json!({"session": match instance {
@@ -263,8 +361,17 @@ fn guest_observation(distro: &str, instance: Option<&str>, running: bool, dir: &
     }
 }
 
-fn snapshot(root: &Path, dir: &Path, distro: &str, session_only: bool, observe_guest: bool) -> Result<Value, String> {
-    let windows = observe_windows(dir, json!({"action":"discover","distribution":distro,"skip_vm_query":session_only}))?;
+fn snapshot(
+    root: &Path,
+    dir: &Path,
+    distro: &str,
+    session_only: bool,
+    observe_guest: bool,
+) -> Result<Value, String> {
+    let windows = observe_windows(
+        dir,
+        json!({"action":"discover","distribution":distro,"skip_vm_query":session_only}),
+    )?;
     let registration = &windows["registration"];
     let running = registration["running"]
         .as_bool()
@@ -290,7 +397,9 @@ fn snapshot(root: &Path, dir: &Path, distro: &str, session_only: bool, observe_g
         // Compatibility provenance is an import fact, not a running-state index.
         let receipt_path = Path::new(field(registration, "disk")?).join("wsx-import.json");
         let declared = if receipt_path.try_exists().map_err(|e| e.to_string())? {
-            read_json(&receipt_path)?["release_manifest"].get("desktop_compatibility").is_some()
+            read_json(&receipt_path)?["release_manifest"]
+                .get("desktop_compatibility")
+                .is_some()
         } else {
             false
         };
@@ -301,7 +410,9 @@ fn snapshot(root: &Path, dir: &Path, distro: &str, session_only: bool, observe_g
             dir,
             declared || selected.is_some_and(|n| n["guest_protocol"] == true),
             session_only,
-            selected.and_then(|n| n["guest_protocol_major"].as_u64()).unwrap_or(1),
+            selected
+                .and_then(|n| n["guest_protocol_major"].as_u64())
+                .unwrap_or(1),
         )
     } else {
         json!({"state":"not_queried"})
@@ -324,15 +435,24 @@ fn snapshot(root: &Path, dir: &Path, distro: &str, session_only: bool, observe_g
 fn terminate_registration(name: &str, guid: &str, dir: &Path) -> Result<Value, String> {
     let running = crate::platform::registrations(true)?;
     let rows = crate::platform::registration::list()?;
-    if !rows.iter().any(|row| row.name.eq_ignore_ascii_case(name) && same_registration_guid(&row.guid, guid)) {
+    if !rows
+        .iter()
+        .any(|row| row.name.eq_ignore_ascii_case(name) && same_registration_guid(&row.guid, guid))
+    {
         return Err("The WSL registration changed before termination; refresh the list".into());
     }
     if running.iter().any(|row| row.eq_ignore_ascii_case(name)) {
         let mut command = std::process::Command::new(system("wsl.exe")?);
         command.args(["--terminate", name]);
         captured(command, dir, "wsl-terminate", None, 60)?;
-        if crate::platform::registrations(true)?.iter().any(|row| row.eq_ignore_ascii_case(name)) {
-            return Err(format!("The distribution is still running. Inspect {}", dir.display()));
+        if crate::platform::registrations(true)?
+            .iter()
+            .any(|row| row.eq_ignore_ascii_case(name))
+        {
+            return Err(format!(
+                "The distribution is still running. Inspect {}",
+                dir.display()
+            ));
         }
     }
     Ok(json!({"distro_name":name,"diagnostics":dir}))
@@ -342,7 +462,11 @@ pub(crate) fn execute(distro: &str, command: DesktopCommand) -> Result<Value, St
     execute_bound(distro, command, None)
 }
 
-pub(crate) fn execute_bound(distro: &str, command: DesktopCommand, expected_guid: Option<&str>) -> Result<Value, String> {
+pub(crate) fn execute_bound(
+    distro: &str,
+    command: DesktopCommand,
+    expected_guid: Option<&str>,
+) -> Result<Value, String> {
     let root = crate::store::data_root()?;
     let dir = query_directory(&root)?;
     if command == DesktopCommand::Status {
@@ -357,11 +481,15 @@ pub(crate) fn execute_bound(distro: &str, command: DesktopCommand, expected_guid
                     fs::create_dir_all(&parent).map_err(|e| e.to_string())?;
                     crate::candidate::reject_reparse(&parent)?;
                     let target = parent.join(dir.file_name().ok_or("Missing query name")?);
-                    if target.try_exists().map_err(|e| e.to_string())? { return Err("Temporary query already exists".into()); }
+                    if target.try_exists().map_err(|e| e.to_string())? {
+                        return Err("Temporary query already exists".into());
+                    }
                     crate::candidate::move_no_replace(&dir, &target)?;
                     Ok(target)
                 })();
-                if let Ok(target) = moved { snapshot["diagnostics"] = json!(target); }
+                if let Ok(target) = moved {
+                    snapshot["diagnostics"] = json!(target);
+                }
             }
         }
         return result;
@@ -369,20 +497,39 @@ pub(crate) fn execute_bound(distro: &str, command: DesktopCommand, expected_guid
     // Find the lock identity without performing a full Guest/Host discovery
     // twice. The authoritative snapshot is still taken after acquiring it.
     let registrations = crate::platform::registration::list()?;
-    let registration = registrations.iter().find(|item| item.name.eq_ignore_ascii_case(distro)).ok_or("WSL distribution no longer registered")?;
-    let registration_id = registration.guid.trim_matches(['{', '}']).to_ascii_lowercase();
+    let registration = registrations
+        .iter()
+        .find(|item| item.name.eq_ignore_ascii_case(distro))
+        .ok_or("WSL distribution no longer registered")?;
+    let registration_id = registration
+        .guid
+        .trim_matches(['{', '}'])
+        .to_ascii_lowercase();
     if expected_guid.is_some_and(|guid| !same_registration_guid(guid, &registration_id)) {
         return Err("The WSL registration changed; refresh the list".into());
     }
     let _lock = crate::platform::desktop_lock::Lock::acquire(&registration_id)?;
     let terminate = command == DesktopCommand::Terminate;
-    let current = snapshot(&root, &dir, distro, command == DesktopCommand::Launch, !terminate)?;
-    if !field(&current["distribution"], "registration_guid")?.trim_matches(['{', '}']).eq_ignore_ascii_case(&registration_id) {
+    let current = snapshot(
+        &root,
+        &dir,
+        distro,
+        command == DesktopCommand::Launch,
+        !terminate,
+    )?;
+    if !field(&current["distribution"], "registration_guid")?
+        .trim_matches(['{', '}'])
+        .eq_ignore_ascii_case(&registration_id)
+    {
         return Err("WSL registration changed during desktop command".into());
     }
     if command == DesktopCommand::Compatibility {
         let store = crate::store::Store::open(&root)?;
-        let item = owned_registration(&store.read()?, field(&current["distribution"], "name")?, field(&current["distribution"], "disk")?)?;
+        let item = owned_registration(
+            &store.read()?,
+            field(&current["distribution"], "name")?,
+            field(&current["distribution"], "disk")?,
+        )?;
         drop(store);
         let plan = import_compatibility(&item, &registration_id)?;
         let runtime = crate::compatibility::inspect_runtime_path(&root, &plan)?;
@@ -390,12 +537,28 @@ pub(crate) fn execute_bound(distro: &str, command: DesktopCommand, expected_guid
         let guest = if current["distribution"]["running"] == true {
             let request = json!({"action":"compatibility","distribution":item.distribution,"compatibility":plan});
             let mut c = wsl(&item.registration)?;
-            c.args(["/usr/bin/python3", "-I", "-c", include_str!("../guest/desktop-control.py")]);
-            let text = captured(c, &dir, "guest-compatibility", Some(&serde_json::to_vec(&request).map_err(|e|e.to_string())?), 60)?;
-            serde_json::from_str::<Value>(&text).map_err(|e| format!("Invalid Guest compatibility reply: {e}"))?
-        } else { json!({"skipped":"Distro is stopped; no Guest was started"}) };
-        return Ok(json!({"distro_name":item.registration,"compatibility":plan,"runtime":runtime,
-            "runtime_verified":true,"guest":guest,"desktop_acceptance":false,"diagnostics":dir}));
+            c.args([
+                "/usr/bin/python3",
+                "-I",
+                "-c",
+                include_str!("../guest/desktop-control.py"),
+            ]);
+            let text = captured(
+                c,
+                &dir,
+                "guest-compatibility",
+                Some(&serde_json::to_vec(&request).map_err(|e| e.to_string())?),
+                60,
+            )?;
+            serde_json::from_str::<Value>(&text)
+                .map_err(|e| format!("Invalid Guest compatibility reply: {e}"))?
+        } else {
+            json!({"skipped":"Distro is stopped; no Guest was started"})
+        };
+        return Ok(
+            json!({"distro_name":item.registration,"compatibility":plan,"runtime":runtime,
+            "runtime_verified":true,"guest":guest,"desktop_acceptance":false,"diagnostics":dir}),
+        );
     }
     let hosts = current["native_hosts"]
         .as_array()
@@ -417,10 +580,17 @@ pub(crate) fn execute_bound(distro: &str, command: DesktopCommand, expected_guid
         }
     }
     if command == DesktopCommand::Fit {
-        let host = hosts.first().ok_or("No live Native Host for this distro; start its desktop first")?;
-        if host["registration_binding"] != "matched" || current["distribution"]["running"] != true
-            || (current["guest"]["session"]["properties"]["ActiveState"] != "active" && current["guest"]["session"]["state"] != "running") {
-            return Err("Display fitting requires the bound live Guest session and Native Host".into());
+        let host = hosts
+            .first()
+            .ok_or("No live Native Host for this distro; start its desktop first")?;
+        if host["registration_binding"] != "matched"
+            || current["distribution"]["running"] != true
+            || (current["guest"]["session"]["properties"]["ActiveState"] != "active"
+                && current["guest"]["session"]["state"] != "running")
+        {
+            return Err(
+                "Display fitting requires the bound live Guest session and Native Host".into(),
+            );
         }
         return super::display::fit(field(&current["distribution"], "name")?, host, &dir);
     }
@@ -454,8 +624,13 @@ pub(crate) fn execute_bound(distro: &str, command: DesktopCommand, expected_guid
         if terminate {
             let instance = field(host, "instance")?;
             let log = log_tail(Path::new(field(host, "diagnostic_log")?));
-            if result["native_exited"] != true || super::super::observed_lifecycle(&log, instance, false) != "native_retired" {
-                return Err(format!("Native retirement could not be confirmed. Inspect {}", dir.display()));
+            if result["native_exited"] != true
+                || super::super::observed_lifecycle(&log, instance, false) != "native_retired"
+            {
+                return Err(format!(
+                    "Native retirement could not be confirmed. Inspect {}",
+                    dir.display()
+                ));
             }
             return terminate_registration(&registration.name, &registration_id, &dir);
         }
@@ -466,17 +641,30 @@ pub(crate) fn execute_bound(distro: &str, command: DesktopCommand, expected_guid
     }
     if command == DesktopCommand::Launch {
         if let Some(host) = hosts.first() {
-            if host["registration_binding"] != "matched" || current["distribution"]["running"] != true {
+            if host["registration_binding"] != "matched"
+                || current["distribution"]["running"] != true
+            {
                 return Err("View attach requires the same live WSL registration".into());
             }
-            if host["stop_event"] == "requested" || current["guest"]["session"]["state"] != "running" {
-                return Err("Cannot attach while the desktop is stopping or its session is unconfirmed".into());
+            if host["stop_event"] == "requested"
+                || current["guest"]["session"]["state"] != "running"
+            {
+                return Err(
+                    "Cannot attach while the desktop is stopping or its session is unconfirmed"
+                        .into(),
+                );
             }
-            let pid = host["pid"].as_u64().and_then(|v|u32::try_from(v).ok()).ok_or("Invalid Native PID")?;
-            let window = crate::platform::display::Window::open(pid, field(host,"creation_filetime")?)?;
+            let pid = host["pid"]
+                .as_u64()
+                .and_then(|v| u32::try_from(v).ok())
+                .ok_or("Invalid Native PID")?;
+            let window =
+                crate::platform::display::Window::open(pid, field(host, "creation_filetime")?)?;
             window.attach_view()?;
-            return Ok(json!({"distro_name":distro,"view_attached":true,"native":host,
-                "new_host_created":false,"guest_session_restarted":false,"diagnostics":dir}));
+            return Ok(
+                json!({"distro_name":distro,"view_attached":true,"native":host,
+                "new_host_created":false,"guest_session_restarted":false,"diagnostics":dir}),
+            );
         }
     }
     if !hosts.is_empty() {
@@ -502,35 +690,66 @@ pub(crate) fn execute_bound(distro: &str, command: DesktopCommand, expected_guid
         // An explicit runtime preference retains precedence. Each candidate is
         // pinned to the release contract and checked without creating a device.
         // Startup repeats all admission checks under its machine gate.
-        if selected.join("verified-files.json").try_exists().map_err(|e| e.to_string())?
-            && !root.join("config").join("graphics-runtime.json").try_exists().map_err(|e| e.to_string())?
+        if selected
+            .join("verified-files.json")
+            .try_exists()
+            .map_err(|e| e.to_string())?
+            && !root
+                .join("config")
+                .join("graphics-runtime.json")
+                .try_exists()
+                .map_err(|e| e.to_string())?
         {
             ensure_initialized(&item.registration, &dir, &plan)?;
             for receipt in crate::compatibility::automatic_host_updates(&plan) {
-                let Some(candidate) = crate::compatibility::ensure_packaged_update(&root, &plan, &receipt)? else { continue; };
-                match start_with_registration(&item.id, &candidate, false, true, Some(&registration_id)) {
-                    Ok(check) if check["device_created"] == false && check["modules_unloaded"] == false => {
+                let Some(candidate) =
+                    crate::compatibility::ensure_packaged_update(&root, &plan, &receipt)?
+                else {
+                    continue;
+                };
+                match start_with_registration(
+                    &item.id,
+                    &candidate,
+                    false,
+                    true,
+                    Some(&registration_id),
+                ) {
+                    Ok(check)
+                        if check["device_created"] == false
+                            && check["modules_unloaded"] == false =>
+                    {
                         selected = candidate;
                         break;
                     }
-                    Ok(_) => return Err("Automatic module preflight returned an unexpected result".into()),
+                    Ok(_) => {
+                        return Err(
+                            "Automatic module preflight returned an unexpected result".into()
+                        )
+                    }
                     Err(error) if module_candidate_incompatible(&error) => continue,
-                    Err(error) => return Err(format!("Automatic component preflight failed: {error}")),
+                    Err(error) => {
+                        return Err(format!("Automatic component preflight failed: {error}"))
+                    }
                 }
             }
         }
         Some(selected)
-    } else { None };
+    } else {
+        None
+    };
     if current["other_native_host_count"].as_u64().unwrap_or(0) != 0 {
-        let runtime=match &command {
-            DesktopCommand::Start{runtime,..} => runtime.clone(),
+        let runtime = match &command {
+            DesktopCommand::Start { runtime, .. } => runtime.clone(),
             _ => match &packaged_runtime {
                 Some(runtime) => runtime.clone(),
                 None => crate::compatibility::runtime_path(&root, &plan)?,
             },
         };
-        crate::compatibility::verify_runtime(&runtime,&plan)?;
-        if crate::graphics::verify_reference(&runtime,"6.18.54.1-microsoft-standard-WSL2")?["pci_owner_configuration_abi"] != 2 {
+        crate::compatibility::verify_runtime(&runtime, &plan)?;
+        if crate::graphics::verify_reference(&runtime, "6.18.54.1-microsoft-standard-WSL2")?
+            ["pci_owner_configuration_abi"]
+            != 2
+        {
             return Err("Concurrent desktops require PCI Owner configuration ABI 2".into());
         }
     }
@@ -571,11 +790,19 @@ pub(crate) fn execute_bound(distro: &str, command: DesktopCommand, expected_guid
 /// Only a known module identity/CRC rejection may select another candidate.
 /// Any other failure retains its diagnostics and stops admission.
 fn module_candidate_incompatible(error: &str) -> bool {
-    let Some((_, path)) = error.rsplit_once("diagnostics: ") else { return false; };
+    let Some((_, path)) = error.rsplit_once("diagnostics: ") else {
+        return false;
+    };
     let path = std::path::Path::new(path.trim());
-    let Ok(meta) = std::fs::metadata(path) else { return false; };
-    if !meta.is_file() || meta.len() > 1024 * 1024 { return false; }
-    let Ok(text) = std::fs::read_to_string(path) else { return false; };
+    let Ok(meta) = std::fs::metadata(path) else {
+        return false;
+    };
+    if !meta.is_file() || meta.len() > 1024 * 1024 {
+        return false;
+    }
+    let Ok(text) = std::fs::read_to_string(path) else {
+        return false;
+    };
     text.contains("Loaded module differs from the pinned reference:")
         || text.contains("Kernel symbol CRC admission failed")
 }
@@ -587,7 +814,10 @@ pub(super) fn verify_import_binding(
     import_compatibility(item, registration_id).map(|_| ())
 }
 
-pub(super) fn import_compatibility(item: &crate::store::Instance, guid: &str) -> Result<Value, String> {
+pub(super) fn import_compatibility(
+    item: &crate::store::Instance,
+    guid: &str,
+) -> Result<Value, String> {
     super::super::validate_owned(item)?;
     if item.owner_receipt.starts_with("candidate-test:") {
         return Ok(crate::compatibility::legacy_candidate_plan());
@@ -596,26 +826,42 @@ pub(super) fn import_compatibility(item: &crate::store::Instance, guid: &str) ->
     crate::compatibility::import_plan(item, &receipt, guid)
 }
 
-pub(crate) fn initialize_owned(distro: &str, expected_registration: Option<&str>) -> Result<(), String> {
+pub(crate) fn initialize_owned(
+    distro: &str,
+    expected_registration: Option<&str>,
+) -> Result<(), String> {
     let find = || -> Result<crate::platform::registration::Registration, String> {
-        crate::platform::registration::list()?.into_iter()
+        crate::platform::registration::list()?
+            .into_iter()
             .find(|r| r.name.eq_ignore_ascii_case(distro))
             .ok_or_else(|| format!("WSL distro is not installed: {distro}"))
     };
     let registration = find()?;
-    if registration.version != 2 || expected_registration.is_some_and(|id| !id.eq_ignore_ascii_case(&registration.guid)) {
-        return Err("WSL registration changed after import or is not WSL 2; first launch refused".into());
+    if registration.version != 2
+        || expected_registration.is_some_and(|id| !id.eq_ignore_ascii_case(&registration.guid))
+    {
+        return Err(
+            "WSL registration changed after import or is not WSL 2; first launch refused".into(),
+        );
     }
-    let _lock = crate::platform::desktop_lock::Lock::acquire(registration.guid.trim_matches(['{', '}']))?;
+    let _lock =
+        crate::platform::desktop_lock::Lock::acquire(registration.guid.trim_matches(['{', '}']))?;
     let root = crate::store::data_root()?;
     crate::candidate::reject_reparse(&root)?;
     let store = crate::store::Store::open(&root)?;
     let item = crate::desktop::distro::owned_installation(
-        &store.read()?, &registration.name, &registration.disk.to_string_lossy())?;
+        &store.read()?,
+        &registration.name,
+        &registration.disk.to_string_lossy(),
+    )?;
     if item.owner_receipt.starts_with("candidate-test:") {
         crate::desktop::validate_owned(&item)?;
     } else {
-        crate::first_run::verify_receipt(&item, &read_json(&item.disk_directory.join("wsx-import.json"))?, &registration.guid)?;
+        crate::first_run::verify_receipt(
+            &item,
+            &read_json(&item.disk_directory.join("wsx-import.json"))?,
+            &registration.guid,
+        )?;
     }
     drop(store);
     let dir = query_directory(&root)?;
@@ -627,13 +873,17 @@ pub(crate) fn initialize_owned(distro: &str, expected_registration: Option<&str>
     ensure_initialized(&registration.name, &dir, &plan)?;
     let current = find()?;
     if current.guid != registration.guid || current.disk != registration.disk {
-        return Err("WSL registration changed during initialization; inspect retained diagnostics".into());
+        return Err(
+            "WSL registration changed during initialization; inspect retained diagnostics".into(),
+        );
     }
     Ok(())
 }
 
 fn account(distro: &str, dir: &Path, protocol: bool) -> Result<Value, String> {
-    if protocol { return super::protocol_call(distro, dir, "account.status", json!({})); }
+    if protocol {
+        return super::protocol_call(distro, dir, "account.status", json!({}));
+    }
     let mut c = wsl(distro)?;
     c.args([
         "/usr/bin/python3",
@@ -687,8 +937,13 @@ fn ensure_initialized(distro: &str, dir: &Path, plan: &Value) -> Result<(), Stri
         let implementation = guest_adapter_implementation(distro, dir, plan)?;
         let implementation = implementation.as_str();
         let exe = std::env::current_exe().map_err(|e| format!("Locate product executable: {e}"))?;
-        let bundle = exe.parent().ok_or("Product executable has no directory")?.join("guest-adapters").join(implementation);
-        let (manifest, files) = crate::guest_adapter::load_admitted_bundle(&bundle, implementation)?;
+        let bundle = exe
+            .parent()
+            .ok_or("Product executable has no directory")?
+            .join("guest-adapters")
+            .join(implementation);
+        let (manifest, files) =
+            crate::guest_adapter::load_admitted_bundle(&bundle, implementation)?;
         let pin = super::stage_guest_adapter_v2(distro, dir, implementation, &manifest, &files)?;
         if files.contains_key("wsx-guest") {
             let entry = format!("/var/lib/wsx/guest-adapters/{pin}/wsx-guest");
@@ -737,8 +992,15 @@ fn validate_account(state: &Value) -> Result<(), String> {
 mod tests {
     #[test]
     fn automatic_candidate_only_retries_proven_module_incompatibility() {
-        let path = std::env::temp_dir().join(format!("wsx-module-rejection-{}.stderr", std::process::id()));
-        std::fs::write(&path, "RuntimeError: Loaded module differs from the pinned reference: drm_kms_helper").unwrap();
+        let path = std::env::temp_dir().join(format!(
+            "wsx-module-rejection-{}.stderr",
+            std::process::id()
+        ));
+        std::fs::write(
+            &path,
+            "RuntimeError: Loaded module differs from the pinned reference: drm_kms_helper",
+        )
+        .unwrap();
         let error = format!("guest-control failed; diagnostics: {}", path.display());
         assert!(super::module_candidate_incompatible(&error));
         std::fs::write(&path, "RuntimeError: Kernel symbol CRC admission failed").unwrap();
@@ -751,8 +1013,14 @@ mod tests {
     use super::*;
     #[test]
     fn peer_registration_guid_accepts_registry_braces_and_rejects_another_identity() {
-        assert!(same_registration_guid("{1E9994C0-84E8-41F3-88DD-417E86005330}", "1e9994c0-84e8-41f3-88dd-417e86005330"));
-        assert!(!same_registration_guid("{1E9994C0-84E8-41F3-88DD-417E86005330}", "2e9994c0-84e8-41f3-88dd-417e86005330"));
+        assert!(same_registration_guid(
+            "{1E9994C0-84E8-41F3-88DD-417E86005330}",
+            "1e9994c0-84e8-41f3-88dd-417e86005330"
+        ));
+        assert!(!same_registration_guid(
+            "{1E9994C0-84E8-41F3-88DD-417E86005330}",
+            "2e9994c0-84e8-41f3-88dd-417e86005330"
+        ));
         assert!(!same_registration_guid("{}", ""));
     }
     #[test]
@@ -803,8 +1071,13 @@ mod tests {
         let mut cachyos_receipt = receipt.clone();
         cachyos_receipt["distro_name"] = json!(cachyos.registration);
         cachyos_receipt["tag"] = json!(cachyos.registration);
-        cachyos_receipt["archive_sha256"] = json!("9db257a2353f6ac484808fca3ed4cc12cbf4df5b55239536f55147cb0e080d1f");
-        fs::write(disk.join("wsx-import.json"), serde_json::to_vec(&cachyos_receipt).unwrap()).unwrap();
+        cachyos_receipt["archive_sha256"] =
+            json!("9db257a2353f6ac484808fca3ed4cc12cbf4df5b55239536f55147cb0e080d1f");
+        fs::write(
+            disk.join("wsx-import.json"),
+            serde_json::to_vec(&cachyos_receipt).unwrap(),
+        )
+        .unwrap();
         assert!(verify_import_binding(&cachyos, "11111111-1111-1111-1111-111111111111").is_ok());
         assert!(verify_import_binding(&item, "11111111-1111-1111-1111-111111111111").is_err());
         cachyos.image_version = "2026.11.4-r2".into();

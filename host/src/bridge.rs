@@ -98,28 +98,33 @@ unsafe extern "C" fn inventory(buffer: *mut u8, capacity: u32, required: *mut u3
         write_inventory(wsx_core::inventory(), buffer, capacity, required)
     })
 }
-unsafe fn write_inventory(result: Result<String, String>, buffer: *mut u8, capacity: u32, required: *mut u32) -> Result<(), i32> {
-        let text = match result {
-            Ok(text) => text,
-            Err(error) => {
-                eprintln!("Inventory failed: {error}");
-                let bytes = error.as_bytes();
-                *required = u32::try_from(bytes.len()).unwrap_or(u32::MAX);
-                if !buffer.is_null() && capacity >= *required {
-                    std::ptr::copy_nonoverlapping(bytes.as_ptr(), buffer, bytes.len());
-                }
-                return Err(-11);
+unsafe fn write_inventory(
+    result: Result<String, String>,
+    buffer: *mut u8,
+    capacity: u32,
+    required: *mut u32,
+) -> Result<(), i32> {
+    let text = match result {
+        Ok(text) => text,
+        Err(error) => {
+            eprintln!("Inventory failed: {error}");
+            let bytes = error.as_bytes();
+            *required = u32::try_from(bytes.len()).unwrap_or(u32::MAX);
+            if !buffer.is_null() && capacity >= *required {
+                std::ptr::copy_nonoverlapping(bytes.as_ptr(), buffer, bytes.len());
             }
-        };
-        *required = text.len() as u32;
-        if capacity < *required {
-            return Err(-8);
+            return Err(-11);
         }
-        if buffer.is_null() {
-            return Err(-1);
-        }
-        std::ptr::copy_nonoverlapping(text.as_ptr(), buffer, text.len());
-        Ok(())
+    };
+    *required = text.len() as u32;
+    if capacity < *required {
+        return Err(-8);
+    }
+    if buffer.is_null() {
+        return Err(-1);
+    }
+    std::ptr::copy_nonoverlapping(text.as_ptr(), buffer, text.len());
+    Ok(())
 }
 pub fn table() -> HostV2 {
     HostV2 {
@@ -135,16 +140,44 @@ pub fn table() -> HostV2 {
         inventory: Some(inventory),
     }
 }
-unsafe extern "C" fn launch(name: *const u8, name_len: u32, guid: *const u8, guid_len: u32, mode: u32, error: *mut u8, capacity: u32, written: *mut u32) -> i32 {
+unsafe extern "C" fn launch(
+    name: *const u8,
+    name_len: u32,
+    guid: *const u8,
+    guid_len: u32,
+    mode: u32,
+    error: *mut u8,
+    capacity: u32,
+    written: *mut u32,
+) -> i32 {
     std::panic::catch_unwind(|| {
-        if written.is_null() || error.is_null() || capacity < 1024 || name.is_null() || guid.is_null() || name_len == 0 || name_len > 1024 || guid_len == 0 || guid_len > 64 { return -1; }
+        if written.is_null()
+            || error.is_null()
+            || capacity < 1024
+            || name.is_null()
+            || guid.is_null()
+            || name_len == 0
+            || name_len > 1024
+            || guid_len == 0
+            || guid_len > 64
+        {
+            return -1;
+        }
         *written = 0;
-        let name = match std::str::from_utf8(std::slice::from_raw_parts(name, name_len as usize)) { Ok(s) if !s.contains('\0') => s, _ => return -1 };
-        let guid = match std::str::from_utf8(std::slice::from_raw_parts(guid, guid_len as usize)) { Ok(s) if !s.contains('\0') => s, _ => return -1 };
+        let name = match std::str::from_utf8(std::slice::from_raw_parts(name, name_len as usize)) {
+            Ok(s) if !s.contains('\0') => s,
+            _ => return -1,
+        };
+        let guid = match std::str::from_utf8(std::slice::from_raw_parts(guid, guid_len as usize)) {
+            Ok(s) if !s.contains('\0') => s,
+            _ => return -1,
+        };
         let result = match mode {
             wsx_abi::DISTRIBUTION_DESKTOP => wsx_core::launch_distribution(name, guid, true),
             wsx_abi::DISTRIBUTION_TERMINAL => wsx_core::launch_distribution(name, guid, false),
-            wsx_abi::DISTRIBUTION_TERMINATE => wsx_core::desktop::distro::terminate(name, Some(guid)),
+            wsx_abi::DISTRIBUTION_TERMINATE => {
+                wsx_core::desktop::distro::terminate(name, Some(guid))
+            }
             _ => return -1,
         };
         match result {
@@ -152,59 +185,126 @@ unsafe extern "C" fn launch(name: *const u8, name_len: u32, guid: *const u8, gui
             Err(message) => {
                 let bytes = message.as_bytes();
                 let mut len = bytes.len().min(capacity as usize);
-                while !message.is_char_boundary(len) { len -= 1; }
+                while !message.is_char_boundary(len) {
+                    len -= 1;
+                }
                 std::ptr::copy_nonoverlapping(bytes.as_ptr(), error, len);
                 *written = len as u32;
                 -13
             }
         }
-    }).unwrap_or(-9)
+    })
+    .unwrap_or(-9)
 }
 pub fn launch_table() -> wsx_abi::LaunchV1 {
-    wsx_abi::LaunchV1 { size: std::mem::size_of::<wsx_abi::LaunchV1>() as u32, version: 1, reserved: [0; 2], launch: Some(launch) }
+    wsx_abi::LaunchV1 {
+        size: std::mem::size_of::<wsx_abi::LaunchV1>() as u32,
+        version: 1,
+        reserved: [0; 2],
+        launch: Some(launch),
+    }
 }
 // A fixed, sufficiently large caller buffer is required before any import starts.
-unsafe fn install_output(result: Result<serde_json::Value, String>, output: *mut u8, capacity: u32, written: *mut u32) -> i32 {
-    let (text, code) = match result { Ok(v) => (v.to_string(), 0), Err(e) => (e, -13) };
+unsafe fn install_output(
+    result: Result<serde_json::Value, String>,
+    output: *mut u8,
+    capacity: u32,
+    written: *mut u32,
+) -> i32 {
+    let (text, code) = match result {
+        Ok(v) => (v.to_string(), 0),
+        Err(e) => (e, -13),
+    };
     let mut len = text.len().min(capacity as usize);
-    while !text.is_char_boundary(len) { len -= 1; }
+    while !text.is_char_boundary(len) {
+        len -= 1;
+    }
     std::ptr::copy_nonoverlapping(text.as_ptr(), output, len);
     *written = len as u32;
-    if len < text.len() { -8 } else { code }
+    if len < text.len() {
+        -8
+    } else {
+        code
+    }
 }
 unsafe extern "C" fn online(output: *mut u8, capacity: u32, written: *mut u32) -> i32 {
     std::panic::catch_unwind(|| {
-        if output.is_null() || written.is_null() || capacity < 1024 * 1024 { return -1; }
+        if output.is_null() || written.is_null() || capacity < 1024 * 1024 {
+            return -1;
+        }
         *written = 0;
         install_output(wsx_core::release::online(), output, capacity, written)
-    }).unwrap_or(-9)
+    })
+    .unwrap_or(-9)
 }
-unsafe extern "C" fn install(input: *const u8, len: u32, output: *mut u8, capacity: u32, written: *mut u32) -> i32 {
+unsafe extern "C" fn install(
+    input: *const u8,
+    len: u32,
+    output: *mut u8,
+    capacity: u32,
+    written: *mut u32,
+) -> i32 {
     std::panic::catch_unwind(|| {
-        if input.is_null() || len == 0 || len > 256 || output.is_null() || written.is_null() || capacity < 1024 * 1024 { return -1; }
+        if input.is_null()
+            || len == 0
+            || len > 256
+            || output.is_null()
+            || written.is_null()
+            || capacity < 1024 * 1024
+        {
+            return -1;
+        }
         *written = 0;
-        let input = match std::str::from_utf8(std::slice::from_raw_parts(input, len as usize)) { Ok(v) => v, Err(_) => return -1 };
-        let _progress = match wsx_core::install_progress::begin() { Ok(lease) => lease, Err(_) => return -7 };
+        let input = match std::str::from_utf8(std::slice::from_raw_parts(input, len as usize)) {
+            Ok(v) => v,
+            Err(_) => return -1,
+        };
+        let _progress = match wsx_core::install_progress::begin() {
+            Ok(lease) => lease,
+            Err(_) => return -7,
+        };
         let result = wsx_core::release::validate_request(input, wsx_core::release::Channel::Stable)
-            .and_then(|request| if request.version.is_some() { Ok(()) } else { Err("An exact stable release is required".into()) })
+            .and_then(|request| {
+                if request.version.is_some() {
+                    Ok(())
+                } else {
+                    Err("An exact stable release is required".into())
+                }
+            })
             .and_then(|_| wsx_core::install::run(input, wsx_core::release::Channel::Stable, true));
         install_output(result, output, capacity, written)
-    }).unwrap_or(-9)
+    })
+    .unwrap_or(-9)
 }
 pub fn install_table() -> wsx_abi::InstallV1 {
-    wsx_abi::InstallV1 { size: std::mem::size_of::<wsx_abi::InstallV1>() as u32, version: 1, reserved: [0; 2], online: Some(online), install: Some(install) }
+    wsx_abi::InstallV1 {
+        size: std::mem::size_of::<wsx_abi::InstallV1>() as u32,
+        version: 1,
+        reserved: [0; 2],
+        online: Some(online),
+        install: Some(install),
+    }
 }
 unsafe extern "C" fn install_progress(output: *mut u8, capacity: u32, written: *mut u32) -> i32 {
     std::panic::catch_unwind(|| {
-        if output.is_null() || written.is_null() || capacity < 4096 { return -1; }
+        if output.is_null() || written.is_null() || capacity < 4096 {
+            return -1;
+        }
         *written = 0;
         let result = wsx_core::install_progress::snapshot()
-            .map_err(str::to_owned).and_then(|value| serde_json::to_value(value).map_err(|e| e.to_string()));
+            .map_err(str::to_owned)
+            .and_then(|value| serde_json::to_value(value).map_err(|e| e.to_string()));
         install_output(result, output, capacity, written)
-    }).unwrap_or(-9)
+    })
+    .unwrap_or(-9)
 }
 pub fn install_progress_table() -> wsx_abi::InstallProgressV1 {
-    wsx_abi::InstallProgressV1 { size: std::mem::size_of::<wsx_abi::InstallProgressV1>() as u32, version: 1, reserved: [0; 2], query: Some(install_progress) }
+    wsx_abi::InstallProgressV1 {
+        size: std::mem::size_of::<wsx_abi::InstallProgressV1>() as u32,
+        version: 1,
+        reserved: [0; 2],
+        query: Some(install_progress),
+    }
 }
 pub fn shutdown() -> Result<(), String> {
     tasks()
@@ -225,12 +325,20 @@ mod tests {
         let query = progress.query.unwrap();
         let mut required = 0;
         let mut short = [0u8; 1];
-        unsafe { assert_eq!(query(short.as_mut_ptr(), 1, &mut required), -1); }
+        unsafe {
+            assert_eq!(query(short.as_mut_ptr(), 1, &mut required), -1);
+        }
         let mut output = [0u8; 4096];
         let lease = wsx_core::install_progress::begin().unwrap();
         wsx_core::install_progress::report("downloading", "image.zst", 5, Some(10));
-        unsafe { assert_eq!(query(output.as_mut_ptr(), output.len() as u32, &mut required), 0); }
-        let value: serde_json::Value = serde_json::from_slice(&output[..required as usize]).unwrap();
+        unsafe {
+            assert_eq!(
+                query(output.as_mut_ptr(), output.len() as u32, &mut required),
+                0
+            );
+        }
+        let value: serde_json::Value =
+            serde_json::from_slice(&output[..required as usize]).unwrap();
         assert_eq!(value["phase"], "downloading");
         assert_eq!(value["completed"], 5);
         assert_eq!(value["total"], 10);
@@ -240,7 +348,14 @@ mod tests {
     fn inventory_error_is_returned_without_a_log_dependency() {
         let mut output = [0u8; 128];
         let mut required = 0;
-        let result = unsafe { write_inventory(Err("WSL unavailable".into()), output.as_mut_ptr(), output.len() as u32, &mut required) };
+        let result = unsafe {
+            write_inventory(
+                Err("WSL unavailable".into()),
+                output.as_mut_ptr(),
+                output.len() as u32,
+                &mut required,
+            )
+        };
         assert_eq!(result, Err(-11));
         assert_eq!(&output[..required as usize], b"WSL unavailable");
     }
@@ -301,9 +416,30 @@ mod tests {
         let mut written = 0;
         let tag = b"WSX-omarchy-4.0.6-r12";
         unsafe {
-            assert_eq!(online(output.as_mut_ptr(), output.len() as u32, &mut written), -1);
-            assert_eq!(install(tag.as_ptr(), tag.len() as u32, output.as_mut_ptr(), output.len() as u32, &mut written), -1);
-            assert_eq!(install(std::ptr::null(), 1, output.as_mut_ptr(), output.len() as u32, &mut written), -1);
+            assert_eq!(
+                online(output.as_mut_ptr(), output.len() as u32, &mut written),
+                -1
+            );
+            assert_eq!(
+                install(
+                    tag.as_ptr(),
+                    tag.len() as u32,
+                    output.as_mut_ptr(),
+                    output.len() as u32,
+                    &mut written
+                ),
+                -1
+            );
+            assert_eq!(
+                install(
+                    std::ptr::null(),
+                    1,
+                    output.as_mut_ptr(),
+                    output.len() as u32,
+                    &mut written
+                ),
+                -1
+            );
         }
     }
     #[test]
@@ -313,9 +449,45 @@ mod tests {
         let name = b"Ubuntu-24.04";
         let guid = b"invalid";
         unsafe {
-            assert_eq!(launch(name.as_ptr(), name.len() as u32, guid.as_ptr(), guid.len() as u32, 99, output.as_mut_ptr(), 1024, &mut written), -1);
-            assert_eq!(launch(name.as_ptr(), name.len() as u32, guid.as_ptr(), guid.len() as u32, 2, output.as_mut_ptr(), 1, &mut written), -1);
-            assert_eq!(launch(std::ptr::null(), 1, guid.as_ptr(), guid.len() as u32, 2, output.as_mut_ptr(), 1024, &mut written), -1);
+            assert_eq!(
+                launch(
+                    name.as_ptr(),
+                    name.len() as u32,
+                    guid.as_ptr(),
+                    guid.len() as u32,
+                    99,
+                    output.as_mut_ptr(),
+                    1024,
+                    &mut written
+                ),
+                -1
+            );
+            assert_eq!(
+                launch(
+                    name.as_ptr(),
+                    name.len() as u32,
+                    guid.as_ptr(),
+                    guid.len() as u32,
+                    2,
+                    output.as_mut_ptr(),
+                    1,
+                    &mut written
+                ),
+                -1
+            );
+            assert_eq!(
+                launch(
+                    std::ptr::null(),
+                    1,
+                    guid.as_ptr(),
+                    guid.len() as u32,
+                    2,
+                    output.as_mut_ptr(),
+                    1024,
+                    &mut written
+                ),
+                -1
+            );
         }
     }
 }

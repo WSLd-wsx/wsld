@@ -93,12 +93,24 @@ pub struct Registration {
 }
 pub fn default_name() -> Result<String, String> {
     let current_user = 0x80000001u32 as i32 as isize as Hkey;
-    let parent = open(current_user, "Software\\Microsoft\\Windows\\CurrentVersion\\Lxss")?
-        .ok_or("No default WSL distribution is configured")?;
+    let parent = open(
+        current_user,
+        "Software\\Microsoft\\Windows\\CurrentVersion\\Lxss",
+    )?
+    .ok_or("No default WSL distribution is configured")?;
     let id = string(&parent, "DefaultDistribution")?;
-    let matches: Vec<_> = list()?.into_iter().filter(|entry|
-        entry.guid.trim_matches(['{', '}']).eq_ignore_ascii_case(id.trim_matches(['{', '}']))).collect();
-    if matches.len() != 1 { return Err("Default WSL distribution is not uniquely registered".into()); }
+    let matches: Vec<_> = list()?
+        .into_iter()
+        .filter(|entry| {
+            entry
+                .guid
+                .trim_matches(['{', '}'])
+                .eq_ignore_ascii_case(id.trim_matches(['{', '}']))
+        })
+        .collect();
+    if matches.len() != 1 {
+        return Err("Default WSL distribution is not uniquely registered".into());
+    }
     Ok(matches.into_iter().next().unwrap().name)
 }
 pub fn list() -> Result<Vec<Registration>, String> {

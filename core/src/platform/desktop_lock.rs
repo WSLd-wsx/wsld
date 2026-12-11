@@ -24,22 +24,41 @@ impl Lock {
     fn named_machine_lock(name: &str, wait_ms: u32) -> Result<Self, String> {
         let name: Vec<u16> = name.encode_utf16().chain(Some(0)).collect();
         let raw = unsafe { CreateMutexW(std::ptr::null_mut(), 0, name.as_ptr()) };
-        if raw.is_null() { return Err(format!("Create machine graphics admission lock: {}", std::io::Error::last_os_error())); }
+        if raw.is_null() {
+            return Err(format!(
+                "Create machine graphics admission lock: {}",
+                std::io::Error::last_os_error()
+            ));
+        }
         let handle = unsafe { OwnedHandle::from_raw_handle(raw) };
         match unsafe { WaitForSingleObject(handle.as_raw_handle(), wait_ms) } {
-            0 | 0x80 => Ok(Self { handle, _thread: std::marker::PhantomData }),
+            0 | 0x80 => Ok(Self {
+                handle,
+                _thread: std::marker::PhantomData,
+            }),
             258 => Err("Machine graphics admission is busy; retry desktop startup".into()),
-            _ => Err(format!("Wait for machine graphics admission: {}", std::io::Error::last_os_error())),
+            _ => Err(format!(
+                "Wait for machine graphics admission: {}",
+                std::io::Error::last_os_error()
+            )),
         }
     }
 
-    pub fn bootstrap() -> Result<Self,String> {
-        let name:Vec<u16>="Local\\WSXGraphicsBootstrap-v2".encode_utf16().chain(Some(0)).collect();
-        let raw=unsafe{CreateMutexW(std::ptr::null_mut(),0,name.as_ptr())};
-        if raw.is_null(){return Err(std::io::Error::last_os_error().to_string());}
-        let handle=unsafe{OwnedHandle::from_raw_handle(raw)};
-        match unsafe{WaitForSingleObject(handle.as_raw_handle(),60000)} {
-            0|0x80 => Ok(Self{handle,_thread:std::marker::PhantomData}),
+    pub fn bootstrap() -> Result<Self, String> {
+        let name: Vec<u16> = "Local\\WSXGraphicsBootstrap-v2"
+            .encode_utf16()
+            .chain(Some(0))
+            .collect();
+        let raw = unsafe { CreateMutexW(std::ptr::null_mut(), 0, name.as_ptr()) };
+        if raw.is_null() {
+            return Err(std::io::Error::last_os_error().to_string());
+        }
+        let handle = unsafe { OwnedHandle::from_raw_handle(raw) };
+        match unsafe { WaitForSingleObject(handle.as_raw_handle(), 60000) } {
+            0 | 0x80 => Ok(Self {
+                handle,
+                _thread: std::marker::PhantomData,
+            }),
             258 => Err("Shared graphics bootstrap is busy; retry this distro startup".into()),
             _ => Err(std::io::Error::last_os_error().to_string()),
         }
@@ -88,7 +107,9 @@ mod tests {
     use super::*;
     #[test]
     fn machine_gate_process_helper() {
-        let Ok(name) = std::env::var("WSX_TEST_MACHINE_GATE") else { return; };
+        let Ok(name) = std::env::var("WSX_TEST_MACHINE_GATE") else {
+            return;
+        };
         let expected = std::env::var("WSX_TEST_MACHINE_GATE_EXPECT").unwrap();
         let acquired = Lock::named_machine_lock(&name, 0).is_ok();
         assert_eq!(acquired, expected == "available");
@@ -96,13 +117,21 @@ mod tests {
 
     #[test]
     fn machine_gate_excludes_other_process_and_releases() {
-        let name = format!("Global\\WSXGraphicsAdmissionProcessTest-{}", std::process::id());
+        let name = format!(
+            "Global\\WSXGraphicsAdmissionProcessTest-{}",
+            std::process::id()
+        );
         let run = |expected: &str| {
             std::process::Command::new(std::env::current_exe().unwrap())
-                .args(["--exact", "platform::desktop_lock::tests::machine_gate_process_helper"])
+                .args([
+                    "--exact",
+                    "platform::desktop_lock::tests::machine_gate_process_helper",
+                ])
                 .env("WSX_TEST_MACHINE_GATE", &name)
                 .env("WSX_TEST_MACHINE_GATE_EXPECT", expected)
-                .status().unwrap().success()
+                .status()
+                .unwrap()
+                .success()
         };
         let lock = Lock::named_machine_lock(&name, 0).unwrap();
         assert!(run("busy"));
@@ -115,9 +144,17 @@ mod tests {
         let name = format!("Global\\WSXGraphicsAdmissionTest-{}", std::process::id());
         let first = Lock::named_machine_lock(&name, 0).unwrap();
         let other = name.clone();
-        assert!(std::thread::spawn(move || Lock::named_machine_lock(&other, 0).is_err()).join().unwrap());
+        assert!(
+            std::thread::spawn(move || Lock::named_machine_lock(&other, 0).is_err())
+                .join()
+                .unwrap()
+        );
         drop(first);
-        assert!(std::thread::spawn(move || Lock::named_machine_lock(&name, 0).is_ok()).join().unwrap());
+        assert!(
+            std::thread::spawn(move || Lock::named_machine_lock(&name, 0).is_ok())
+                .join()
+                .unwrap()
+        );
     }
     #[test]
     fn excludes_other_threads_and_releases_with_owner() {
@@ -136,9 +173,12 @@ mod tests {
             .join()
             .unwrap());
         drop(first);
-        assert!(std::thread::spawn({ let id = id.clone(); move || Lock::acquire(&id).is_ok() })
-            .join()
-            .unwrap());
+        assert!(std::thread::spawn({
+            let id = id.clone();
+            move || Lock::acquire(&id).is_ok()
+        })
+        .join()
+        .unwrap());
         assert!(Lock::acquire("invalid").is_err());
         // The registry uses braces; normalize at the registration adapter boundary.
         let registry_guid = format!("{{{id}}}");

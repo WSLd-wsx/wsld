@@ -4,15 +4,24 @@ use serde_json::Value;
 #[cfg(windows)]
 fn hold_import_tar(path: &std::path::Path) -> Result<std::fs::File, String> {
     use std::os::windows::fs::OpenOptionsExt;
-    std::fs::OpenOptions::new().read(true).share_mode(1).open(path)
+    std::fs::OpenOptions::new()
+        .read(true)
+        .share_mode(1)
+        .open(path)
         .map_err(|e| format!("Open completed import tar; ownership retained: {e}"))
 }
 
 #[cfg(all(test, windows))]
 #[test]
 fn import_tar_guard_allows_read_but_prevents_cleanup() {
-    let path = std::env::temp_dir().join(format!("wsx-tar-guard-{}-{}", std::process::id(),
-        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+    let path = std::env::temp_dir().join(format!(
+        "wsx-tar-guard-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
     std::fs::write(&path, b"test").unwrap();
     let guard = hold_import_tar(&path).unwrap();
     assert_eq!(std::fs::read(&path).unwrap(), b"test");
@@ -33,7 +42,14 @@ pub(crate) fn release_image(
     cache: &std::path::Path,
     expected_manifest: &Value,
 ) -> Result<Value, String> {
-    import_image(tag, None, Some(channel), Some(cache), None, Some(expected_manifest))
+    import_image(
+        tag,
+        None,
+        Some(channel),
+        Some(cache),
+        None,
+        Some(expected_manifest),
+    )
 }
 
 #[cfg(windows)]
@@ -45,7 +61,10 @@ pub(crate) fn check_destination(name: &str) -> Result<(), String> {
 }
 
 #[cfg(windows)]
-fn discard_preparation(root: &std::path::Path, item: &crate::store::Instance) -> Result<(), String> {
+fn discard_preparation(
+    root: &std::path::Path,
+    item: &crate::store::Instance,
+) -> Result<(), String> {
     use std::{fs, io::ErrorKind};
     if !crate::cleanup::safe_id(&item.id)
         || item.owner_receipt != format!("release-pre-release:{}", item.id)
@@ -58,9 +77,15 @@ fn discard_preparation(root: &std::path::Path, item: &crate::store::Instance) ->
     match fs::remove_dir(&item.disk_directory) {
         Ok(()) => (),
         Err(error) if error.kind() == ErrorKind::NotFound => (),
-        Err(error) => return Err(format!("Cannot remove pre-import instance directory: {error}")),
+        Err(error) => {
+            return Err(format!(
+                "Cannot remove pre-import instance directory: {error}"
+            ))
+        }
     }
-    let tar = crate::candidate::temporary_root(root)?.join("import-tar").join(format!("{}.tar", item.id));
+    let tar = crate::candidate::temporary_root(root)?
+        .join("import-tar")
+        .join(format!("{}.tar", item.id));
     crate::candidate::reject_reparse(&tar)?;
     match fs::remove_file(&tar) {
         Ok(()) => Ok(()),
@@ -72,15 +97,26 @@ fn discard_preparation(root: &std::path::Path, item: &crate::store::Instance) ->
 #[cfg(all(test, windows))]
 #[test]
 fn pre_import_cleanup_refuses_a_populated_disk_directory() {
-    use std::{fs, time::{SystemTime, UNIX_EPOCH}};
+    use std::{
+        fs,
+        time::{SystemTime, UNIX_EPOCH},
+    };
     let local = std::env::temp_dir().join(format!(
-        "wsx-import-recovery-{}-{}", std::process::id(),
-        SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos(),
+        "wsx-import-recovery-{}-{}",
+        std::process::id(),
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos(),
     ));
     let root = local.join("WSX");
     let id = "install-123-456";
     let disk = root.join("instances").join(id);
-    let tar = local.join("Temp").join("WSX").join("import-tar").join(format!("{id}.tar"));
+    let tar = local
+        .join("Temp")
+        .join("WSX")
+        .join("import-tar")
+        .join(format!("{id}.tar"));
     fs::create_dir_all(&disk).unwrap();
     fs::create_dir_all(tar.parent().unwrap()).unwrap();
     fs::write(&tar, b"partial").unwrap();
@@ -105,7 +141,11 @@ fn pre_import_cleanup_refuses_a_populated_disk_directory() {
 }
 
 #[cfg(windows)]
-fn check_name(name: &str, root: &std::path::Path, store: &crate::store::Store) -> Result<(), String> {
+fn check_name(
+    name: &str,
+    root: &std::path::Path,
+    store: &crate::store::Store,
+) -> Result<(), String> {
     let registrations = crate::platform::registration::list()?;
     if registrations
         .iter()
@@ -119,12 +159,25 @@ fn check_name(name: &str, root: &std::path::Path, store: &crate::store::Store) -
     // gets a new directory and GUID; no old disk is deleted or reused.
     let mut index = store.read()?;
     let mut changed = false;
-    for item in index.instances.iter_mut().filter(|i| i.phase != "unregistered" && i.registration.eq_ignore_ascii_case(name)) {
+    for item in index
+        .instances
+        .iter_mut()
+        .filter(|i| i.phase != "unregistered" && i.registration.eq_ignore_ascii_case(name))
+    {
         if !matches!(item.phase.as_str(), "imported" | "preparing_import") {
             return Err(format!("An unfinished installation record owns {name}; inspect the previous operation before retrying"));
         }
-        let normalize = |p: &std::path::Path| p.to_string_lossy().trim_start_matches("\\\\?\\").trim_end_matches(['\\', '/']).replace('/', "\\").to_lowercase();
-        if registrations.iter().any(|r| normalize(&r.disk) == normalize(&item.disk_directory)) {
+        let normalize = |p: &std::path::Path| {
+            p.to_string_lossy()
+                .trim_start_matches("\\\\?\\")
+                .trim_end_matches(['\\', '/'])
+                .replace('/', "\\")
+                .to_lowercase()
+        };
+        if registrations
+            .iter()
+            .any(|r| normalize(&r.disk) == normalize(&item.disk_directory))
+        {
             return Err("Previous installation disk is still registered under another name; no replacement performed".into());
         }
         if item.phase == "preparing_import" {
@@ -143,16 +196,30 @@ fn check_name(name: &str, root: &std::path::Path, store: &crate::store::Store) -
 }
 
 /// Import an exact local Ubuntu build whose manifest the operator has pinned.
-pub fn local_ubuntu_image(tag: &str, directory: &std::path::Path, manifest_sha256: &str) -> Result<Value, String> {
+pub fn local_ubuntu_image(
+    tag: &str,
+    directory: &std::path::Path,
+    manifest_sha256: &str,
+) -> Result<Value, String> {
     let request = crate::catalog::Request::parse(tag)?;
-    if request.distribution != "WSX-ubuntu" || request.version.is_none()
+    if request.distribution != "WSX-ubuntu"
+        || request.version.is_none()
         || manifest_sha256.len() != 64
-        || !manifest_sha256.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        || !manifest_sha256
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
     {
         return Err("Expected an exact Ubuntu tag and lowercase manifest SHA-256".into());
     }
     let tag = crate::candidate::canonical_tag(tag)?;
-    import_image(&tag, None, None, Some(directory), Some(manifest_sha256), None)
+    import_image(
+        &tag,
+        None,
+        None,
+        Some(directory),
+        Some(manifest_sha256),
+        None,
+    )
 }
 
 fn import_image(
@@ -164,12 +231,19 @@ fn import_image(
     expected_manifest: Option<&Value>,
 ) -> Result<Value, String> {
     let request = crate::catalog::Request::parse(tag)?;
-    if (channel.is_none() && local_pin.is_none() && request.distribution != "WSX-omarchy") || request.version.is_none() {
+    if (channel.is_none() && local_pin.is_none() && request.distribution != "WSX-omarchy")
+        || request.version.is_none()
+    {
         return Err("An exact Omarchy candidate version is required".into());
     }
     #[cfg(not(windows))]
     {
-        let _ = (explicit_tar_limit, acquired_cache, local_pin, expected_manifest);
+        let _ = (
+            explicit_tar_limit,
+            acquired_cache,
+            local_pin,
+            expected_manifest,
+        );
         Err("Candidate import requires Windows WSL 2".into())
     }
     #[cfg(windows)]
@@ -198,11 +272,19 @@ fn import_image(
         }
         let store = crate::store::Store::open(&root)?;
         let cache = if local_pin.is_some() {
-            acquired_cache.ok_or("Missing local bundle directory")?.to_path_buf()
+            acquired_cache
+                .ok_or("Missing local bundle directory")?
+                .to_path_buf()
         } else if let Some(path) = acquired_cache {
-            let temporary = crate::candidate::temporary_root(&root)?.join("releases").join(tag);
+            let temporary = crate::candidate::temporary_root(&root)?
+                .join("releases")
+                .join(tag);
             let legacy = root.join("cache").join("releases").join(tag);
-            if path != temporary && path != legacy { return Err("Acquired cache path is outside the admitted release directories".into()); }
+            if path != temporary && path != legacy {
+                return Err(
+                    "Acquired cache path is outside the admitted release directories".into(),
+                );
+            }
             path.to_path_buf()
         } else {
             crate::candidate::release_cache(&root, tag)?
@@ -222,31 +304,46 @@ fn import_image(
             let path = cache.join("manifest.json");
             use std::io::Read;
             let mut raw = Vec::new();
-            fs::File::open(&path).and_then(|file| file.take(1024 * 1024 + 1).read_to_end(&mut raw))
+            fs::File::open(&path)
+                .and_then(|file| file.take(1024 * 1024 + 1).read_to_end(&mut raw))
                 .map_err(|e| format!("Read pinned manifest: {e}"))?;
             use sha2::{Digest, Sha256};
-            if raw.len() > 1024 * 1024 || format!("{:x}", Sha256::digest(&raw)) != pin
+            if raw.len() > 1024 * 1024
+                || format!("{:x}", Sha256::digest(&raw)) != pin
                 || serde_json::from_slice::<Value>(&raw).map_err(|e| e.to_string())? != manifest
                 || !crate::compatibility::local_ubuntu_manifest(&manifest)
             {
                 return Err("Local stock Ubuntu manifest differs from the pinned build".into());
             }
-            crate::install::admit_new_manifest(tag, crate::release::Channel::PreRelease, &manifest)?;
+            crate::install::admit_new_manifest(
+                tag,
+                crate::release::Channel::PreRelease,
+                &manifest,
+            )?;
         } else if let Some(policy) = channel {
             crate::install::admit_manifest(tag, policy, &manifest)?;
         }
         let owned = channel.is_some() || local_pin.is_some();
-        let label = if local_pin.is_some() { "local-ubuntu" } else {
+        let label = if local_pin.is_some() {
+            "local-ubuntu"
+        } else {
             channel.map(|p| p.label()).unwrap_or("legacy-candidate")
         };
-        if let Some(error) = local_pin.is_none().then(|| crate::cleanup::record_cache_use(&cache, tag).err()).flatten() {
+        if let Some(error) = local_pin
+            .is_none()
+            .then(|| crate::cleanup::record_cache_use(&cache, tag).err())
+            .flatten()
+        {
             eprintln!("Cache maintenance tracking unavailable: {error}");
         }
         let xz = manifest["archive_format"] == "tar.xz";
         let available = crate::candidate::available(&root)?;
         let max_tar_bytes = if xz {
-            let unpacked = manifest["unpacked_size"].as_u64().ok_or("Missing estimated unpacked size")?;
-            let minimum = unpacked.checked_add(1024 * 1024 * 1024)
+            let unpacked = manifest["unpacked_size"]
+                .as_u64()
+                .ok_or("Missing estimated unpacked size")?;
+            let minimum = unpacked
+                .checked_add(1024 * 1024 * 1024)
                 .ok_or("Import space requirement exceeds the supported limit")?;
             if available < minimum {
                 return Err(format!("Insufficient free space for streaming WSL import: {} bytes available, at least {minimum} bytes required", available));
@@ -254,11 +351,14 @@ fn import_image(
             0
         } else {
             let required = manifest["installation_space_required"]
-                .as_u64().ok_or("Missing installation space estimate")?;
+                .as_u64()
+                .ok_or("Missing installation space estimate")?;
             let budget = crate::install::tar_budget(available, required)?;
             let max_tar_bytes = explicit_tar_limit.unwrap_or(budget);
             if max_tar_bytes == 0 || max_tar_bytes > budget {
-                return Err("Explicit tar limit exceeds available workspace or the 64 GiB limit".into());
+                return Err(
+                    "Explicit tar limit exceeds available workspace or the 64 GiB limit".into(),
+                );
             }
             max_tar_bytes
         };
@@ -268,11 +368,7 @@ fn import_image(
             .as_nanos();
         let id = format!(
             "{}-{}-{nonce}",
-            if owned {
-                "install"
-            } else {
-                "candidate"
-            },
+            if owned { "install" } else { "candidate" },
             std::process::id()
         );
         let registration = if local_pin.is_some() {
@@ -302,7 +398,8 @@ fn import_image(
         let tar_parent = crate::candidate::temporary_root(&root)?.join("import-tar");
         if !xz {
             crate::candidate::reject_reparse(&tar_parent)?;
-            fs::create_dir_all(&tar_parent).map_err(|e| format!("Create import tar directory: {e}"))?;
+            fs::create_dir_all(&tar_parent)
+                .map_err(|e| format!("Create import tar directory: {e}"))?;
             crate::candidate::reject_reparse(&tar_parent)?;
         }
         let tar = tar_parent.join(format!("{id}.tar"));
@@ -330,24 +427,36 @@ fn import_image(
             format!("Create exclusive instance directory; ownership record retained: {e}")
         })?;
         let archives = crate::catalog::archive_paths(&cache, &manifest)?;
-        let archive_size = manifest["compressed_size"].as_u64().ok_or("Missing compressed size")?;
+        let archive_size = manifest["compressed_size"]
+            .as_u64()
+            .ok_or("Missing compressed size")?;
         let archive_hash = manifest["sha256"].as_str().ok_or("Missing archive hash")?;
         let prepared = if xz {
             eprintln!("Verifying xz volumes for {registration}");
             crate::decode::open_verified_xz(&archives, archive_size, archive_hash).map(Some)
         } else {
-            eprintln!("Decoding verified rootfs to tar for {registration} (limit {max_tar_bytes} bytes)");
+            eprintln!(
+                "Decoding verified rootfs to tar for {registration} (limit {max_tar_bytes} bytes)"
+            );
             crate::decode::decode_parts_to_tar(
-                &archives, &tar, max_tar_bytes, archive_size, archive_hash,
-                manifest["unpacked_size"].as_u64().ok_or("Missing estimated unpacked size")?,
-            ).map(|_| None)
+                &archives,
+                &tar,
+                max_tar_bytes,
+                archive_size,
+                archive_hash,
+                manifest["unpacked_size"]
+                    .as_u64()
+                    .ok_or("Missing estimated unpacked size")?,
+            )
+            .map(|_| None)
         };
         let mut xz_volumes = match prepared {
             Ok(reader) => reader,
             Err(error) => {
                 if owned {
-                    check_name(&registration, &root, &store)
-                        .map_err(|cleanup| format!("{error}; automatic preparation cleanup failed: {cleanup}"))?;
+                    check_name(&registration, &root, &store).map_err(|cleanup| {
+                        format!("{error}; automatic preparation cleanup failed: {cleanup}")
+                    })?;
                     if error == "Decoded tar exceeds output limit; partial file retained" {
                         return Err(format!("Decoded tar is larger than the available {max_tar_bytes}-byte workspace. Free more disk space and retry; the verified download was retained."));
                     }
@@ -363,12 +472,7 @@ fn import_image(
             .iter_mut()
             .find(|i| i.id == id)
             .ok_or("Missing import ownership")?
-            .phase = if owned {
-            "importing"
-        } else {
-            "importing_test"
-        }
-        .into();
+            .phase = if owned { "importing" } else { "importing_test" }.into();
         store.commit(index)?;
         let diagnostics = root.join("diagnostics");
         crate::candidate::reject_reparse(&diagnostics)?;
@@ -410,19 +514,28 @@ fn import_image(
             .stderr(Stdio::from(error))
             .creation_flags(0x08000000);
         let status = if let Some(volumes) = xz_volumes.as_mut() {
-            let mut child = import.arg("-").args(["--version", "2"]).stdin(Stdio::piped())
-                .spawn().map_err(|e| format!("Start WSL import; owned state retained: {e}"))?;
+            let mut child = import
+                .arg("-")
+                .args(["--version", "2"])
+                .stdin(Stdio::piped())
+                .spawn()
+                .map_err(|e| format!("Start WSL import; owned state retained: {e}"))?;
             let sent = match child.stdin.take() {
                 Some(mut input) => std::io::copy(volumes, &mut input),
                 None => Err(std::io::Error::other("WSL import stdin is unavailable")),
             };
-            let status = child.wait().map_err(|e| format!("Wait for WSL import: {e}"))?;
+            let status = child
+                .wait()
+                .map_err(|e| format!("Wait for WSL import: {e}"))?;
             if let Err(error) = sent {
                 return Err(format!("Stream xz volumes to WSL: {error} ({status}); owned disk and diagnostics retained for {registration}"));
             }
             status
         } else {
-            import.arg(&tar).args(["--version", "2"]).status()
+            import
+                .arg(&tar)
+                .args(["--version", "2"])
+                .status()
                 .map_err(|e| format!("Start WSL import; owned state retained: {e}"))?
         };
         if !status.success() {

@@ -3,14 +3,35 @@ use super::*;
 use crate::display::{Fit, Geometry, Mode};
 use crate::platform::display::Window;
 
-fn guest(reg: &str, dir: &Path, request: Value, protocol: bool, major: u64) -> Result<Value, String> {
+fn guest(
+    reg: &str,
+    dir: &Path,
+    request: Value,
+    protocol: bool,
+    major: u64,
+) -> Result<Value, String> {
     if protocol {
         let (operation, params) = if request["action"] == "apply" {
-            ("display.apply", crate::guest_protocol::display_apply(&request)?)
-        } else { ("display.query", json!({"instance":request["instance"]})) };
+            (
+                "display.apply",
+                crate::guest_protocol::display_apply(&request)?,
+            )
+        } else {
+            ("display.query", json!({"instance":request["instance"]}))
+        };
         let reply = if major == 2 {
-            super::protocol_call_v2(reg, dir, request["instance"].as_str().ok_or("Missing display session identity")?, operation, params)?
-        } else { super::protocol_call(reg, dir, operation, params)? };
+            super::protocol_call_v2(
+                reg,
+                dir,
+                request["instance"]
+                    .as_str()
+                    .ok_or("Missing display session identity")?,
+                operation,
+                params,
+            )?
+        } else {
+            super::protocol_call(reg, dir, operation, params)?
+        };
         return crate::guest_protocol::display_observation(reply);
     }
     let mut c = wsl(reg)?;
@@ -68,16 +89,28 @@ pub(super) fn fit(reg: &str, native: &Value, dir: &Path) -> Result<Value, String
     retry_stale_query(|| fit_once(reg, native, dir))
 }
 
-pub(super) fn observe_initial_fit(reg: &str, native: &Value, width: u32, height: u32) -> Result<Value, String> {
-    let pid = native["pid"].as_u64().and_then(|v| u32::try_from(v).ok()).ok_or("Invalid Native PID")?;
+pub(super) fn observe_initial_fit(
+    reg: &str,
+    native: &Value,
+    width: u32,
+    height: u32,
+) -> Result<Value, String> {
+    let pid = native["pid"]
+        .as_u64()
+        .and_then(|v| u32::try_from(v).ok())
+        .ok_or("Invalid Native PID")?;
     let window = Window::open(pid, field(native, "creation_filetime")?)?;
     window.set_title(reg)?;
     let geometry = window.geometry()?;
     if (geometry.client_width, geometry.client_height) != (width, height) {
-        return Err(format!("Initial Guest frame resized the Host window from {width}x{height} to {}x{}",
-            geometry.client_width, geometry.client_height));
+        return Err(format!(
+            "Initial Guest frame resized the Host window from {width}x{height} to {}x{}",
+            geometry.client_width, geometry.client_height
+        ));
     }
-    Ok(json!({"distro_name":reg,"display_fitted":true,"fitted_before_first_frame":true,"windows":geometry}))
+    Ok(
+        json!({"distro_name":reg,"display_fitted":true,"fitted_before_first_frame":true,"windows":geometry}),
+    )
 }
 fn fit_once(reg: &str, native: &Value, dir: &Path) -> Result<Value, String> {
     let pid = native["pid"]
@@ -90,7 +123,15 @@ fn fit_once(reg: &str, native: &Value, dir: &Path) -> Result<Value, String> {
     let protocol = native["guest_protocol"] == true;
     let major = native["guest_protocol_major"].as_u64().unwrap_or(1);
     let before: Geometry = window.geometry()?;
-    let observed = retry_initial_display_query(|| guest(reg, dir, json!({"action":"query","instance":instance}), protocol, major))?;
+    let observed = retry_initial_display_query(|| {
+        guest(
+            reg,
+            dir,
+            json!({"action":"query","instance":instance}),
+            protocol,
+            major,
+        )
+    })?;
     let modes: Vec<Mode> = serde_json::from_value(observed["modes"].clone())
         .map_err(|e| format!("Invalid Guest display modes: {e}"))?;
     let selected: Fit = crate::display::choose(&before, &modes)?;
@@ -109,7 +150,13 @@ fn fit_once(reg: &str, native: &Value, dir: &Path) -> Result<Value, String> {
     // Re-query both ends after the renderer resize: an EDID/mode callback must
     // not silently replace the requested compositor rule.
     std::thread::sleep(Duration::from_millis(500));
-    let final_guest = guest(reg, dir, json!({"action":"query","instance":instance}), protocol, major)?;
+    let final_guest = guest(
+        reg,
+        dir,
+        json!({"action":"query","instance":instance}),
+        protocol,
+        major,
+    )?;
     let final_window = window.geometry()?;
     if final_guest["signature"] != observed["signature"]
         || final_guest["monitor"]["width"] != selected.mode.width
@@ -156,26 +203,55 @@ mod retry_tests {
 
     #[test]
     fn only_initial_json_query_failure_is_retried() {
-        let mut calls=0;
-        let result=retry_initial_display_query(|| { calls+=1; if calls==1 {
-            Err("Guest guest_operation_failed: Expecting value: line 2 column 1 (char 1)".into())
-        } else { Ok(42) }});
-        assert_eq!(result,Ok(42)); assert_eq!(calls,2);
-        calls=0;
-        let result: Result<(),String>=retry_initial_display_query(|| {calls+=1; Err("Guest guest_operation_failed: permission denied".into())});
-        assert!(result.is_err()); assert_eq!(calls,1);
+        let mut calls = 0;
+        let result = retry_initial_display_query(|| {
+            calls += 1;
+            if calls == 1 {
+                Err(
+                    "Guest guest_operation_failed: Expecting value: line 2 column 1 (char 1)"
+                        .into(),
+                )
+            } else {
+                Ok(42)
+            }
+        });
+        assert_eq!(result, Ok(42));
+        assert_eq!(calls, 2);
+        calls = 0;
+        let result: Result<(), String> = retry_initial_display_query(|| {
+            calls += 1;
+            Err("Guest guest_operation_failed: permission denied".into())
+        });
+        assert!(result.is_err());
+        assert_eq!(calls, 1);
     }
     #[test]
     fn only_pre_mutation_stale_rejection_is_boundedly_retried() {
-        let stale="Guest stale_generation: Display/session changed; query again before applying";
-        let mut calls=0;
-        let result=retry_stale_query(||{calls+=1;if calls==1 {Err(stale.to_string())} else {Ok(42)}});
-        assert_eq!(result,Ok(42));assert_eq!(calls,2);
-        calls=0;
-        let result: Result<(),String>=retry_stale_query(||{calls+=1;Err(stale.into())});
-        assert!(result.is_err());assert_eq!(calls,3);
-        calls=0;
-        let result: Result<(),String>=retry_stale_query(||{calls+=1;Err("Guest stale_generation: Compositor changed while applying display settings".into())});
-        assert!(result.is_err());assert_eq!(calls,1);
+        let stale = "Guest stale_generation: Display/session changed; query again before applying";
+        let mut calls = 0;
+        let result = retry_stale_query(|| {
+            calls += 1;
+            if calls == 1 {
+                Err(stale.to_string())
+            } else {
+                Ok(42)
+            }
+        });
+        assert_eq!(result, Ok(42));
+        assert_eq!(calls, 2);
+        calls = 0;
+        let result: Result<(), String> = retry_stale_query(|| {
+            calls += 1;
+            Err(stale.into())
+        });
+        assert!(result.is_err());
+        assert_eq!(calls, 3);
+        calls = 0;
+        let result: Result<(), String> = retry_stale_query(|| {
+            calls += 1;
+            Err("Guest stale_generation: Compositor changed while applying display settings".into())
+        });
+        assert!(result.is_err());
+        assert_eq!(calls, 1);
     }
 }

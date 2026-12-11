@@ -34,17 +34,30 @@ pub fn read_snapshot(root: &Path) -> Result<Index, String> {
     let file = match File::open(&path) {
         Ok(file) => file,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            if root.join("instances.pending").try_exists().map_err(|e| e.to_string())? {
-                return Err("Interrupted initial transaction requires diagnosis; no empty index inferred".into());
+            if root
+                .join("instances.pending")
+                .try_exists()
+                .map_err(|e| e.to_string())?
+            {
+                return Err(
+                    "Interrupted initial transaction requires diagnosis; no empty index inferred"
+                        .into(),
+                );
             }
-            return Ok(Index { schema_version: 1, ..Index::default() });
+            return Ok(Index {
+                schema_version: 1,
+                ..Index::default()
+            });
         }
         Err(error) => return Err(format!("Open instance index: {error}")),
     };
     let mut data = Vec::new();
-    file.take(1024 * 1024 + 1).read_to_end(&mut data)
+    file.take(1024 * 1024 + 1)
+        .read_to_end(&mut data)
         .map_err(|e| format!("Read instance index: {e}"))?;
-    if data.len() > 1024 * 1024 { return Err("Instance index exceeds size limit".into()); }
+    if data.len() > 1024 * 1024 {
+        return Err("Instance index exceeds size limit".into());
+    }
     let index: Index = serde_json::from_slice(&data)
         .map_err(|e| format!("Corrupt instance index; preserve for diagnosis: {e}"))?;
     validate(&index)?;
@@ -90,7 +103,12 @@ impl Store {
                 return Err("Existing instance disk and ownership cannot be replaced".into());
             }
             if (old.phase == "unregistered" && proposed.phase != "unregistered")
-                || (proposed.phase == "unregistered" && !matches!(old.phase.as_str(), "imported" | "preparing_import" | "unregistered")) {
+                || (proposed.phase == "unregistered"
+                    && !matches!(
+                        old.phase.as_str(),
+                        "imported" | "preparing_import" | "unregistered"
+                    ))
+            {
                 return Err("Only completed or pre-import records may become unregistered history; history cannot be reactivated".into());
             }
         }
@@ -211,14 +229,22 @@ mod tests {
         let p = dir();
         let store = Store::open(&p).unwrap();
         let mut index = store.read().unwrap();
-        let old = Instance { id: "old".into(), registration: "same-name".into(),
-            distribution: "test".into(), image_version: "1".into(), disk_directory: p.join("old"),
-            owner_receipt: "release-pre-release:old".into(), phase: phase.into() };
+        let old = Instance {
+            id: "old".into(),
+            registration: "same-name".into(),
+            distribution: "test".into(),
+            image_version: "1".into(),
+            disk_directory: p.join("old"),
+            owner_receipt: "release-pre-release:old".into(),
+            phase: phase.into(),
+        };
         index.instances.push(old);
         store.commit(index).unwrap();
         let mut index = store.read().unwrap();
         let mut new = index.instances[0].clone();
-        new.id = "new".into(); new.disk_directory = p.join("new"); new.owner_receipt = "release-pre-release:new".into();
+        new.id = "new".into();
+        new.disk_directory = p.join("new");
+        new.owner_receipt = "release-pre-release:new".into();
         index.instances.push(new.clone());
         assert!(store.commit(index).is_err());
         let mut index = store.read().unwrap();
@@ -239,6 +265,7 @@ mod tests {
         assert_eq!(index.instances[0].disk_directory, p.join("old"));
         index.instances[0].phase = "imported".into();
         assert!(store.commit(index).is_err());
-        drop(store); fs::remove_dir_all(p).unwrap();
+        drop(store);
+        fs::remove_dir_all(p).unwrap();
     }
 }

@@ -179,7 +179,9 @@ fn cleanup_imports(root: &Path, index: &crate::store::Index, now: u64) -> Result
         };
         removed += cleanup_import_files(root, &item.id, now, completed, 32 - removed)?;
         if removed < 32 && safe_id(&item.id) {
-            let tar = crate::candidate::temporary_root(root)?.join("import-tar").join(format!("{}.tar", item.id));
+            let tar = crate::candidate::temporary_root(root)?
+                .join("import-tar")
+                .join(format!("{}.tar", item.id));
             removed += usize::from(remove_old_file(&tar, now, TAR_AGE, completed)?);
         }
         if removed >= 32 {
@@ -256,9 +258,9 @@ pub(crate) fn mark_status_complete(dir: &Path, snapshot: &serde_json::Value) -> 
         return false;
     };
     use std::io::Write;
-    f
-        .write_all(b"WSX status query completed, schema 1\n")
-        .and_then(|_| f.sync_all()).is_ok()
+    f.write_all(b"WSX status query completed, schema 1\n")
+        .and_then(|_| f.sync_all())
+        .is_ok()
 }
 
 #[cfg(windows)]
@@ -544,7 +546,10 @@ fn run_locked(root: &Path, timestamp: u64) -> Result<(), String> {
     let index = store.read()?;
     cleanup_imports(root, &index, timestamp)?;
     cleanup_queries(&root.join("diagnostics"), timestamp)?;
-    cleanup_queries(&crate::candidate::temporary_root(root)?.join("diagnostics"), timestamp)?;
+    cleanup_queries(
+        &crate::candidate::temporary_root(root)?.join("diagnostics"),
+        timestamp,
+    )?;
     let temp_releases = crate::candidate::temporary_root(root)?.join("releases");
     if cleanup_releases(&temp_releases, timestamp)? == 0 {
         cleanup_releases(&root.join("cache").join("releases"), timestamp)?;

@@ -28,7 +28,9 @@ pub struct LaunchV1 {
     pub size: u32,
     pub version: u32,
     pub reserved: [u64; 2],
-    pub launch: Option<unsafe extern "C" fn(*const u8, u32, *const u8, u32, u32, *mut u8, u32, *mut u32) -> i32>,
+    pub launch: Option<
+        unsafe extern "C" fn(*const u8, u32, *const u8, u32, u32, *mut u8, u32, *mut u32) -> i32,
+    >,
 }
 /// Stable catalog and import-only operations; caller owns bounded UTF-8 buffers.
 #[repr(C)]

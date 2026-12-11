@@ -163,9 +163,7 @@ impl Window {
             unsafe {
                 CloseHandle(process);
             }
-            return Err(
-                "Native identity changed or no unique renderer window exists".into(),
-            );
+            return Err("Native identity changed or no unique renderer window exists".into());
         }
         Ok(Self {
             window: search.windows[0],
@@ -175,7 +173,9 @@ impl Window {
     }
     pub fn view_status(&self) -> Result<&'static str, String> {
         let mut pid = 0;
-        unsafe { GetWindowThreadProcessId(self.window, &mut pid); }
+        unsafe {
+            GetWindowThreadProcessId(self.window, &mut pid);
+        }
         if pid != self.pid || unsafe { WaitForSingleObject(self.process, 0) } != 258 {
             return Err("Native view owner changed or exited".into());
         }
@@ -183,28 +183,41 @@ impl Window {
         if unsafe { SendMessageTimeoutW(self.window, 0x8003, 0, 0, 3, 2000, &mut result) } == 0 {
             return Err("Native view query timed out".into());
         }
-        Ok(match result { 0x57535811 => "attached", 0x57535812 => "detached", _ => "unsupported" })
+        Ok(match result {
+            0x57535811 => "attached",
+            0x57535812 => "detached",
+            _ => "unsupported",
+        })
     }
     pub fn attach_view(&self) -> Result<(), String> {
         let mut pid = 0;
-        unsafe { GetWindowThreadProcessId(self.window, &mut pid); }
+        unsafe {
+            GetWindowThreadProcessId(self.window, &mut pid);
+        }
         if pid != self.pid || unsafe { WaitForSingleObject(self.process, 0) } != 258 {
             return Err("Native view owner changed or exited".into());
         }
         let mut result = 0usize;
         // Only a positively negotiated view-v1 Host can be reattached.
         if unsafe { SendMessageTimeoutW(self.window, 0x8003, 0, 0, 3, 2000, &mut result) } == 0
-            || !matches!(result, 0x57535811 | 0x57535812) {
+            || !matches!(result, 0x57535811 | 0x57535812)
+        {
             return Err("Native Host does not support view-v1 reattachment".into());
         }
         if unsafe { SendMessageTimeoutW(self.window, 0x8004, 1, 0, 3, 2000, &mut result) } == 0
-            || result != 0x57535811 || unsafe { IsWindowVisible(self.window) } == 0 {
+            || result != 0x57535811
+            || unsafe { IsWindowVisible(self.window) } == 0
+        {
             return Err("Native view reattachment was not acknowledged".into());
         }
         // The initiating process owns the clicked manager window; the Native
         // process itself may not have permission to activate across processes.
-        if unsafe { SetForegroundWindow(self.window) } == 0 && unsafe { GetForegroundWindow() } != self.window {
-            return Err("Desktop is visible, but Windows did not allow foreground activation".into());
+        if unsafe { SetForegroundWindow(self.window) } == 0
+            && unsafe { GetForegroundWindow() } != self.window
+        {
+            return Err(
+                "Desktop is visible, but Windows did not allow foreground activation".into(),
+            );
         }
         Ok(())
     }
@@ -232,26 +245,72 @@ impl Window {
         // The renderer declares its route in the existing title. Preserve only
         // recognized suffixes when adding the distribution name.
         let mut current = [0u16; 512];
-        let length = unsafe { GetWindowTextW(self.window, current.as_mut_ptr(), current.len() as i32) };
-        let current = if length > 0 { String::from_utf16_lossy(&current[..length as usize]) } else { String::new() };
+        let length =
+            unsafe { GetWindowTextW(self.window, current.as_mut_ptr(), current.len() as i32) };
+        let current = if length > 0 {
+            String::from_utf16_lossy(&current[..length as usize])
+        } else {
+            String::new()
+        };
         // Obfuscation deters casual string replacement; component hashes provide integrity.
-        let decode = |bytes: &[u8]| -> String { std::hint::black_box(bytes).iter().map(|byte| char::from(byte ^ 0x5a)).collect() };
-        let product = decode(&[0x0d,0x09,0x02,0x7a,0x1e,0x3f,0x29,0x31]);
-        let website = decode(&[0x2d,0x29,0x22,0x3e,0x3f,0x29,0x31,0x74,0x39,0x35,0x37]);
+        let decode = |bytes: &[u8]| -> String {
+            std::hint::black_box(bytes)
+                .iter()
+                .map(|byte| char::from(byte ^ 0x5a))
+                .collect()
+        };
+        let product = decode(&[0x0d, 0x09, 0x02, 0x7a, 0x1e, 0x3f, 0x29, 0x31]);
+        let website = decode(&[
+            0x2d, 0x29, 0x22, 0x3e, 0x3f, 0x29, 0x31, 0x74, 0x39, 0x35, 0x37,
+        ]);
         let prior = current.split(" · ").next().unwrap_or(&current);
-        let route = if prior.ends_with(" ⚡") || prior.contains(" ⚡ ") { " ⚡" } else if prior.ends_with(" ⇄") || prior.contains(" ⇄ ") { " ⇄" } else if prior.ends_with(" 🔄") || prior.contains(" 🔄 ") { " 🔄" } else { "" };
+        let route = if prior.ends_with(" ⚡") || prior.contains(" ⚡ ") {
+            " ⚡"
+        } else if prior.ends_with(" ⇄") || prior.contains(" ⇄ ") {
+            " ⇄"
+        } else if prior.ends_with(" 🔄") || prior.contains(" 🔄 ") {
+            " 🔄"
+        } else {
+            ""
+        };
         let mut edition = 0usize;
-        let query = unsafe { SendMessageTimeoutW(self.window, 0x8006, 0, 0, 3, 2000, &mut edition) };
-        let suffix = if query != 0 && edition == 2 { String::new() } else {
+        let query =
+            unsafe { SendMessageTimeoutW(self.window, 0x8006, 0, 0, 3, 2000, &mut edition) };
+        let suffix = if query != 0 && edition == 2 {
+            String::new()
+        } else {
             let label = if query != 0 && edition == 1 {
-                decode(&[0x19,0x35,0x37,0x37,0x2f,0x34,0x33,0x2e,0x23,0x7a,0x1f,0x3e,0x33,0x2e,0x33,0x35,0x34])
-            } else { decode(&[0x1f,0x3e,0x33,0x2e,0x33,0x35,0x34,0x7a,0x2f,0x34,0x3b,0x2c,0x3b,0x33,0x36,0x3b,0x38,0x36,0x3f]) };
+                decode(&[
+                    0x19, 0x35, 0x37, 0x37, 0x2f, 0x34, 0x33, 0x2e, 0x23, 0x7a, 0x1f, 0x3e, 0x33,
+                    0x2e, 0x33, 0x35, 0x34,
+                ])
+            } else {
+                decode(&[
+                    0x1f, 0x3e, 0x33, 0x2e, 0x33, 0x35, 0x34, 0x7a, 0x2f, 0x34, 0x3b, 0x2c, 0x3b,
+                    0x33, 0x36, 0x3b, 0x38, 0x36, 0x3f,
+                ])
+            };
             format!(" {label} · {website}")
         };
-        let title: Vec<u16> = format!("{distro_name}{route} {product}{suffix}").encode_utf16().chain([0]).collect();
+        let title: Vec<u16> = format!("{distro_name}{route} {product}{suffix}")
+            .encode_utf16()
+            .chain([0])
+            .collect();
         let mut result = 0usize;
         // WM_SETTEXT is a system message; Windows marshals its UTF-16 payload.
-        if unsafe { SendMessageTimeoutW(self.window, 0x000C, 0, title.as_ptr() as isize, 3, 2000, &mut result) } == 0 || result == 0 {
+        if unsafe {
+            SendMessageTimeoutW(
+                self.window,
+                0x000C,
+                0,
+                title.as_ptr() as isize,
+                3,
+                2000,
+                &mut result,
+            )
+        } == 0
+            || result == 0
+        {
             return Err("Renderer did not acknowledge its distro title".into());
         }
         self.validate()

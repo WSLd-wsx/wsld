@@ -127,8 +127,8 @@ pub fn prepare_gui_output() -> Result<(), String> {
         fn SetStdHandle(which: u32, handle: *mut c_void) -> i32;
     }
     let explicit = std::env::var_os("WSX_GUI_LOG");
-    let trace = std::env::var_os("WSX_LOAD_TRACE").is_some()
-        || std::env::var_os("WSX_GUI_TEST").is_some();
+    let trace =
+        std::env::var_os("WSX_LOAD_TRACE").is_some() || std::env::var_os("WSX_GUI_TEST").is_some();
     let keep_redirected = |which: u32| unsafe {
         let h = GetStdHandle(which);
         !h.is_null() && h as isize != -1 && matches!(GetFileType(h), 1 | 3)
@@ -136,20 +136,41 @@ pub fn prepare_gui_output() -> Result<(), String> {
     let keep_stdout = trace && keep_redirected((-11i32) as u32);
     let keep_stderr = trace && keep_redirected((-12i32) as u32);
     // Detach before touching diagnostics so even an invalid log path is quiet.
-    unsafe { FreeConsole(); }
+    unsafe {
+        FreeConsole();
+    }
     let handle = if let Some(path) = explicit {
-        if !Path::new(&path).is_absolute() { return Err("GUI diagnostic log path must be absolute".into()); }
-        Some(std::fs::OpenOptions::new().create(true).append(true).open(path)
-            .map_err(|e| format!("Cannot open GUI diagnostic log: {e}"))?.into_raw_handle())
-    } else { None };
+        if !Path::new(&path).is_absolute() {
+            return Err("GUI diagnostic log path must be absolute".into());
+        }
+        Some(
+            std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(path)
+                .map_err(|e| format!("Cannot open GUI diagnostic log: {e}"))?
+                .into_raw_handle(),
+        )
+    } else {
+        None
+    };
     unsafe {
         if let Some(handle) = handle {
-            if SetStdHandle((-11i32) as u32, handle) == 0 || SetStdHandle((-12i32) as u32, handle) == 0 {
-                return Err(format!("Cannot configure GUI diagnostic output: {}", GetLastError()));
+            if SetStdHandle((-11i32) as u32, handle) == 0
+                || SetStdHandle((-12i32) as u32, handle) == 0
+            {
+                return Err(format!(
+                    "Cannot configure GUI diagnostic output: {}",
+                    GetLastError()
+                ));
             }
         } else {
-            if !keep_stdout { SetStdHandle((-11i32) as u32, std::ptr::null_mut()); }
-            if !keep_stderr { SetStdHandle((-12i32) as u32, std::ptr::null_mut()); }
+            if !keep_stdout {
+                SetStdHandle((-11i32) as u32, std::ptr::null_mut());
+            }
+            if !keep_stderr {
+                SetStdHandle((-12i32) as u32, std::ptr::null_mut());
+            }
         }
     }
     Ok(())
@@ -157,10 +178,15 @@ pub fn prepare_gui_output() -> Result<(), String> {
 
 pub fn show_gui_error(message: &str) {
     #[link(name = "user32")]
-    extern "system" { fn MessageBoxW(hwnd: *mut c_void, text: *const u16, caption: *const u16, flags: u32) -> i32; }
+    extern "system" {
+        fn MessageBoxW(hwnd: *mut c_void, text: *const u16, caption: *const u16, flags: u32)
+            -> i32;
+    }
     let text: Vec<u16> = message.encode_utf16().chain(Some(0)).collect();
     let caption: Vec<u16> = "WSX Manager".encode_utf16().chain(Some(0)).collect();
-    unsafe { MessageBoxW(std::ptr::null_mut(), text.as_ptr(), caption.as_ptr(), 0x10); }
+    unsafe {
+        MessageBoxW(std::ptr::null_mut(), text.as_ptr(), caption.as_ptr(), 0x10);
+    }
 }
 
 fn wide(path: &Path) -> Vec<u16> {
@@ -237,21 +263,33 @@ pub fn run(directory: &Path) -> Result<(), String> {
         // Older v2 DLLs need not implement this separately versioned extension.
         let extension = GetProcAddress(module, b"wsx_pro_attach_launch_v1\0".as_ptr());
         if !extension.is_null() {
-            let attach: unsafe extern "C" fn(*const wsx_abi::LaunchV1) -> i32 = std::mem::transmute(extension);
+            let attach: unsafe extern "C" fn(*const wsx_abi::LaunchV1) -> i32 =
+                std::mem::transmute(extension);
             let status = attach(&super::bridge::launch_table());
-            if status != 0 { let _ = shutdown(); return Err(format!("Pro launch extension failed: {status}")); }
+            if status != 0 {
+                let _ = shutdown();
+                return Err(format!("Pro launch extension failed: {status}"));
+            }
         }
         let extension = GetProcAddress(module, b"wsx_pro_attach_install_v1\0".as_ptr());
         if !extension.is_null() {
-            let attach: unsafe extern "C" fn(*const wsx_abi::InstallV1) -> i32 = std::mem::transmute(extension);
+            let attach: unsafe extern "C" fn(*const wsx_abi::InstallV1) -> i32 =
+                std::mem::transmute(extension);
             let status = attach(&super::bridge::install_table());
-            if status != 0 { let _ = shutdown(); return Err(format!("Pro install extension failed: {status}")); }
+            if status != 0 {
+                let _ = shutdown();
+                return Err(format!("Pro install extension failed: {status}"));
+            }
         }
         let extension = GetProcAddress(module, b"wsx_pro_attach_install_progress_v1\0".as_ptr());
         if !extension.is_null() {
-            let attach: unsafe extern "C" fn(*const wsx_abi::InstallProgressV1) -> i32 = std::mem::transmute(extension);
+            let attach: unsafe extern "C" fn(*const wsx_abi::InstallProgressV1) -> i32 =
+                std::mem::transmute(extension);
             let status = attach(&super::bridge::install_progress_table());
-            if status != 0 { let _ = shutdown(); return Err(format!("Pro install progress extension failed: {status}")); }
+            if status != 0 {
+                let _ = shutdown();
+                return Err(format!("Pro install progress extension failed: {status}"));
+            }
         }
         println!("HOST_GUI_ENTER thread={}", GetCurrentThreadId());
         let code = run();

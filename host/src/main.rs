@@ -20,9 +20,12 @@ fn execute() -> Result<(), String> {
             }
             #[cfg(windows)]
             {
-                let result = windows::prepare_gui_output()
-                    .and_then(|_| windows::run(path.parent().ok_or("Missing executable directory")?));
-                if let Err(error) = &result { windows::show_gui_error(error); }
+                let result = windows::prepare_gui_output().and_then(|_| {
+                    windows::run(path.parent().ok_or("Missing executable directory")?)
+                });
+                if let Err(error) = &result {
+                    windows::show_gui_error(error);
+                }
                 result
             }
             #[cfg(not(windows))]

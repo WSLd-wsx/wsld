@@ -12,7 +12,10 @@ impl StartupProgress {
         let label = format!("Starting {distro}");
         if !std::io::stderr().is_terminal() {
             eprintln!("{label}...");
-            return Self { stop: None, worker: None };
+            return Self {
+                stop: None,
+                worker: None,
+            };
         }
         let (send, receive) = std::sync::mpsc::channel();
         let worker = std::thread::spawn(move || {
@@ -21,19 +24,31 @@ impl StartupProgress {
                 let dots = ".".repeat(frame % 3 + 1);
                 let _ = write!(std::io::stderr(), "\r{label}{dots:<3}");
                 let _ = std::io::stderr().flush();
-                if receive.recv_timeout(std::time::Duration::from_millis(400)).is_ok() { break; }
+                if receive
+                    .recv_timeout(std::time::Duration::from_millis(400))
+                    .is_ok()
+                {
+                    break;
+                }
                 frame += 1;
             }
             let _ = writeln!(std::io::stderr());
         });
-        Self { stop: Some(send), worker: Some(worker) }
+        Self {
+            stop: Some(send),
+            worker: Some(worker),
+        }
     }
 }
 
 impl Drop for StartupProgress {
     fn drop(&mut self) {
-        if let Some(stop) = self.stop.take() { let _ = stop.send(()); }
-        if let Some(worker) = self.worker.take() { let _ = worker.join(); }
+        if let Some(stop) = self.stop.take() {
+            let _ = stop.send(());
+        }
+        if let Some(worker) = self.worker.take() {
+            let _ = worker.join();
+        }
     }
 }
 
@@ -64,7 +79,9 @@ pub(crate) fn verify_receipt(
         || receipt["distro_name"] != item.registration
         || receipt["channel"] != channel
         || receipt["tag"] != crate::catalog::image_tag(&item.distribution, &item.image_version)
-        || receipt["archive_sha256"].as_str().is_none_or(|s| s.len() != 64 || !s.bytes().all(|b| b.is_ascii_hexdigit()))
+        || receipt["archive_sha256"]
+            .as_str()
+            .is_none_or(|s| s.len() != 64 || !s.bytes().all(|b| b.is_ascii_hexdigit()))
         || receipt["registration_guid"].as_str().map(normalize) != Some(normalize(guid))
     {
         return Err("First-launch receipt differs from the completed import and actual WSL registration; no adoption performed".into());
@@ -78,10 +95,13 @@ mod tests {
     #[test]
     fn replaced_registration_and_incomplete_import_cannot_initialize() {
         let mut item = crate::store::Instance {
-            id: "install-1".into(), registration: "WSX-cachyos-plasma-2026.11.4-r1".into(),
-            distribution: "WSX-cachyos-plasma".into(), image_version: "2026.11.4-r1".into(),
+            id: "install-1".into(),
+            registration: "WSX-cachyos-plasma-2026.11.4-r1".into(),
+            distribution: "WSX-cachyos-plasma".into(),
+            image_version: "2026.11.4-r1".into(),
             disk_directory: std::env::temp_dir().join("owned"),
-            owner_receipt: "release-pre-release:install-1".into(), phase: "imported".into(),
+            owner_receipt: "release-pre-release:install-1".into(),
+            phase: "imported".into(),
         };
         let receipt = serde_json::json!({"schema_version":1,"installation_id":item.id,
             "distro_name":item.registration,"disk":item.disk_directory,"channel":"pre-release",

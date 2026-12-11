@@ -4,9 +4,11 @@ use serde_json::Value;
 
 /// New installations require the published control protocol. Historical import
 /// receipts are reconciled separately and never silently upgraded.
-pub(crate) fn admit_new_manifest(tag: &str, channel: Channel, manifest: &Value)
-    -> Result<Option<crate::cpu::Report>, String>
-{
+pub(crate) fn admit_new_manifest(
+    tag: &str,
+    channel: Channel,
+    manifest: &Value,
+) -> Result<Option<crate::cpu::Report>, String> {
     crate::compatibility::require_declared_protocol(manifest)?;
     admit_manifest(tag, channel, manifest)
 }
@@ -73,8 +75,15 @@ fn import_only(input: &str, channel: Channel) -> Result<Value, String> {
         {
             return Err("Ubuntu release changed during download; retry installation".into());
         }
-        let cache = acquired["cache"].as_str().ok_or("Acquired release cache path unavailable")?;
-        let mut result = crate::import::release_image(tag, channel, std::path::Path::new(cache), &acquired["manifest"])?;
+        let cache = acquired["cache"]
+            .as_str()
+            .ok_or("Acquired release cache path unavailable")?;
+        let mut result = crate::import::release_image(
+            tag,
+            channel,
+            std::path::Path::new(cache),
+            &acquired["manifest"],
+        )?;
         result["cpu_compatibility"] = selected["cpu_compatibility"].clone();
         result["cache_reused"] = acquired["cache_reused"].clone();
         result["cache"] = acquired["cache"].clone();
@@ -92,13 +101,22 @@ pub fn check_environment() -> Result<Value, String> {
     {
         crate::install_preflight::check_windows()?;
         crate::desktop::install_graphics_preflight().map_err(|error| {
-            if error.contains("No supported graphics path") || error.starts_with("Cannot check graphics:") { error }
-            else { format!("Cannot check graphics: {error}") }
+            if error.contains("No supported graphics path")
+                || error.starts_with("Cannot check graphics:")
+            {
+                error
+            } else {
+                format!("Cannot check graphics: {error}")
+            }
         })?;
-        Ok(serde_json::json!({"host_precheck":"passed","scope":"Host prerequisites only; kernel module, Guest and graphics runtime admission are checked at desktop startup"}))
+        Ok(
+            serde_json::json!({"host_precheck":"passed","scope":"Host prerequisites only; kernel module, Guest and graphics runtime admission are checked at desktop startup"}),
+        )
     }
     #[cfg(not(windows))]
-    { Err("Installation requires Windows x64 and WSL 2".into()) }
+    {
+        Err("Installation requires Windows x64 and WSL 2".into())
+    }
 }
 
 /// Install and enter the same first-launch flow as `-d`; no detached business process.
@@ -114,9 +132,15 @@ fn complete_install(
     launch: impl FnOnce(&str, Option<&str>) -> Result<Value, String>,
 ) -> Result<Value, String> {
     imported["launch_requested"] = serde_json::json!(!no_launch);
-    if no_launch { return Ok(imported); }
-    let name = imported["distro_name"].as_str().ok_or("Import result lacks distro name")?;
-    let guid = imported["registration_guid"].as_str().ok_or("Import result lacks registration identity")?;
+    if no_launch {
+        return Ok(imported);
+    }
+    let name = imported["distro_name"]
+        .as_str()
+        .ok_or("Import result lacks distro name")?;
+    let guid = imported["registration_guid"]
+        .as_str()
+        .ok_or("Import result lacks registration identity")?;
     eprintln!("Installation completed: {name}. Starting first launch; the installed distro will be retained if initialization or desktop startup fails.");
     let started = launch(name, Some(guid)).map_err(|error| format!(
         "Installation completed for {name}, but first launch did not complete: {error}. Resume with wsld.exe -d \"{name}\"; do not reinstall"))?;
@@ -150,7 +174,8 @@ pub fn check(input: &str, channel: Channel) -> Result<Value, String> {
 pub(crate) fn tar_budget(free: u64, installation: u64) -> Result<u64, String> {
     const RESERVE: u64 = 512 * 1024 * 1024;
     const GIB: u128 = 1024 * 1024 * 1024;
-    let minimum = installation.checked_add(2 * RESERVE)
+    let minimum = installation
+        .checked_add(2 * RESERVE)
         .ok_or("Installation space requirement exceeds the supported limit")?;
     if free < minimum {
         let available_hundredths = u128::from(free) * 100 / GIB;
@@ -170,7 +195,9 @@ mod tests {
     use super::*;
     #[test]
     fn ubuntu_pre_release_admits_the_official_image_digest() {
-        let mut release: Value = serde_json::from_str(include_str!("../tests/fixtures/protocol-omarchy-r12.json")).unwrap();
+        let mut release: Value =
+            serde_json::from_str(include_str!("../tests/fixtures/protocol-omarchy-r12.json"))
+                .unwrap();
         release["distribution_id"] = "WSX-ubuntu".into();
         release["image_version"] = "26.04.1-r3".into();
         release["upstream_release"] = "26.04.1".into();
@@ -199,15 +226,19 @@ mod tests {
 
     #[test]
     fn launch_follows_import_unless_suppressed_and_preserves_partial_success() {
-        let imported = serde_json::json!({"distro_name":"test","registration_guid":"guid","phase":"imported"});
-        let result = complete_install(imported.clone(), true, |_, _| panic!("no launch expected")).unwrap();
+        let imported =
+            serde_json::json!({"distro_name":"test","registration_guid":"guid","phase":"imported"});
+        let result =
+            complete_install(imported.clone(), true, |_, _| panic!("no launch expected")).unwrap();
         assert_eq!(result["launch_requested"], false);
         let result = complete_install(imported.clone(), false, |name, guid| {
             assert_eq!((name, guid), ("test", Some("guid")));
             Ok(serde_json::json!({"desktop_observed":true}))
-        }).unwrap();
+        })
+        .unwrap();
         assert_eq!(result["initialized"], true);
-        let error = complete_install(imported, false, |_, _| Err("terminal unavailable".into())).unwrap_err();
+        let error = complete_install(imported, false, |_, _| Err("terminal unavailable".into()))
+            .unwrap_err();
         assert!(error.contains("Installation completed for test"));
         assert!(error.contains("Resume with wsld.exe -d"));
     }
@@ -235,7 +266,10 @@ mod tests {
         release.as_object_mut().unwrap().remove("upstream_commit");
         assert!(crate::catalog::validate_manifest(&release).is_ok());
         assert_eq!(crate::catalog::manifest_tag(&release).unwrap(), tag);
-        release.as_object_mut().unwrap().remove("upstream_image_sha256");
+        release
+            .as_object_mut()
+            .unwrap()
+            .remove("upstream_image_sha256");
         assert!(crate::catalog::validate_manifest(&release).is_err());
     }
 
@@ -247,7 +281,10 @@ mod tests {
         release["asset_name"] = format!("{tag}-x86_64.rootfs.tar.zst").into();
         release["upstream_image_sha256"] = "a".repeat(64).into();
         assert!(admit_manifest(tag, Channel::PreRelease, &release).is_ok());
-        release.as_object_mut().unwrap().remove("upstream_image_sha256");
+        release
+            .as_object_mut()
+            .unwrap()
+            .remove("upstream_image_sha256");
         assert!(admit_manifest(tag, Channel::PreRelease, &release).is_err());
     }
 
@@ -282,18 +319,29 @@ mod tests {
             release["archive_format"] = "tar.xz".into();
             release["asset_name"] = archive.clone().into();
             if distro == "WSX-cachyos-plasma" {
-                release["cpu_requirements"] = serde_json::json!({"architecture_level": "x86-64-v3"});
+                release["cpu_requirements"] =
+                    serde_json::json!({"architecture_level": "x86-64-v3"});
             }
             release["archive_parts"] = serde_json::json!([
                 {"size": 40, "sha256": "a".repeat(64)},
                 {"size": 60, "sha256": "b".repeat(64)}
             ]);
             assert!(crate::catalog::validate_manifest(&release).is_ok(), "{tag}");
-            let paths = crate::catalog::archive_paths(std::path::Path::new("cache"), &release).unwrap();
-            assert_eq!(paths[1].file_name().unwrap(), format!("{archive}.part02").as_str());
-            let mut names = crate::catalog::PAYLOAD_METADATA.into_iter()
-                .chain(crate::catalog::SOURCE_ARCHIVES_V2).map(str::to_owned)
-                .chain(paths.iter().map(|path| path.file_name().unwrap().to_str().unwrap().to_owned()))
+            let paths =
+                crate::catalog::archive_paths(std::path::Path::new("cache"), &release).unwrap();
+            assert_eq!(
+                paths[1].file_name().unwrap(),
+                format!("{archive}.part02").as_str()
+            );
+            let mut names = crate::catalog::PAYLOAD_METADATA
+                .into_iter()
+                .chain(crate::catalog::SOURCE_ARCHIVES_V2)
+                .map(str::to_owned)
+                .chain(
+                    paths
+                        .iter()
+                        .map(|path| path.file_name().unwrap().to_str().unwrap().to_owned()),
+                )
                 .collect();
             assert!(crate::candidate::payload_names_match(&tag, &names));
             names.remove(&format!("{archive}.part01"));
@@ -337,7 +385,10 @@ mod tests {
         ];
         let selected = release::choices("WSX-omarchy", Channel::Stable, &releases).unwrap();
         let tag = selected[0]["tag_name"].as_str().unwrap();
-        assert_eq!(distro_name(tag, Channel::Stable).unwrap(), "WSX-omarchy-4.0.6-r11");
+        assert_eq!(
+            distro_name(tag, Channel::Stable).unwrap(),
+            "WSX-omarchy-4.0.6-r11"
+        );
         assert_eq!(
             distro_name("WSX-omarchy-4.0.6-r11", Channel::Stable).unwrap(),
             "WSX-omarchy-4.0.6-r11"

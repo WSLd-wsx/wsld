@@ -8,10 +8,20 @@ pub fn requires_administrator(args: &[String]) -> Result<bool, String> {
         Some("-d" | "--distribution") if args.len() == 1 => Ok(true),
         Some("-d" | "--distribution") => {
             let (_, command) = parse(args)?;
-            Ok(matches!(command, Command::Launch | Command::Fit | Command::Stop | Command::Terminate | Command::Start { check: false, .. }))
+            Ok(matches!(
+                command,
+                Command::Launch
+                    | Command::Fit
+                    | Command::Stop
+                    | Command::Terminate
+                    | Command::Start { check: false, .. }
+            ))
         }
         Some("candidate") => Ok(args.get(1).is_some_and(|operation| {
-            matches!(operation.as_str(), "import-test" | "desktop-start" | "desktop-retry" | "desktop-stop")
+            matches!(
+                operation.as_str(),
+                "import-test" | "desktop-start" | "desktop-retry" | "desktop-stop"
+            )
         })),
         _ => Ok(false),
     }
@@ -23,15 +33,23 @@ pub fn execute(args: &[String]) -> Result<(), String> {
             return wsx_core::graphics_identity_probe(kind);
         }
     }
-    if args.first().is_some_and(|s| s == "-t" || s == "--terminate") {
+    if args
+        .first()
+        .is_some_and(|s| s == "-t" || s == "--terminate")
+    {
         return terminate(args);
     }
-    if args.first().is_some_and(|s| s == "-d" || s == "--distribution") {
+    if args
+        .first()
+        .is_some_and(|s| s == "-d" || s == "--distribution")
+    {
         let default_args;
         let actual_args = if args.len() == 1 {
             default_args = vec![args[0].clone(), wsx_core::desktop::distro::default_name()?];
             default_args.as_slice()
-        } else { args };
+        } else {
+            args
+        };
         let (distro, command) = wsx_core::desktop::distro::parse(actual_args)?;
         let launch = command == wsx_core::desktop::distro::Command::Launch;
         let result = if launch {
@@ -56,9 +74,14 @@ pub fn execute(args: &[String]) -> Result<(), String> {
         if check {
             println!("{result}");
         } else {
-            let name = result["distro_name"].as_str().ok_or("Installation result lacks distro name")?;
-            if no_launch { println!("Installation completed: {name}"); }
-            else { println!("Installation and desktop startup completed: {name}"); }
+            let name = result["distro_name"]
+                .as_str()
+                .ok_or("Installation result lacks distro name")?;
+            if no_launch {
+                println!("Installation completed: {name}");
+            } else {
+                println!("Installation and desktop startup completed: {name}");
+            }
         }
         return Ok(());
     }
@@ -69,9 +92,15 @@ pub fn execute(args: &[String]) -> Result<(), String> {
             [operation] if operation == "verify" => ServiceCommand::Verify,
             [operation] if operation == "upgrade" => ServiceCommand::Upgrade,
             [operation, image, flag, sha256] if operation == "install" && flag == "--sha256" => {
-                ServiceCommand::Install { image: std::path::Path::new(image), sha256 }
+                ServiceCommand::Install {
+                    image: std::path::Path::new(image),
+                    sha256,
+                }
             }
-            _ => return Err("Usage: wsld.exe service status | verify | install IMAGE --sha256 SHA256 | upgrade".into()),
+            _ => return Err(
+                "Usage: wsld.exe service status | verify | install IMAGE --sha256 SHA256 | upgrade"
+                    .into(),
+            ),
         };
         println!("{}", wsx_core::desktop::service(command)?);
         return Ok(());
@@ -206,9 +235,7 @@ fn is_verbose(arg: &str) -> bool {
 fn local_list_mode(args: &[String]) -> Option<bool> {
     match args {
         [flag] if is_list(flag) => Some(false),
-        [a, b] if (is_list(a) && is_verbose(b)) || (is_verbose(a) && is_list(b)) => {
-            Some(true)
-        }
+        [a, b] if (is_list(a) && is_verbose(b)) || (is_verbose(a) && is_list(b)) => Some(true),
         _ => None,
     }
 }
@@ -236,14 +263,18 @@ fn list_local(verbose: bool) -> Result<(), String> {
 }
 
 fn terminate(args: &[String]) -> Result<(), String> {
-    if args.len() != 2 || args[1].is_empty() { return Err("Usage: wsld.exe --terminate <Distro>".into()); }
+    if args.len() != 2 || args[1].is_empty() {
+        return Err("Usage: wsld.exe --terminate <Distro>".into());
+    }
     wsx_core::desktop::distro::terminate(&args[1], None)
 }
 
 fn run_wsl(args: &[impl AsRef<std::ffi::OsStr>]) -> Result<i32, String> {
     #[cfg(windows)]
     {
-        let status = std::process::Command::new("wsl.exe").args(args).status()
+        let status = std::process::Command::new("wsl.exe")
+            .args(args)
+            .status()
             .map_err(|e| format!("Cannot start wsl.exe: {e}"))?;
         Ok(status.code().unwrap_or(1))
     }
@@ -253,9 +284,13 @@ fn run_wsl(args: &[impl AsRef<std::ffi::OsStr>]) -> Result<i32, String> {
         Err("wsl.exe requires Windows".into())
     }
 }
-fn parse_install(args: &[String]) -> Result<(&str, wsx_core::release::Channel, bool, bool), String> {
+fn parse_install(
+    args: &[String],
+) -> Result<(&str, wsx_core::release::Channel, bool, bool), String> {
     use wsx_core::release::Channel;
-    let usage = || "Usage: wsld.exe --install [--pre-release] ID[-VERSION] [--check | --no-launch]; --pre-release requires an exact version".to_string();
+    let usage = || {
+        "Usage: wsld.exe --install [--pre-release] ID[-VERSION] [--check | --no-launch]; --pre-release requires an exact version".to_string()
+    };
     let mut request = None;
     let mut pre_release = false;
     let mut check = false;
@@ -271,8 +306,19 @@ fn parse_install(args: &[String]) -> Result<(&str, wsx_core::release::Channel, b
             _ => return Err(usage()),
         }
     }
-    if check && no_launch { return Err(usage()); }
-    Ok((request.ok_or_else(usage)?, if pre_release { Channel::PreRelease } else { Channel::Stable }, check, no_launch))
+    if check && no_launch {
+        return Err(usage());
+    }
+    Ok((
+        request.ok_or_else(usage)?,
+        if pre_release {
+            Channel::PreRelease
+        } else {
+            Channel::Stable
+        },
+        check,
+        no_launch,
+    ))
 }
 
 #[cfg(test)]
@@ -288,19 +334,28 @@ mod tests {
             (&["-l", "-o"][..], false),
             (&["--install", "WSX-omarchy", "--check"][..], false),
             (&["--install", "WSX-omarchy", "--no-launch"][..], true),
-            (&["-d", "WSX-omarchy-4.0.6-r4", "desktop", "status"][..], false),
+            (
+                &["-d", "WSX-omarchy-4.0.6-r4", "desktop", "status"][..],
+                false,
+            ),
             (&["-d", "WSX-omarchy-4.0.6-r4", "desktop", "fit"][..], true),
             (&["-d", "WSX-omarchy-4.0.6-r4"][..], true),
             (&["--terminate", "WSX-omarchy-4.0.6-r4"][..], true),
         ] {
-            let args = arguments.iter().map(|arg| (*arg).to_owned()).collect::<Vec<_>>();
+            let args = arguments
+                .iter()
+                .map(|arg| (*arg).to_owned())
+                .collect::<Vec<_>>();
             assert_eq!(requires_administrator(&args), Ok(expected), "{arguments:?}");
         }
     }
 
     #[test]
     fn internal_graphics_identity_rejects_unknown_kind() {
-        let args = vec!["--internal-graphics-identity".to_owned(), "invalid".to_owned()];
+        let args = vec![
+            "--internal-graphics-identity".to_owned(),
+            "invalid".to_owned(),
+        ];
         assert!(execute(&args).is_err());
     }
 
@@ -316,30 +371,61 @@ mod tests {
     fn install_options_preserve_channel_and_check_semantics() {
         for (values, channel, check) in [
             (vec!["WSX-omarchy-4.0.6-r11"], Channel::Stable, false),
-            (vec!["WSX-omarchy-4.0.6-r11", "--check"], Channel::Stable, true),
-            (vec!["--pre-release", "WSX-omarchy-4.0.6-r11"], Channel::PreRelease, false),
-            (vec!["WSX-omarchy-4.0.6-r11", "--pre-release"], Channel::PreRelease, false),
-            (vec!["--pre-release", "WSX-omarchy-4.0.6-r11", "--check"], Channel::PreRelease, true),
-            (vec!["--check", "WSX-omarchy-4.0.6-r11", "--pre-release"], Channel::PreRelease, true),
+            (
+                vec!["WSX-omarchy-4.0.6-r11", "--check"],
+                Channel::Stable,
+                true,
+            ),
+            (
+                vec!["--pre-release", "WSX-omarchy-4.0.6-r11"],
+                Channel::PreRelease,
+                false,
+            ),
+            (
+                vec!["WSX-omarchy-4.0.6-r11", "--pre-release"],
+                Channel::PreRelease,
+                false,
+            ),
+            (
+                vec!["--pre-release", "WSX-omarchy-4.0.6-r11", "--check"],
+                Channel::PreRelease,
+                true,
+            ),
+            (
+                vec!["--check", "WSX-omarchy-4.0.6-r11", "--pre-release"],
+                Channel::PreRelease,
+                true,
+            ),
         ] {
             let args: Vec<String> = values.into_iter().map(str::to_owned).collect();
-            assert_eq!(parse_install(&args).unwrap(), ("WSX-omarchy-4.0.6-r11", channel, check, false));
+            assert_eq!(
+                parse_install(&args).unwrap(),
+                ("WSX-omarchy-4.0.6-r11", channel, check, false)
+            );
         }
     }
 
     #[test]
     fn no_launch_is_explicit_and_order_independent() {
-        for values in [vec!["--no-launch", "--pre-release", "WSX-omarchy-4.0.6-r11"],
-                       vec!["WSX-omarchy-4.0.6-r11", "--pre-release", "--no-launch"]] {
+        for values in [
+            vec!["--no-launch", "--pre-release", "WSX-omarchy-4.0.6-r11"],
+            vec!["WSX-omarchy-4.0.6-r11", "--pre-release", "--no-launch"],
+        ] {
             let args: Vec<String> = values.into_iter().map(str::to_owned).collect();
-            assert_eq!(parse_install(&args).unwrap(), ("WSX-omarchy-4.0.6-r11", Channel::PreRelease, false, true));
+            assert_eq!(
+                parse_install(&args).unwrap(),
+                ("WSX-omarchy-4.0.6-r11", Channel::PreRelease, false, true)
+            );
         }
     }
 
     #[test]
     fn invalid_install_options_reject_before_core_execution() {
         for values in [
-            vec![], vec!["--pre-release"], vec!["--check"], vec![""],
+            vec![],
+            vec!["--pre-release"],
+            vec!["--check"],
+            vec![""],
             vec!["WSX-omarchy", "extra"],
             vec!["--pre-release", "WSX-omarchy", "--pre-release"],
             vec!["--check", "WSX-omarchy", "--check"],
@@ -350,15 +436,22 @@ mod tests {
             let args: Vec<String> = values.into_iter().map(str::to_owned).collect();
             assert!(parse_install(&args).is_err());
         }
-        for values in [vec!["--pre-release", "WSX-omarchy"], vec!["--install-pre-release", "WSX-omarchy"]] {
+        for values in [
+            vec!["--pre-release", "WSX-omarchy"],
+            vec!["--install-pre-release", "WSX-omarchy"],
+        ] {
             let args: Vec<String> = values.into_iter().map(str::to_owned).collect();
-            assert!(execute(&args).unwrap_err().contains("Invalid CLI arguments"));
+            assert!(execute(&args)
+                .unwrap_err()
+                .contains("Invalid CLI arguments"));
         }
     }
 }
 
 fn help() {
-    println!("{}", r#"Usage: wsld.exe [Argument] [Options]
+    println!(
+        "{}",
+        r#"Usage: wsld.exe [Argument] [Options]
 
 Arguments for managing distributions:
 
@@ -423,5 +516,6 @@ Other arguments:
         Show the WSX Core version.
 
     list | status | catalog | timezone
-        Show WSX inventory, image catalog or the system time zone."#);
+        Show WSX inventory, image catalog or the system time zone."#
+    );
 }

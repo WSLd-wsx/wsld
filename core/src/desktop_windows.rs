@@ -1,10 +1,10 @@
 use super::*;
-#[path = "desktop_distro_windows.rs"]
-pub(super) mod distro;
-#[path = "desktop_display_windows.rs"]
-mod display;
 #[path = "desktop_audio_windows.rs"]
 mod audio;
+#[path = "desktop_display_windows.rs"]
+mod display;
+#[path = "desktop_distro_windows.rs"]
+pub(super) mod distro;
 #[path = "desktop_service_windows.rs"]
 pub(super) mod service;
 use serde_json::json;
@@ -40,44 +40,111 @@ fn read_json(path: &Path) -> Result<Value, String> {
     }
     serde_json::from_slice(&data).map_err(|e| format!("Read {}: {e}", path.display()))
 }
-pub(super) fn protocol_call(reg: &str, dir: &Path, operation: &str, params: Value) -> Result<Value, String> {
-    let nonce = SystemTime::now().duration_since(UNIX_EPOCH).map_err(|e|e.to_string())?.as_nanos();
-    let request = crate::guest_protocol::request(&format!("{}-{nonce}",std::process::id()), operation, params);
+pub(super) fn protocol_call(
+    reg: &str,
+    dir: &Path,
+    operation: &str,
+    params: Value,
+) -> Result<Value, String> {
+    let nonce = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_err(|e| e.to_string())?
+        .as_nanos();
+    let request = crate::guest_protocol::request(
+        &format!("{}-{nonce}", std::process::id()),
+        operation,
+        params,
+    );
     let mut c = wsl(reg)?;
     c.args(["/usr/bin/wsx-guest", "host-call"]);
-    let text = captured(c, dir, "guest-protocol", Some(&serde_json::to_vec(&request).map_err(|e|e.to_string())?), 60)?;
-    if text.len() > 1024 * 1024 { return Err("Guest protocol response exceeds 1 MiB".into()); }
-    crate::guest_protocol::response(&request, serde_json::from_str(&text).map_err(|e|format!("Invalid Guest protocol JSON: {e}"))?)
+    let text = captured(
+        c,
+        dir,
+        "guest-protocol",
+        Some(&serde_json::to_vec(&request).map_err(|e| e.to_string())?),
+        60,
+    )?;
+    if text.len() > 1024 * 1024 {
+        return Err("Guest protocol response exceeds 1 MiB".into());
+    }
+    crate::guest_protocol::response(
+        &request,
+        serde_json::from_str(&text).map_err(|e| format!("Invalid Guest protocol JSON: {e}"))?,
+    )
 }
 
 /// Route a public desktop protocol request through the session-pinned adapter.
 /// This is separate from staging and does not infer desktop or GPU retirement.
 #[allow(dead_code)]
-pub(super) fn protocol_call_v2(reg: &str, dir: &Path, instance: &str, operation: &str, params: Value) -> Result<Value, String> {
-    let nonce = SystemTime::now().duration_since(UNIX_EPOCH).map_err(|e| e.to_string())?.as_nanos();
-    let request = crate::guest_protocol::request(&format!("{}-{nonce}", std::process::id()), operation, params);
+pub(super) fn protocol_call_v2(
+    reg: &str,
+    dir: &Path,
+    instance: &str,
+    operation: &str,
+    params: Value,
+) -> Result<Value, String> {
+    let nonce = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_err(|e| e.to_string())?
+        .as_nanos();
+    let request = crate::guest_protocol::request(
+        &format!("{}-{nonce}", std::process::id()),
+        operation,
+        params,
+    );
     let mut command = wsl(reg)?;
-    command.args(["/usr/bin/python3", "-I", "/usr/lib/wsx/bootstrap-v2.py", "dispatch", "host-call", "--instance", instance]);
-    let text = captured(command, dir, "guest-protocol-v2", Some(&serde_json::to_vec(&request).map_err(|e| e.to_string())?), 60)?;
-    if text.len() > 1024 * 1024 { return Err("Guest protocol response exceeds 1 MiB".into()); }
-    crate::guest_protocol::response(&request, serde_json::from_str(&text).map_err(|e| format!("Invalid Guest protocol JSON: {e}"))?)
+    command.args([
+        "/usr/bin/python3",
+        "-I",
+        "/usr/lib/wsx/bootstrap-v2.py",
+        "dispatch",
+        "host-call",
+        "--instance",
+        instance,
+    ]);
+    let text = captured(
+        command,
+        dir,
+        "guest-protocol-v2",
+        Some(&serde_json::to_vec(&request).map_err(|e| e.to_string())?),
+        60,
+    )?;
+    if text.len() > 1024 * 1024 {
+        return Err("Guest protocol response exceeds 1 MiB".into());
+    }
+    crate::guest_protocol::response(
+        &request,
+        serde_json::from_str(&text).map_err(|e| format!("Invalid Guest protocol JSON: {e}"))?,
+    )
 }
 
 /// Bootstrap v2 is a fixed root-owned Guest endpoint; request data uses stdin.
 /// This transport does not imply adapter activation or desktop admission.
 #[allow(dead_code)]
 pub(super) fn bootstrap_v2_call(reg: &str, dir: &Path, request: &Value) -> Result<Value, String> {
-    let operation = request["operation"].as_str().ok_or("Missing bootstrap operation")?;
-    let id = request["id"].as_str().ok_or("Missing bootstrap request identity")?;
-    let checked = crate::guest_adapter::bootstrap_request(id, operation, request["params"].clone())?;
-    if &checked != request { return Err("Invalid bootstrap request envelope".into()); }
+    let operation = request["operation"]
+        .as_str()
+        .ok_or("Missing bootstrap operation")?;
+    let id = request["id"]
+        .as_str()
+        .ok_or("Missing bootstrap request identity")?;
+    let checked =
+        crate::guest_adapter::bootstrap_request(id, operation, request["params"].clone())?;
+    if &checked != request {
+        return Err("Invalid bootstrap request envelope".into());
+    }
     let input = serde_json::to_vec(request).map_err(|e| e.to_string())?;
-    if input.len() > 24 * 1024 * 1024 { return Err("Bootstrap request exceeds limit".into()); }
+    if input.len() > 24 * 1024 * 1024 {
+        return Err("Bootstrap request exceeds limit".into());
+    }
     let mut command = wsl(reg)?;
     command.args(["/usr/bin/python3", "/usr/lib/wsx/bootstrap-v2.py"]);
     let text = captured(command, dir, "guest-bootstrap-v2", Some(&input), 60)?;
-    if text.len() > 1024 * 1024 { return Err("Guest bootstrap response exceeds limit".into()); }
-    let response: Value = serde_json::from_str(&text).map_err(|e| format!("Invalid Guest bootstrap response: {e}"))?;
+    if text.len() > 1024 * 1024 {
+        return Err("Guest bootstrap response exceeds limit".into());
+    }
+    let response: Value = serde_json::from_str(&text)
+        .map_err(|e| format!("Invalid Guest bootstrap response: {e}"))?;
     crate::guest_adapter::bootstrap_response(request, &response)
 }
 
@@ -85,13 +152,24 @@ pub(super) fn bootstrap_v2_call(reg: &str, dir: &Path, request: &Value) -> Resul
 /// A failure retains any staged bytes or session pin for diagnosis.
 #[allow(dead_code)]
 pub(super) fn prepare_guest_adapter_v2(
-    reg: &str, dir: &Path, instance: &str, implementation: &str,
-    manifest: &[u8], files: &std::collections::BTreeMap<String, Vec<u8>>,
+    reg: &str,
+    dir: &Path,
+    instance: &str,
+    implementation: &str,
+    manifest: &[u8],
+    files: &std::collections::BTreeMap<String, Vec<u8>>,
 ) -> Result<String, String> {
     let digest = stage_guest_adapter_v2(reg, dir, implementation, manifest, files)?;
-    let nonce = SystemTime::now().duration_since(UNIX_EPOCH).map_err(|e| e.to_string())?.as_nanos();
+    let nonce = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_err(|e| e.to_string())?
+        .as_nanos();
     let id = format!("{}-{nonce}", std::process::id());
-    let request = crate::guest_adapter::bootstrap_request(&format!("{id}-pin"), "session.pin", json!({"instance":instance,"sha256":digest}))?;
+    let request = crate::guest_adapter::bootstrap_request(
+        &format!("{id}-pin"),
+        "session.pin",
+        json!({"instance":instance,"sha256":digest}),
+    )?;
     let pin = bootstrap_v2_call(reg, dir, &request)?;
     if pin["sha256"] != digest || pin["instance"] != instance {
         return Err("Guest session pin does not match the requested adapter and session".into());
@@ -100,24 +178,46 @@ pub(super) fn prepare_guest_adapter_v2(
 }
 
 pub(super) fn stage_guest_adapter_v2(
-    reg: &str, dir: &Path, implementation: &str,
-    manifest: &[u8], files: &std::collections::BTreeMap<String, Vec<u8>>,
+    reg: &str,
+    dir: &Path,
+    implementation: &str,
+    manifest: &[u8],
+    files: &std::collections::BTreeMap<String, Vec<u8>>,
 ) -> Result<String, String> {
     use sha2::{Digest, Sha256};
-    let nonce = SystemTime::now().duration_since(UNIX_EPOCH).map_err(|e| e.to_string())?.as_nanos();
+    let nonce = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_err(|e| e.to_string())?
+        .as_nanos();
     let id = format!("{}-{nonce}", std::process::id());
     let digest = format!("{:x}", Sha256::digest(manifest));
-    let request = crate::guest_adapter::admitted_stage_request(&id, manifest, implementation, files)?;
-    let capabilities = crate::guest_adapter::bootstrap_request(&format!("{id}-caps"), "capabilities", json!({}))?;
+    let request =
+        crate::guest_adapter::admitted_stage_request(&id, manifest, implementation, files)?;
+    let capabilities =
+        crate::guest_adapter::bootstrap_request(&format!("{id}-caps"), "capabilities", json!({}))?;
     let capabilities = bootstrap_v2_call(reg, dir, &capabilities)?;
-    if capabilities["bootstrap_major"] != 2 || capabilities["adapter_protocol_major"] != 2 || capabilities["dispatch_supported"] != true || capabilities["activation_supported"] != true {
-        return Err("Guest bootstrap cannot dispatch a pinned adapter; install a compatible image".into());
+    if capabilities["bootstrap_major"] != 2
+        || capabilities["adapter_protocol_major"] != 2
+        || capabilities["dispatch_supported"] != true
+        || capabilities["activation_supported"] != true
+    {
+        return Err(
+            "Guest bootstrap cannot dispatch a pinned adapter; install a compatible image".into(),
+        );
     }
     let staged = bootstrap_v2_call(reg, dir, &request)?;
-    if staged["digest"] != digest { return Err("Guest staged an unexpected adapter identity".into()); }
-    let request = crate::guest_adapter::bootstrap_request(&format!("{id}-select"), "adapter.select", json!({"sha256": digest}))?;
+    if staged["digest"] != digest {
+        return Err("Guest staged an unexpected adapter identity".into());
+    }
+    let request = crate::guest_adapter::bootstrap_request(
+        &format!("{id}-select"),
+        "adapter.select",
+        json!({"sha256": digest}),
+    )?;
     let selected = bootstrap_v2_call(reg, dir, &request)?;
-    if selected["selected"] != digest { return Err("Guest selected an unexpected adapter identity".into()); }
+    if selected["selected"] != digest {
+        return Err("Guest selected an unexpected adapter identity".into());
+    }
     Ok(digest)
 }
 
@@ -147,7 +247,13 @@ fn wsl(reg: &str) -> Result<Command, String> {
 fn guest_adapter_implementation(reg: &str, dir: &Path, plan: &Value) -> Result<String, String> {
     let digest = field(&plan["contract"], "guest_profile_sha256")?;
     let mut command = wsl(reg)?;
-    command.args(["/usr/bin/head", "-c", "65537", "--", "/usr/lib/wsx/guest-profile.json"]);
+    command.args([
+        "/usr/bin/head",
+        "-c",
+        "65537",
+        "--",
+        "/usr/lib/wsx/guest-profile.json",
+    ]);
     // This read may start the distro again after the interactive username prompt.
     // Give it the same cold-start budget as the following Guest bootstrap calls.
     let raw = captured_bytes(command, dir, "guest-profile", None, 60)?;
@@ -258,37 +364,73 @@ fn observe_opaque_buffer(dir: &Path, selected: &Value) -> Result<Value, String> 
     write_new(&exe, bytes)?;
     crate::candidate::reject_reparse(&exe)?;
     let meta = fs::symlink_metadata(&exe).map_err(|e| format!("Inspect opaque probe: {e}"))?;
-    if !meta.is_file() || meta.file_type().is_symlink() || meta.len() == 0 || meta.len() > 32 * 1024 * 1024
-        || crate::catalog::hash_file(&exe, meta.len())? != pin {
+    if !meta.is_file()
+        || meta.file_type().is_symlink()
+        || meta.len() == 0
+        || meta.len() > 32 * 1024 * 1024
+        || crate::catalog::hash_file(&exe, meta.len())? != pin
+    {
         return Err("Extracted opaque probe executable differs from the embedded copy".into());
     }
     let adapter = &selected["vulkan"];
-    let number = |field: &str| adapter[field].as_u64().filter(|n| *n > 0 && *n <= u16::MAX as u64)
-        .ok_or_else(|| format!("Invalid adapter {field}"));
-    let luid = adapter["luid"].as_array().filter(|v| v.len() == 8).ok_or("Invalid adapter LUID")?
-        .iter().map(|v| v.as_u64().filter(|n| *n <= 255).map(|n| format!("{n:02x}"))
-            .ok_or("Invalid adapter LUID byte")).collect::<Result<String, _>>()?;
+    let number = |field: &str| {
+        adapter[field]
+            .as_u64()
+            .filter(|n| *n > 0 && *n <= u16::MAX as u64)
+            .ok_or_else(|| format!("Invalid adapter {field}"))
+    };
+    let luid = adapter["luid"]
+        .as_array()
+        .filter(|v| v.len() == 8)
+        .ok_or("Invalid adapter LUID")?
+        .iter()
+        .map(|v| {
+            v.as_u64()
+                .filter(|n| *n <= 255)
+                .map(|n| format!("{n:02x}"))
+                .ok_or("Invalid adapter LUID byte")
+        })
+        .collect::<Result<String, _>>()?;
     let run = |mode: &str, label: &str| -> Result<String, String> {
         let mut command = Command::new(&exe);
         // Keep the loader on system adapter discovery and avoid inherited layers.
-        for name in ["VK_DRIVER_FILES", "VK_ICD_FILENAMES", "VK_ADD_DRIVER_FILES",
-            "VK_LOADER_DRIVERS_SELECT", "VK_LOADER_DRIVERS_DISABLE", "VK_INSTANCE_LAYERS"] {
+        for name in [
+            "VK_DRIVER_FILES",
+            "VK_ICD_FILENAMES",
+            "VK_ADD_DRIVER_FILES",
+            "VK_LOADER_DRIVERS_SELECT",
+            "VK_LOADER_DRIVERS_DISABLE",
+            "VK_INSTANCE_LAYERS",
+        ] {
             command.env_remove(name);
         }
-        command.args([mode, &format!("{:x}", number("vendor_id")?),
-            &format!("{:x}", number("device_id")?), "0", &luid, "--allow-elevated"]);
+        command.args([
+            mode,
+            &format!("{:x}", number("vendor_id")?),
+            &format!("{:x}", number("device_id")?),
+            "0",
+            &luid,
+            "--allow-elevated",
+        ]);
         captured(command, dir, label, None, 30)
     };
     let raw = run("--allocate", "opaque-buffer-probe")?;
-    let probe: Value = serde_json::from_str(&raw).map_err(|e| format!("Invalid opaque probe output: {e}"))?;
-    let buffer=crate::graphics_diagnostics::opaque_buffer_probe_report(selected, &probe)?;
-    let raw=run("--query-images", "opaque-image-query")?;
-    let lines=raw.lines().collect::<Vec<_>>();
-    if lines.len()!=2 { return Err("Invalid opaque image query output count".into()); }
-    let query: Value=serde_json::from_str(lines[0]).map_err(|e| format!("Invalid opaque image query: {e}"))?;
-    let receipt: Value=serde_json::from_str(lines[1]).map_err(|e| format!("Invalid opaque image receipt: {e}"))?;
-    let image=crate::graphics_diagnostics::opaque_image_query_report(selected, &query, &receipt)?;
-    Ok(json!({"buffer":buffer,"image_query":image,"automatic_selection_performed":false,"runtime_admitted":false}))
+    let probe: Value =
+        serde_json::from_str(&raw).map_err(|e| format!("Invalid opaque probe output: {e}"))?;
+    let buffer = crate::graphics_diagnostics::opaque_buffer_probe_report(selected, &probe)?;
+    let raw = run("--query-images", "opaque-image-query")?;
+    let lines = raw.lines().collect::<Vec<_>>();
+    if lines.len() != 2 {
+        return Err("Invalid opaque image query output count".into());
+    }
+    let query: Value =
+        serde_json::from_str(lines[0]).map_err(|e| format!("Invalid opaque image query: {e}"))?;
+    let receipt: Value =
+        serde_json::from_str(lines[1]).map_err(|e| format!("Invalid opaque image receipt: {e}"))?;
+    let image = crate::graphics_diagnostics::opaque_image_query_report(selected, &query, &receipt)?;
+    Ok(
+        json!({"buffer":buffer,"image_query":image,"automatic_selection_performed":false,"runtime_admitted":false}),
+    )
 }
 
 fn observe_staging_capabilities(dir: &Path, selected: &Value) -> Result<Value, String> {
@@ -299,17 +441,28 @@ fn observe_staging_capabilities(dir: &Path, selected: &Value) -> Result<Value, S
     write_new(&exe, bytes)?;
     crate::candidate::reject_reparse(&exe)?;
     let meta = fs::symlink_metadata(&exe).map_err(|e| format!("Inspect staging probe: {e}"))?;
-    if !meta.is_file() || meta.file_type().is_symlink() || meta.len() == 0 || meta.len() > 32 * 1024 * 1024
-        || crate::catalog::hash_file(&exe, meta.len())? != pin {
+    if !meta.is_file()
+        || meta.file_type().is_symlink()
+        || meta.len() == 0
+        || meta.len() > 32 * 1024 * 1024
+        || crate::catalog::hash_file(&exe, meta.len())? != pin
+    {
         return Err("Extracted staging probe differs from the embedded copy".into());
     }
     let mut command = Command::new(&exe);
     command.current_dir(dir);
-    for name in ["VK_INSTANCE_LAYERS", "VK_LAYER_PATH", "VK_ADD_LAYER_PATH", "VK_LOADER_LAYERS_ENABLE", "VK_LOADER_LAYERS_DISABLE"] {
+    for name in [
+        "VK_INSTANCE_LAYERS",
+        "VK_LAYER_PATH",
+        "VK_ADD_LAYER_PATH",
+        "VK_LOADER_LAYERS_ENABLE",
+        "VK_LOADER_LAYERS_DISABLE",
+    ] {
         command.env_remove(name);
     }
     let raw = captured(command, dir, "staging-capability-probe", None, 30)?;
-    let probe: Value = serde_json::from_str(&raw).map_err(|e| format!("Invalid staging capability output: {e}"))?;
+    let probe: Value = serde_json::from_str(&raw)
+        .map_err(|e| format!("Invalid staging capability output: {e}"))?;
     crate::graphics_diagnostics::staging_prerequisite_report(selected, &probe)
 }
 
@@ -318,15 +471,22 @@ fn observe_staging_capabilities(dir: &Path, selected: &Value) -> Result<Value, S
 /// remain part of desktop startup.
 
 fn identity_executable() -> Result<PathBuf, String> {
-    let current = std::env::current_exe().map_err(|e| format!("Cannot locate WSX executable: {e}"))?;
+    let current =
+        std::env::current_exe().map_err(|e| format!("Cannot locate WSX executable: {e}"))?;
     let executable = current.with_file_name("wsld.exe");
     crate::candidate::reject_reparse(&executable)?;
     let size = fs::metadata(&current).map_err(|e| e.to_string())?.len();
-    let target_size = fs::metadata(&executable).map_err(|e| format!("Cannot locate WSX CLI: {e}"))?.len();
+    let target_size = fs::metadata(&executable)
+        .map_err(|e| format!("Cannot locate WSX CLI: {e}"))?
+        .len();
     if size != 0 && target_size != 0 && is_installed_store_entry(&current)? {
         return Ok(executable);
     }
-    if size == 0 || size != target_size || crate::catalog::hash_file(&current, size)? != crate::catalog::hash_file(&executable, size)? {
+    if size == 0
+        || size != target_size
+        || crate::catalog::hash_file(&current, size)?
+            != crate::catalog::hash_file(&executable, size)?
+    {
         return Err("WSX CLI differs from the running product executable".into());
     }
     Ok(executable)
@@ -338,8 +498,14 @@ fn is_installed_store_entry(current: &Path) -> Result<bool, String> {
         fn GetCurrentPackageFamilyName(length: *mut u32, name: *mut u16) -> i32;
         fn GetCurrentPackagePath(length: *mut u32, path: *mut u16) -> i32;
     }
-    if !current.file_name().and_then(|name| name.to_str())
-        .is_some_and(|name| ["wsxdesk.exe", "wsx-elevated.exe"].iter().any(|entry| name.eq_ignore_ascii_case(entry)))
+    if !current
+        .file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| {
+            ["wsxdesk.exe", "wsx-elevated.exe"]
+                .iter()
+                .any(|entry| name.eq_ignore_ascii_case(entry))
+        })
     {
         return Ok(false);
     }
@@ -362,12 +528,19 @@ fn is_installed_store_entry(current: &Path) -> Result<bool, String> {
         return Err(format!("Cannot read the WSX Store package path: {result}"));
     }
     let package = PathBuf::from(String::from_utf16_lossy(&package[..length as usize - 1]));
-    let directory = current.parent().ok_or("Cannot locate the WSX package directory")?;
-    Ok(package.as_os_str().to_string_lossy().eq_ignore_ascii_case(&directory.as_os_str().to_string_lossy()))
+    let directory = current
+        .parent()
+        .ok_or("Cannot locate the WSX package directory")?;
+    Ok(package
+        .as_os_str()
+        .to_string_lossy()
+        .eq_ignore_ascii_case(&directory.as_os_str().to_string_lossy()))
 }
 
 fn require_dynamic_rendering(adapter: &Value) -> Result<(), String> {
-    let name = adapter["name"].as_str().unwrap_or("the active display adapter");
+    let name = adapter["name"]
+        .as_str()
+        .unwrap_or("the active display adapter");
     match adapter["dynamic_rendering"].as_bool() {
         Some(true) => Ok(()),
         Some(false) => Err(format!(
@@ -384,28 +557,48 @@ pub(crate) fn install_graphics_preflight() -> Result<(), String> {
         fn GetVolumePathNameW(path: *const u16, volume: *mut u16, length: u32) -> i32;
         fn GetDriveTypeW(volume: *const u16) -> u32;
     }
-    let executable = std::env::current_exe().map_err(|e| format!("Cannot locate WSX executable: {e}"))?;
-    let package = executable.parent().ok_or("Cannot locate WSX package directory")?;
+    let executable =
+        std::env::current_exe().map_err(|e| format!("Cannot locate WSX executable: {e}"))?;
+    let package = executable
+        .parent()
+        .ok_or("Cannot locate WSX package directory")?;
     let wide: Vec<u16> = package.as_os_str().encode_wide().chain(Some(0)).collect();
     let mut volume = [0u16; 32768];
     if unsafe { GetVolumePathNameW(wide.as_ptr(), volume.as_mut_ptr(), volume.len() as u32) } == 0
-        || unsafe { GetDriveTypeW(volume.as_ptr()) } != 3 {
+        || unsafe { GetDriveTypeW(volume.as_ptr()) } != 3
+    {
         return Err("Cannot check graphics: WSX must run from a local fixed drive. Move the complete WSX package to a local drive and try again.".into());
     }
     let diagnostics = crate::store::data_root()?.join("diagnostics");
     crate::candidate::reject_reparse(&diagnostics)?;
-    fs::create_dir_all(&diagnostics).map_err(|e| format!("Cannot prepare graphics diagnostics: {e}"))?;
+    fs::create_dir_all(&diagnostics)
+        .map_err(|e| format!("Cannot prepare graphics diagnostics: {e}"))?;
     crate::candidate::reject_reparse(&diagnostics)?;
-    let nonce = SystemTime::now().duration_since(UNIX_EPOCH).map_err(|e| e.to_string())?.as_nanos();
+    let nonce = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_err(|e| e.to_string())?
+        .as_nanos();
     let dir = diagnostics.join(format!("install-graphics-{}-{nonce}", std::process::id()));
     fs::create_dir(&dir).map_err(|e| format!("Cannot create graphics diagnostics: {e}"))?;
     let identity = identity_executable()?;
     let read_inventory = |kind: &str| -> Result<Value, String> {
         let mut command = Command::new(&identity);
         command.args(["--internal-graphics-identity", kind]);
-        for variable in ["VK_DRIVER_FILES", "VK_ICD_FILENAMES", "VK_ADD_DRIVER_FILES", "VK_INSTANCE_LAYERS", "VK_LAYER_PATH", "VK_ADD_LAYER_PATH"] { command.env_remove(variable); }
-        let text = captured(command, &dir, kind, None, 30).map_err(|e| format!("Cannot check graphics adapter: {e}. Check your Vulkan graphics driver."))?;
-        serde_json::from_str(&text).map_err(|e| format!("Cannot read graphics adapter inventory: {e}"))
+        for variable in [
+            "VK_DRIVER_FILES",
+            "VK_ICD_FILENAMES",
+            "VK_ADD_DRIVER_FILES",
+            "VK_INSTANCE_LAYERS",
+            "VK_LAYER_PATH",
+            "VK_ADD_LAYER_PATH",
+        ] {
+            command.env_remove(variable);
+        }
+        let text = captured(command, &dir, kind, None, 30).map_err(|e| {
+            format!("Cannot check graphics adapter: {e}. Check your Vulkan graphics driver.")
+        })?;
+        serde_json::from_str(&text)
+            .map_err(|e| format!("Cannot read graphics adapter inventory: {e}"))
     };
     let paths = read_inventory("display")?;
     let devices = read_inventory("vulkan")?;
@@ -416,39 +609,78 @@ pub(crate) fn install_graphics_preflight() -> Result<(), String> {
     let probe = dir.join("opaque-query.exe");
     write_new(&probe, bytes)?;
     let adapter = &selected["vulkan"];
-    let number = |field: &str| adapter[field].as_u64().filter(|n| *n > 0 && *n <= u16::MAX as u64)
-        .ok_or_else(|| format!("Cannot determine graphics adapter {field}"));
-    let luid = adapter["luid"].as_array().filter(|v| v.len() == 8).ok_or("Cannot determine graphics adapter LUID")?
-        .iter().map(|v| v.as_u64().filter(|n| *n <= 255).map(|n| format!("{n:02x}")).ok_or("Invalid graphics adapter LUID"))
+    let number = |field: &str| {
+        adapter[field]
+            .as_u64()
+            .filter(|n| *n > 0 && *n <= u16::MAX as u64)
+            .ok_or_else(|| format!("Cannot determine graphics adapter {field}"))
+    };
+    let luid = adapter["luid"]
+        .as_array()
+        .filter(|v| v.len() == 8)
+        .ok_or("Cannot determine graphics adapter LUID")?
+        .iter()
+        .map(|v| {
+            v.as_u64()
+                .filter(|n| *n <= 255)
+                .map(|n| format!("{n:02x}"))
+                .ok_or("Invalid graphics adapter LUID")
+        })
         .collect::<Result<String, _>>()?;
     let mut command = Command::new(&probe);
-    for variable in ["VK_DRIVER_FILES", "VK_ICD_FILENAMES", "VK_ADD_DRIVER_FILES", "VK_INSTANCE_LAYERS", "VK_LAYER_PATH", "VK_ADD_LAYER_PATH"] { command.env_remove(variable); }
-    command.args(["--query-images", &format!("{:x}", number("vendor_id")?), &format!("{:x}", number("device_id")?), "0", &luid, "--allow-elevated"]);
+    for variable in [
+        "VK_DRIVER_FILES",
+        "VK_ICD_FILENAMES",
+        "VK_ADD_DRIVER_FILES",
+        "VK_INSTANCE_LAYERS",
+        "VK_LAYER_PATH",
+        "VK_ADD_LAYER_PATH",
+    ] {
+        command.env_remove(variable);
+    }
+    command.args([
+        "--query-images",
+        &format!("{:x}", number("vendor_id")?),
+        &format!("{:x}", number("device_id")?),
+        "0",
+        &luid,
+        "--allow-elevated",
+    ]);
     let image_result = captured(command, &dir, "opaque-image-query", None, 30).and_then(|raw| {
         let lines: Vec<_> = raw.lines().collect();
-        if lines.len() != 2 { return Err("Invalid opaque image query output".into()); }
-        let query = serde_json::from_str(lines[0]).map_err(|e| format!("Invalid image query: {e}"))?;
-        let receipt = serde_json::from_str(lines[1]).map_err(|e| format!("Invalid image receipt: {e}"))?;
+        if lines.len() != 2 {
+            return Err("Invalid opaque image query output".into());
+        }
+        let query =
+            serde_json::from_str(lines[0]).map_err(|e| format!("Invalid image query: {e}"))?;
+        let receipt =
+            serde_json::from_str(lines[1]).map_err(|e| format!("Invalid image receipt: {e}"))?;
         crate::graphics_diagnostics::opaque_image_query_report(&selected, &query, &receipt)
     });
-    if image_result.as_ref().is_ok_and(|image| image["linear_bgra8"] == true && image["linear_rgba8"] == true) {
+    if image_result
+        .as_ref()
+        .is_ok_and(|image| image["linear_bgra8"] == true && image["linear_rgba8"] == true)
+    {
         eprintln!("Graphics capability precheck: zero-copy image requirements observed; final admission occurs at desktop startup.");
         return Ok(());
     }
-    let opaque = image_result.map(|image| image["linear_bgra8"] == true && image["linear_rgba8"] == true);
-    let staging = observe_staging_capabilities(&dir, &selected).map(|result| result["staging_necessary_conditions_observed"] == true);
+    let opaque =
+        image_result.map(|image| image["linear_bgra8"] == true && image["linear_rgba8"] == true);
+    let staging = observe_staging_capabilities(&dir, &selected)
+        .map(|result| result["staging_necessary_conditions_observed"] == true);
     let path = crate::install_preflight::graphics_decision(opaque, staging)?;
     eprintln!("Graphics capability precheck: {path} requirements observed; final admission occurs at desktop startup.");
     Ok(())
 }
-
 
 fn adapter(dir: &Path, action: &str, args: &[&str]) -> Result<Value, String> {
     // Use the adapter bundled with this Core, retaining older diagnostic files.
     use sha2::{Digest, Sha256};
     let bytes = include_bytes!("platform/desktop.ps1");
     let script = dir.join(format!("desktop-{:x}.ps1", Sha256::digest(bytes)));
-    if !script.try_exists().map_err(|e| e.to_string())? { write_new(&script, bytes)?; }
+    if !script.try_exists().map_err(|e| e.to_string())? {
+        write_new(&script, bytes)?;
+    }
     crate::candidate::reject_reparse(&script)?;
     if fs::read(&script).map_err(|e| e.to_string())?.as_slice() != bytes {
         return Err("Windows observation adapter differs from this Core".into());
@@ -467,15 +699,37 @@ fn adapter(dir: &Path, action: &str, args: &[&str]) -> Result<Value, String> {
     .args(args);
     if action == "Inspect" {
         c.arg("-IdentityExecutable").arg(identity_executable()?);
-        for variable in ["VK_DRIVER_FILES", "VK_ICD_FILENAMES", "VK_ADD_DRIVER_FILES", "VK_INSTANCE_LAYERS", "VK_LAYER_PATH", "VK_ADD_LAYER_PATH"] { c.env_remove(variable); }
+        for variable in [
+            "VK_DRIVER_FILES",
+            "VK_ICD_FILENAMES",
+            "VK_ADD_DRIVER_FILES",
+            "VK_INSTANCE_LAYERS",
+            "VK_LAYER_PATH",
+            "VK_ADD_LAYER_PATH",
+        ] {
+            c.env_remove(variable);
+        }
     }
     serde_json::from_str(&captured(c, dir, action, None, 30)?)
         .map_err(|e| format!("Invalid Windows adapter response: {e}"))
 }
 
-fn launch_native(dir: &Path, exe: &Path, vm: &str, instance: &str, sync_fd: bool, opaque_modifier: u8) -> Result<Value, String> {
+fn launch_native(
+    dir: &Path,
+    exe: &Path,
+    vm: &str,
+    instance: &str,
+    sync_fd: bool,
+    opaque_modifier: u8,
+) -> Result<Value, String> {
     let vm = format!("{{{}}}", vm.trim_matches(['{', '}']));
-    let (child, created) = crate::platform::process::spawn_graphics(exe, &["--direct", &vm, instance], dir, sync_fd, opaque_modifier)?;
+    let (child, created) = crate::platform::process::spawn_graphics(
+        exe,
+        &["--direct", &vm, instance],
+        dir,
+        sync_fd,
+        opaque_modifier,
+    )?;
     let receipt = json!({"pid":child.id(),"creation_filetime":created,"vm":vm,"instance":instance,"executable":exe,
         "log":if exe.parent() == Some(dir) { std::env::temp_dir() } else { dir.to_path_buf() }.join(format!("wsx-native-{instance}.log"))});
     write_new(
@@ -485,9 +739,6 @@ fn launch_native(dir: &Path, exe: &Path, vm: &str, instance: &str, sync_fd: bool
     // Dropping a Windows Child closes this handle; it does not terminate the Owner.
     Ok(receipt)
 }
-
-
-
 
 fn guest_path(reg: &str, path: &Path, dir: &Path) -> Result<String, String> {
     let mut c = wsl(reg)?;
@@ -510,7 +761,11 @@ fn stage_browser_interop(
         .join("guest-graphics")
         .join("venus-linux-x64");
     let guest_package = if paired_graphics && package.try_exists().map_err(|e| e.to_string())? {
-        for filename in ["build-manifest.json", "libvulkan_virtio.so", "virtio_icd.json"] {
+        for filename in [
+            "build-manifest.json",
+            "libvulkan_virtio.so",
+            "virtio_icd.json",
+        ] {
             crate::candidate::reject_reparse(&package.join(filename))?;
         }
         guest_path(reg, &package, dir)?
@@ -593,8 +848,15 @@ fn previous_retired(
 ) -> Result<Value, String> {
     previous_retired_pointer(read_json(active)?, states, item, 0)
 }
-fn previous_retired_pointer(pointer:Value, states:&Path, item:&crate::store::Instance, depth:u8) -> Result<Value,String> {
-    if depth >= 8 {return Err("Pre-Native recovery history exceeds limit".into());}
+fn previous_retired_pointer(
+    pointer: Value,
+    states: &Path,
+    item: &crate::store::Instance,
+    depth: u8,
+) -> Result<Value, String> {
+    if depth >= 8 {
+        return Err("Pre-Native recovery history exceeds limit".into());
+    }
     let dir = Path::new(field(&pointer, "directory")?);
     crate::candidate::reject_reparse(dir)?;
     if pointer["id"] != item.id
@@ -603,23 +865,37 @@ fn previous_retired_pointer(pointer:Value, states:&Path, item:&crate::store::Ins
     {
         return Err("Previous desktop ownership pointer mismatch".into());
     }
-    if !dir.join("native.json").try_exists().map_err(|e|e.to_string())? {
+    if !dir
+        .join("native.json")
+        .try_exists()
+        .map_err(|e| e.to_string())?
+    {
         let source_record = dir.join("component-source.json");
         let component_source = if source_record.try_exists().map_err(|e| e.to_string())? {
             let source = read_json(&source_record)?;
             PathBuf::from(field(&source, "directory")?)
-        } else { dir.to_path_buf() };
-        if dir.join("native-start.intent").try_exists().map_err(|e|e.to_string())?
-            || crate::graphics::verify_reference(&component_source,"6.18.54.1-microsoft-standard-WSL2")?["pci_owner_configuration_abi"] != 2 {
+        } else {
+            dir.to_path_buf()
+        };
+        if dir
+            .join("native-start.intent")
+            .try_exists()
+            .map_err(|e| e.to_string())?
+            || crate::graphics::verify_reference(
+                &component_source,
+                "6.18.54.1-microsoft-standard-WSL2",
+            )?["pci_owner_configuration_abi"]
+                != 2
+        {
             return Err("Uncertain Native creation cannot be retried automatically".into());
         }
-        let previous=read_json(&dir.join("previous-lifetime.json"))?;
+        let previous = read_json(&dir.join("previous-lifetime.json"))?;
         if previous["native_retirement_confirmed"] != true {
             return Err("Pre-Native retry requires independently retired prior lifetime".into());
         }
         // ABI 2 recycling only archives a verified old descriptor. Re-observe
         // the prior process and retirement log; a stale pointer is not liveness.
-        return previous_retired_pointer(previous["pointer"].clone(),states,item,depth+1);
+        return previous_retired_pointer(previous["pointer"].clone(), states, item, depth + 1);
     }
     let native = read_json(&dir.join("native.json"))?;
     let observed = adapter(dir, "Observe", &[])?;
@@ -631,17 +907,28 @@ fn previous_retired_pointer(pointer:Value, states:&Path, item:&crate::store::Ins
             .as_bool()
             .ok_or("Missing previous native liveness")?,
     );
-    let reboot_recovered = lifecycle != "native_retired" && super::reboot_recovery_admitted(
-        native["creation_filetime"].as_str().and_then(|v| v.parse().ok()).unwrap_or(0),
-        observed["windows_boot_filetime"].as_str().and_then(|v| v.parse().ok()).unwrap_or(0),
-        observed["running"] != false, observed["old_vm_present"] != false,
-        observed.get("vm_query_error").is_some_and(Value::is_null),
-    );
-    let generation_recovered = lifecycle != "native_retired" && !reboot_recovered
+    let reboot_recovered = lifecycle != "native_retired"
+        && super::reboot_recovery_admitted(
+            native["creation_filetime"]
+                .as_str()
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(0),
+            observed["windows_boot_filetime"]
+                .as_str()
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(0),
+            observed["running"] != false,
+            observed["old_vm_present"] != false,
+            observed.get("vm_query_error").is_some_and(Value::is_null),
+        );
+    let generation_recovered = lifecycle != "native_retired"
+        && !reboot_recovered
         && super::vm_generation_recovery_admitted(&observed);
     let recovered = reboot_recovered || generation_recovered;
     if !recovered {
-        if let Some(reason) = super::restart_rejection(lifecycle) { return Err(reason.into()); }
+        if let Some(reason) = super::restart_rejection(lifecycle) {
+            return Err(reason.into());
+        }
     }
     let profile = read_json(&dir.join("wsx-runtime.json"))?;
     if profile["distribution"] != item.registration {
@@ -653,7 +940,10 @@ fn previous_retired_pointer(pointer:Value, states:&Path, item:&crate::store::Ins
     let retired_before_prepare = lifecycle == "native_retired"
         && profile["guest_protocol_major"] == 2
         && !prepared_path.try_exists().map_err(|e| e.to_string())?
-        && !dir.join("session-pid.json").try_exists().map_err(|e| e.to_string())?;
+        && !dir
+            .join("session-pid.json")
+            .try_exists()
+            .map_err(|e| e.to_string())?;
     let prepared = if recovered || retired_before_prepare {
         // Guest preflight still refuses any retained descriptor without its preparation receipt.
         Value::Null
@@ -763,14 +1053,19 @@ fn start_with_registration(
 
     drop(store); // Installation facts are copied; do not lock the index during graphics startup.
     let registrations = crate::platform::registration::list()?;
-    let registration = registrations.iter().find(|r| r.name.eq_ignore_ascii_case(&item.registration))
+    let registration = registrations
+        .iter()
+        .find(|r| r.name.eq_ignore_ascii_case(&item.registration))
         .ok_or("Owned WSL registration is missing")?;
     let compatibility = distro::import_compatibility(&item, &registration.guid)?;
     if item.distribution == "WSX-cachyos-plasma" {
         crate::cpu::admit(&json!({"architecture_level":"x86-64-v3"}))?;
     }
     crate::compatibility::verify_runtime(runtime, &compatibility)?;
-    let multi_owner=crate::graphics::verify_reference(runtime,"6.18.54.1-microsoft-standard-WSL2")?["pci_owner_configuration_abi"] == 2;
+    let multi_owner =
+        crate::graphics::verify_reference(runtime, "6.18.54.1-microsoft-standard-WSL2")?
+            ["pci_owner_configuration_abi"]
+            == 2;
     // Lock ordering is registration -> machine admission -> legacy bootstrap.
     // Hold both admission locks through Owner creation and startup observation.
     let _machine_admission = crate::platform::desktop_lock::Lock::machine_bootstrap()?;
@@ -779,19 +1074,34 @@ fn start_with_registration(
     // is held. The legacy runtime continues to supply the Guest module group.
 
     let product_root = {
-        let executable = std::env::current_exe().map_err(|e| format!("Locate product executable: {e}"))?;
-        let parent = executable.parent().ok_or("Product executable has no directory")?;
+        let executable =
+            std::env::current_exe().map_err(|e| format!("Locate product executable: {e}"))?;
+        let parent = executable
+            .parent()
+            .ok_or("Product executable has no directory")?;
         let candidate = parent.join("graphics").join("product");
-        if candidate.try_exists().map_err(|e| format!("Inspect product graphics bundles: {e}"))? {
+        if candidate
+            .try_exists()
+            .map_err(|e| format!("Inspect product graphics bundles: {e}"))?
+        {
             crate::candidate::reject_reparse(&candidate)?;
             let wide: Vec<u16> = candidate.as_os_str().encode_wide().chain(Some(0)).collect();
             let mut product_volume = [0u16; 32768];
-            if unsafe { GetVolumePathNameW(wide.as_ptr(), product_volume.as_mut_ptr(), product_volume.len() as u32) } == 0
-                || unsafe { GetDriveTypeW(product_volume.as_ptr()) } != 3 {
+            if unsafe {
+                GetVolumePathNameW(
+                    wide.as_ptr(),
+                    product_volume.as_mut_ptr(),
+                    product_volume.len() as u32,
+                )
+            } == 0
+                || unsafe { GetDriveTypeW(product_volume.as_ptr()) } != 3
+            {
                 return Err("Product graphics bundles require a local fixed volume".into());
             }
             Some(candidate)
-        } else { None }
+        } else {
+            None
+        }
     };
 
     crate::candidate::reject_reparse(&item.disk_directory)?;
@@ -811,18 +1121,37 @@ fn start_with_registration(
     let dir = states.join(format!("{id}-{nonce}"));
     fs::create_dir(&dir).map_err(|e| e.to_string())?;
     fs::create_dir(dir.join("guest")).map_err(|e| e.to_string())?;
-    let catalogued_product = product_root.as_ref().is_some_and(|root| runtime == root.join("zero-copy"));
+    let catalogued_product = product_root
+        .as_ref()
+        .is_some_and(|root| runtime == root.join("zero-copy"));
     if !catalogued_product {
         let files = read_json(&runtime.join("verified-files.json"))?;
         let reference_digest = crate::graphics::reference_receipt_digest(runtime)?;
         for file in files.as_object().ok_or("Invalid reference receipt")?.keys() {
-            if crate::graphics::omitted_reference_file(&reference_digest, file) { continue; }
-            if product_root.is_some() && ["wsx-native-host.exe", "wsx-input-host.exe", "libvirglrenderer-1.dll", "libepoxy-0.dll"].contains(&file.as_str()) { continue; }
+            if crate::graphics::omitted_reference_file(&reference_digest, file) {
+                continue;
+            }
+            if product_root.is_some()
+                && [
+                    "wsx-native-host.exe",
+                    "wsx-input-host.exe",
+                    "libvirglrenderer-1.dll",
+                    "libepoxy-0.dll",
+                ]
+                .contains(&file.as_str())
+            {
+                continue;
+            }
             fs::copy(runtime.join(file), dir.join(file)).map_err(|e| e.to_string())?;
         }
-        fs::copy(runtime.join("verified-files.json"), dir.join("verified-files.json"))
-            .map_err(|e| e.to_string())?;
-        if product_root.is_none() { crate::graphics::verify_reference(&dir, "6.18.54.1-microsoft-standard-WSL2")?; }
+        fs::copy(
+            runtime.join("verified-files.json"),
+            dir.join("verified-files.json"),
+        )
+        .map_err(|e| e.to_string())?;
+        if product_root.is_none() {
+            crate::graphics::verify_reference(&dir, "6.18.54.1-microsoft-standard-WSL2")?;
+        }
     }
     // An independently pinned diagnostic group can be tested without changing
     // the verified Host/renderer receipt. Its Guest admission remains separate.
@@ -838,23 +1167,42 @@ fn start_with_registration(
             return Err("Independent module group manifest mismatch".into());
         }
         let group = read_json(&manifest)?;
-        let files = group["files"].as_object().ok_or("Invalid module group files")?;
-        let names = ["drm_kms_helper.ko", "virtio_dma_buf.ko", "virtio-gpu.ko", "virtio_msg.ko", "virtio_msg_vsock.ko", "wsx_virtio_msg_pci.ko"];
-        if files.len() != names.len() || group["owner_configuration_abi"] != 2 { return Err("Invalid module group contract".into()); }
+        let files = group["files"]
+            .as_object()
+            .ok_or("Invalid module group files")?;
+        let names = [
+            "drm_kms_helper.ko",
+            "virtio_dma_buf.ko",
+            "virtio-gpu.ko",
+            "virtio_msg.ko",
+            "virtio_msg_vsock.ko",
+            "wsx_virtio_msg_pci.ko",
+        ];
+        if files.len() != names.len() || group["owner_configuration_abi"] != 2 {
+            return Err("Invalid module group contract".into());
+        }
         let dest = dir.join("module-group");
         fs::create_dir(&dest).map_err(|e| e.to_string())?;
         for name in names {
             let entry = files.get(name).ok_or("Missing module group file")?;
             let size = entry["bytes"].as_u64().ok_or("Missing module group size")?;
-            let expected = entry["sha256"].as_str().ok_or("Missing module group hash")?;
+            let expected = entry["sha256"]
+                .as_str()
+                .ok_or("Missing module group hash")?;
             let source = group_source.join(name);
             crate::candidate::reject_reparse(&source)?;
-            if crate::catalog::hash_file(&source, size)? != expected { return Err(format!("Module group mismatch: {name}")); }
+            if crate::catalog::hash_file(&source, size)? != expected {
+                return Err(format!("Module group mismatch: {name}"));
+            }
             fs::copy(source, dest.join(name)).map_err(|e| e.to_string())?;
-            if crate::catalog::hash_file(&dest.join(name), size)? != expected { return Err(format!("Staged module group mismatch: {name}")); }
+            if crate::catalog::hash_file(&dest.join(name), size)? != expected {
+                return Err(format!("Staged module group mismatch: {name}"));
+            }
         }
         fs::copy(&manifest, dest.join("module-group.json")).map_err(|e| e.to_string())?;
-        if crate::catalog::hash_file(&dest.join("module-group.json"), size)? != group_pin { return Err("Staged module group manifest mismatch".into()); }
+        if crate::catalog::hash_file(&dest.join("module-group.json"), size)? != group_pin {
+            return Err("Staged module group manifest mismatch".into());
+        }
         module_manifest_sha256 = Some(group_pin);
     }
     for (name, bytes) in [
@@ -931,29 +1279,45 @@ fn start_inner(
         || previous["recovered_after_vm_and_host_exit"] == true;
     let device_previous = if fresh_recovery {
         Value::Null
-    } else { previous.clone() };
+    } else {
+        previous.clone()
+    };
     let reg = &item.registration;
     let mut boot = wsl(reg)?;
     boot.arg("/usr/bin/true");
     captured(boot, dir, "guest-boot", None, 30)?;
-    let mut inspect_args=vec!["-Registration",reg.as_str()];
-    if multi_owner {inspect_args.push("-AllowConcurrent");}
+    let mut inspect_args = vec!["-Registration", reg.as_str()];
+    if multi_owner {
+        inspect_args.push("-AllowConcurrent");
+    }
     let observed = adapter(dir, "Inspect", &inspect_args).map_err(|error| {
         // captured() returns the stderr path, not its contents. Read at most
         // 64 KiB from this exact diagnostics directory; never echo raw stderr.
-        let stderr = error.rsplit_once("diagnostics: ").and_then(|(_, path)| {
-            let path = Path::new(path);
-            if path.parent() != Some(dir) { return None; }
-            crate::candidate::reject_reparse(path).ok()?;
-            let mut bytes = Vec::new();
-            File::open(path).ok()?.take(65536).read_to_end(&mut bytes).ok()?;
-            Some(String::from_utf8_lossy(&bytes).into_owned())
-        }).unwrap_or_default();
+        let stderr = error
+            .rsplit_once("diagnostics: ")
+            .and_then(|(_, path)| {
+                let path = Path::new(path);
+                if path.parent() != Some(dir) {
+                    return None;
+                }
+                crate::candidate::reject_reparse(path).ok()?;
+                let mut bytes = Vec::new();
+                File::open(path)
+                    .ok()?
+                    .take(65536)
+                    .read_to_end(&mut bytes)
+                    .ok()?;
+                Some(String::from_utf8_lossy(&bytes).into_owned())
+            })
+            .unwrap_or_default();
         crate::graphics_diagnostics::inventory_failure_reason(&stderr, &error)
     })?;
     if previous["recovered_after_vm_and_host_exit"] == true {
-        let expected=field(&previous["recovery_observation"],"current_vm_id")?;
-        if !field(&observed,"vm")?.trim_matches(['{','}']).eq_ignore_ascii_case(expected) {
+        let expected = field(&previous["recovery_observation"], "current_vm_id")?;
+        if !field(&observed, "vm")?
+            .trim_matches(['{', '}'])
+            .eq_ignore_ascii_case(expected)
+        {
             return Err("WSL VM changed during recovery admission; recheck the lifetime".into());
         }
     }
@@ -984,34 +1348,66 @@ fn start_inner(
         &serde_json::to_vec_pretty(&observed).map_err(|e| e.to_string())?,
     )?;
     let use_v2 = compatibility["contract"]["guest_bootstrap_major"] == 2;
-    let pinned_instance = field(&observed, "instance")?.trim_matches(['{', '}']).to_ascii_lowercase();
+    let pinned_instance = field(&observed, "instance")?
+        .trim_matches(['{', '}'])
+        .to_ascii_lowercase();
     if use_v2 {
-        if check_only { return Err("Guest v2 restart-check does not stage or pin adapters; use normal startup after reviewing diagnostics".into()); }
+        if check_only {
+            return Err("Guest v2 restart-check does not stage or pin adapters; use normal startup after reviewing diagnostics".into());
+        }
         let implementation = guest_adapter_implementation(reg, dir, &compatibility)?;
         let implementation = implementation.as_str();
-        let executable = std::env::current_exe().map_err(|e| format!("Locate product executable: {e}"))?;
-        let base = executable.parent().ok_or("Product executable has no directory")?;
+        let executable =
+            std::env::current_exe().map_err(|e| format!("Locate product executable: {e}"))?;
+        let base = executable
+            .parent()
+            .ok_or("Product executable has no directory")?;
         let bundle = base.join("guest-adapters").join(implementation);
-        let (manifest, files) = crate::guest_adapter::load_admitted_bundle(&bundle, implementation)?;
-        let pin = prepare_guest_adapter_v2(reg, dir, &pinned_instance, implementation, &manifest, &files)?;
-        write_new(&dir.join("guest-adapter.json"), &serde_json::to_vec(&json!({"instance":pinned_instance,"sha256":pin,"implementation":implementation})).map_err(|e| e.to_string())?)?;
+        let (manifest, files) =
+            crate::guest_adapter::load_admitted_bundle(&bundle, implementation)?;
+        let pin = prepare_guest_adapter_v2(
+            reg,
+            dir,
+            &pinned_instance,
+            implementation,
+            &manifest,
+            &files,
+        )?;
+        write_new(
+            &dir.join("guest-adapter.json"),
+            &serde_json::to_vec(
+                &json!({"instance":pinned_instance,"sha256":pin,"implementation":implementation}),
+            )
+            .map_err(|e| e.to_string())?,
+        )?;
     }
-
 
     let mut machine_paths = crate::graphics::MachineGraphicsPaths::Empty;
     let mut observed_guest_capabilities: Option<Value> = None;
     let mut linear_guest_verified = false;
     let mut linear_only_guest = false;
     if multi_owner {
-        let capabilities = if use_v2 { protocol_call_v2(reg, dir, &pinned_instance, "capabilities", json!({}))? }
-                           else { protocol_call(reg, dir, "capabilities", json!({}))? };
+        let capabilities = if use_v2 {
+            protocol_call_v2(reg, dir, &pinned_instance, "capabilities", json!({}))?
+        } else {
+            protocol_call(reg, dir, "capabilities", json!({}))?
+        };
         observed_guest_capabilities = Some(capabilities.clone());
-        let linear_advertised = crate::guest_protocol::linear_preflight_advertised(&capabilities, 0)?;
-        linear_only_guest = use_v2 && capabilities["capabilities"].as_array()
-            .is_some_and(|entries| entries.contains(&json!("graphics.linear-only-v1")));
-        if compatibility["contract"]["required_capabilities"].as_array()
-            .is_some_and(|entries| entries.contains(&json!("graphics.linear-only-v1"))) && !linear_only_guest {
-            return Err("The installed Guest did not advertise its required LINEAR-only graphics mode".into());
+        let linear_advertised =
+            crate::guest_protocol::linear_preflight_advertised(&capabilities, 0)?;
+        linear_only_guest = use_v2
+            && capabilities["capabilities"]
+                .as_array()
+                .is_some_and(|entries| entries.contains(&json!("graphics.linear-only-v1")));
+        if compatibility["contract"]["required_capabilities"]
+            .as_array()
+            .is_some_and(|entries| entries.contains(&json!("graphics.linear-only-v1")))
+            && !linear_only_guest
+        {
+            return Err(
+                "The installed Guest did not advertise its required LINEAR-only graphics mode"
+                    .into(),
+            );
         }
 
         #[allow(unused_mut)]
@@ -1022,9 +1418,9 @@ fn start_inner(
         if linear_advertised && compatibility["source"] == "release-declaration" {
             // Query the installed Guest, never the diagnostic shadow. This is
             // read-only and cannot turn a failed query into staging support.
-            let contract=&compatibility["contract"];
-            let minimum=contract["guest_protocol_minor"].as_u64();
-            let profile=contract["guest_profile_sha256"].as_str();
+            let contract = &compatibility["contract"];
+            let minimum = contract["guest_protocol_minor"].as_u64();
+            let profile = contract["guest_profile_sha256"].as_str();
             let result=match (minimum,profile) {
                 (Some(minimum),Some(profile)) => (if use_v2 { protocol_call_v2(reg,dir,&pinned_instance,"desktop.preflight",
                     json!({"contract":contract,"require_idle":false,"requested_sharing_path":"linear-v1"})) }
@@ -1035,28 +1431,40 @@ fn start_inner(
             match result {
                 Ok(_) => {
                     linear_guest_verified = true;
-                    guest_graphics_observation["linear_preflight_verified"]=json!(true);
-                    guest_graphics_observation["scope"]=json!("Installed Guest preflight verified; no staging pair or GPU admission");
+                    guest_graphics_observation["linear_preflight_verified"] = json!(true);
+                    guest_graphics_observation["scope"] = json!(
+                        "Installed Guest preflight verified; no staging pair or GPU admission"
+                    );
                 }
-                Err(error) => guest_graphics_observation["linear_preflight_error"]=json!(error),
+                Err(error) => guest_graphics_observation["linear_preflight_error"] = json!(error),
             }
         }
-        let _ = write_new(&dir.join("guest-graphics-observation.json"),
-            &serde_json::to_vec_pretty(&guest_graphics_observation).map_err(|e| e.to_string())?);
+        let _ = write_new(
+            &dir.join("guest-graphics-observation.json"),
+            &serde_json::to_vec_pretty(&guest_graphics_observation).map_err(|e| e.to_string())?,
+        );
         crate::guest_protocol::negotiate(
             &capabilities, &["graphics.distro-device-view-v1".to_owned(), "graphics.distro-input-view-v1".to_owned()], 0,
         ).map_err(|e| format!("PCI Owner ABI 2 requires distro-local Guest graphics and input isolation: {e}; rebuild the rootfs or use a qualified test overlay"))?;
         // The bootstrap mutex is already held: validate every live peer and its
         // Guest capabilities before admitting another device.
-        write_new(&dir.join("discovery.ps1"), include_bytes!("platform/desktop-discovery.ps1"))?;
-        let root=dir.parent().and_then(Path::parent).ok_or("Invalid desktop state directory")?;
-        let peers = distro::verify_concurrent_peers(root,dir,&json!({"distribution":{"name":reg}}));
+        write_new(
+            &dir.join("discovery.ps1"),
+            include_bytes!("platform/desktop-discovery.ps1"),
+        )?;
+        let root = dir
+            .parent()
+            .and_then(Path::parent)
+            .ok_or("Invalid desktop state directory")?;
+        let peers =
+            distro::verify_concurrent_peers(root, dir, &json!({"distribution":{"name":reg}}));
 
-        { machine_paths = peers?; }
+        {
+            machine_paths = peers?;
+        }
         // The acceptance build has already rejected non-check launches. Keep
         // collecting read-only evidence, but report the peer failure and never
         // turn it into an admission or a device operation.
-
     }
     let paths: Value = serde_json::from_str(field(&observed, "paths_json")?)
         .map_err(|e| format!("Invalid display inventory: {e}"))?;
@@ -1069,27 +1477,35 @@ fn start_inner(
             if let Ok(bytes) = serde_json::to_vec_pretty(&report) {
                 let _ = write_new(&dir.join("graphics-adapter-diagnostics.json"), &bytes);
             }
-            return Err(format!("{}; diagnostics: {}",
+            return Err(format!(
+                "{}; diagnostics: {}",
                 crate::graphics_diagnostics::adapter_failure_reason(&paths, &devices, &error),
-                dir.display()));
+                dir.display()
+            ));
         }
     };
-    if let Ok(bytes) = serde_json::to_vec_pretty(&crate::graphics_diagnostics::adapter_report(&paths, &devices)) {
+    if let Ok(bytes) = serde_json::to_vec_pretty(&crate::graphics_diagnostics::adapter_report(
+        &paths, &devices,
+    )) {
         let _ = write_new(&dir.join("graphics-adapter-diagnostics.json"), &bytes);
     }
     require_dynamic_rendering(&selected["vulkan"])?;
 
     let opaque_observation = {
         let report = observe_opaque_buffer(dir, &selected)?;
-        write_new(&dir.join("opaque-buffer-observation.json"),
-            &serde_json::to_vec_pretty(&report).map_err(|e| e.to_string())?)?;
+        write_new(
+            &dir.join("opaque-buffer-observation.json"),
+            &serde_json::to_vec_pretty(&report).map_err(|e| e.to_string())?,
+        )?;
         report
     };
     // Allocate a fresh candidate port pair; native exclusive bind remains authoritative.
     let carrier = json!({"port":20000+(nonce%20000) as u64*2,"vendor_id":0x1af4,"device_id":0x1050,"device_number":1,"aperture_size":1073741824u64,"max_guest_pages":262144});
     let mut profile = crate::graphics::direct_profile(&selected, reg, &carrier)?;
     profile["guest_protocol"] = json!(compatibility["source"] == "release-declaration");
-    if use_v2 { profile["guest_protocol_major"] = json!(2); }
+    if use_v2 {
+        profile["guest_protocol_major"] = json!(2);
+    }
     let kernel = guest_path(reg, Path::new(field(&observed, "kernel")?), dir)?;
 
     // Acceptance builds force a fresh version-addressed network fetch. Normal
@@ -1100,21 +1516,47 @@ fn start_inner(
         // fresh cache. Only this diagnostic build may use test credentials.
         dir.join("no-packaged-kernel-modules")
     } else {
-        std::env::current_exe().map_err(|e| format!("Locate executable: {e}"))?
-            .parent().ok_or("Executable directory unavailable")?.join("kernel-modules")
+        std::env::current_exe()
+            .map_err(|e| format!("Locate executable: {e}"))?
+            .parent()
+            .ok_or("Executable directory unavailable")?
+            .join("kernel-modules")
     };
-    let has_versioned_modules = packaged_modules.join("index.json").try_exists().map_err(|e| format!("Inspect kernel module index: {e}"))?;
-    let need_remote = if cfg!(feature = "remote-kernel-acceptance") || has_versioned_modules { true }
-    else if module_manifest_sha256.is_none() {
-        let audit = guest_control(reg, dir, json!({"action":"audit-default-modules","kernel":kernel}))?;
+    let has_versioned_modules = packaged_modules
+        .join("index.json")
+        .try_exists()
+        .map_err(|e| format!("Inspect kernel module index: {e}"))?;
+    let need_remote = if cfg!(feature = "remote-kernel-acceptance") || has_versioned_modules {
+        true
+    } else if module_manifest_sha256.is_none() {
+        let audit = guest_control(
+            reg,
+            dir,
+            json!({"action":"audit-default-modules","kernel":kernel}),
+        )?;
         audit["available"] == false || audit["kernel"]["symbol_crc_compatibility_admitted"] == false
-    } else { false };
+    } else {
+        false
+    };
     if need_remote {
-        let observation = guest_control(reg, dir, json!({"action":"kernel-identity","kernel":kernel}))?;
-        let release = observation["kernel_release"].as_str().ok_or("Missing running kernel release")?;
-        let build_id = observation["kernel_build_id"].as_str().ok_or("Missing running kernel build ID")?;
-        let cache = if cfg!(feature = "remote-kernel-acceptance") { dir.join("fresh-kernel-cache") }
-                    else { crate::store::data_root()?.join("cache").join("kernel-version-assets") };
+        let observation = guest_control(
+            reg,
+            dir,
+            json!({"action":"kernel-identity","kernel":kernel}),
+        )?;
+        let release = observation["kernel_release"]
+            .as_str()
+            .ok_or("Missing running kernel release")?;
+        let build_id = observation["kernel_build_id"]
+            .as_str()
+            .ok_or("Missing running kernel build ID")?;
+        let cache = if cfg!(feature = "remote-kernel-acceptance") {
+            dir.join("fresh-kernel-cache")
+        } else {
+            crate::store::data_root()?
+                .join("cache")
+                .join("kernel-version-assets")
+        };
         {
             // A caller-pinned group may already have been staged in this fresh
             // diagnostic directory. Preserve it before testing indexed assets;
@@ -1127,14 +1569,32 @@ fn start_inner(
             let mut failures = Vec::new();
             let mut tried = std::collections::BTreeSet::new();
             for include_remote in [false, true] {
-                let (candidates, network_error) = crate::kernel_version_asset::ordered_candidates(&packaged_modules, release, build_id, include_remote)?;
-                if let Some(error) = network_error { failures.push(format!("Candidate discovery: {error}")); }
+                let (candidates, network_error) = crate::kernel_version_asset::ordered_candidates(
+                    &packaged_modules,
+                    release,
+                    build_id,
+                    include_remote,
+                )?;
+                if let Some(error) = network_error {
+                    failures.push(format!("Candidate discovery: {error}"));
+                }
                 for (asset, local) in candidates {
-                    if !tried.insert((asset.version.clone(), local)) { continue; }
-                    let archive = if local { Ok((packaged_modules.join(&asset.archive), asset.clone())) }
-                        else { crate::kernel_version_asset::download(&cache, asset.clone()) };
-                    let attempt = archive.and_then(|(path, selected)| crate::kernel_group_archive::prepare_version_archive(
-                        &path, &dir.join("module-group"), &selected.archive_sha256, selected.archive_bytes));
+                    if !tried.insert((asset.version.clone(), local)) {
+                        continue;
+                    }
+                    let archive = if local {
+                        Ok((packaged_modules.join(&asset.archive), asset.clone()))
+                    } else {
+                        crate::kernel_version_asset::download(&cache, asset.clone())
+                    };
+                    let attempt = archive.and_then(|(path, selected)| {
+                        crate::kernel_group_archive::prepare_version_archive(
+                            &path,
+                            &dir.join("module-group"),
+                            &selected.archive_sha256,
+                            selected.archive_bytes,
+                        )
+                    });
                     let attempt = attempt.and_then(|prepared| {
                         let group = read_json(&dir.join("module-group").join("module-group.json"))?;
                         let modules = group["files"].as_object().ok_or("Missing staged module entries")?;
@@ -1148,40 +1608,56 @@ fn start_inner(
                         Ok(prepared)
                     });
                     match attempt {
-                        Ok(prepared) => { downloaded_manifest = Some(prepared.manifest_sha256); break; }
+                        Ok(prepared) => {
+                            downloaded_manifest = Some(prepared.manifest_sha256);
+                            break;
+                        }
                         Err(error) => {
-                            failures.push(format!("{} ({}): {error}", asset.version, if local { "local" } else { "remote" }));
+                            failures.push(format!(
+                                "{} ({}): {error}",
+                                asset.version,
+                                if local { "local" } else { "remote" }
+                            ));
                             let group = dir.join("module-group");
                             if group.try_exists().map_err(|e| e.to_string())? {
-                                fs::rename(&group, dir.join(format!("rejected-module-group-{}", failures.len())))
-                                    .map_err(|e| format!("Retain rejected module candidate: {e}"))?;
+                                fs::rename(
+                                    &group,
+                                    dir.join(format!("rejected-module-group-{}", failures.len())),
+                                )
+                                .map_err(|e| format!("Retain rejected module candidate: {e}"))?;
                             }
                         }
                     }
                 }
-                if downloaded_manifest.is_some() { break; }
+                if downloaded_manifest.is_some() {
+                    break;
+                }
             }
             if downloaded_manifest.is_none() {
-                if failures.is_empty() { failures.push("No local or remote candidate belongs to the running kernel series".into()); }
+                if failures.is_empty() {
+                    failures.push(
+                        "No local or remote candidate belongs to the running kernel series".into(),
+                    );
+                }
                 return Err(format!("No compatible WSL kernel module package found for {release}; {}. Diagnostics: {}", failures.join("; "), dir.display()));
             }
         }
     }
     let module_manifest_sha256 = downloaded_manifest.as_deref().or(module_manifest_sha256);
     let mut request = json!({"action":"preflight","kernel":kernel,"previous":device_previous,"distribution":item.distribution,"compatibility":compatibility,"module_manifest_sha256":module_manifest_sha256});
-    if use_v2 { request["session_instance"] = json!(pinned_instance); }
+    if use_v2 {
+        request["session_instance"] = json!(pinned_instance);
+    }
     if linear_only_guest {
         if !linear_guest_verified {
-            return Err("The Guest only supports LINEAR and did not pass release-bound preflight".into());
+            return Err(
+                "The Guest only supports LINEAR and did not pass release-bound preflight".into(),
+            );
         }
         request["requested_sharing_path"] = json!("linear-v1");
     }
 
-    let mut preflight = guest_control(
-        reg,
-        dir,
-        request,
-    )?;
+    let mut preflight = guest_control(reg, dir, request)?;
     // This is an observation, not a path selection or a GPU capability proof.
     let evidence = crate::graphics_diagnostics::automatic_path_evidence(&preflight);
     if let Ok(bytes) = serde_json::to_vec_pretty(&evidence) {
@@ -1195,12 +1671,10 @@ fn start_inner(
             dir.display()));
     }
 
-
-
     let mut native_executable = dir.join("wsx-native-host.exe");
 
-
-    let stock_linear = linear_only_guest && linear_guest_verified && preflight["sharing_path"] == "linear-v1";
+    let stock_linear =
+        linear_only_guest && linear_guest_verified && preflight["sharing_path"] == "linear-v1";
     let win32_sync = opaque_observation["image_query"]["win32_binary_semaphore"] == true;
     use crate::graphics::{GraphicsSupport, OwnerRenderingPath};
     let optimal_supported = crate::graphics::optimal_attachment_support(&opaque_observation)
@@ -1211,27 +1685,56 @@ fn start_inner(
             == GraphicsSupport::Supported;
     let kernel_opaque = match &preflight["opaque_modifier_abi"] {
         Value::Bool(true) => 1,
-        value => value.as_u64().filter(|abi| matches!(abi, 1 | 2)).unwrap_or(0) as u8,
+        value => value
+            .as_u64()
+            .filter(|abi| matches!(abi, 1 | 2))
+            .unwrap_or(0) as u8,
     };
-    let stock_direct = if stock_linear && win32_sync && (linear_supported || kernel_opaque != 0 && optimal_supported) {
+    let stock_direct = if stock_linear
+        && win32_sync
+        && (linear_supported || kernel_opaque != 0 && optimal_supported)
+    {
         if let Some(root) = product_root {
             let directory = root.join("zero-copy");
-            if directory.try_exists().map_err(|e| format!("Inspect zero-copy bundle: {e}"))? {
+            if directory
+                .try_exists()
+                .map_err(|e| format!("Inspect zero-copy bundle: {e}"))?
+            {
                 let identity = crate::runtime_bundle::verify_packaged_identity(&directory)?;
-                identity.as_ref().filter(|i| i["mode"] == "zero-copy")
+                identity
+                    .as_ref()
+                    .filter(|i| i["mode"] == "zero-copy")
                     .and_then(|i| i["native_capabilities"].as_array())
-                    .and_then(|caps| crate::graphics::select_stock_zero_copy(
-                        caps, kernel_opaque, optimal_supported, linear_supported,
-                    ))
-            } else { None }
-        } else { None }
-    } else { None };
+                    .and_then(|caps| {
+                        crate::graphics::select_stock_zero_copy(
+                            caps,
+                            kernel_opaque,
+                            optimal_supported,
+                            linear_supported,
+                        )
+                    })
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    };
     let owner_rendering_path = {
         use crate::graphics::OwnerPathChoice;
         let actual_opaque = if stock_linear {
-            if stock_direct.is_some() { GraphicsSupport::Supported } else { GraphicsSupport::Unsupported }
+            if stock_direct.is_some() {
+                GraphicsSupport::Supported
+            } else {
+                GraphicsSupport::Unsupported
+            }
         } else {
-            crate::graphics::opaque_acceptance_support(&opaque_observation, &preflight["sharing_path"])
+            crate::graphics::opaque_acceptance_support(
+                &opaque_observation,
+                &preflight["sharing_path"],
+            )
         };
         #[cfg(feature = "simulate-opaque-unavailable")]
         let opaque = GraphicsSupport::Unsupported;
@@ -1239,60 +1742,141 @@ fn start_inner(
         let opaque = actual_opaque;
         if let Some(product_root) = product_root {
             if !multi_owner || compatibility["source"] != "release-declaration" {
-                return Err("Product graphics bundles require a protocol-aware Guest and Owner ABI 2".into());
+                return Err(
+                    "Product graphics bundles require a protocol-aware Guest and Owner ABI 2"
+                        .into(),
+                );
             }
-            let caps = observed_guest_capabilities.as_ref().ok_or("Missing live Guest capabilities")?;
-            let major = caps["major"].as_u64().ok_or("Missing Guest protocol major")?;
-            let minor = caps["minor"].as_u64().ok_or("Missing Guest protocol minor")?;
-            let guest_caps: Vec<String> = caps["capabilities"].as_array().ok_or("Missing Guest capabilities")?.iter()
-                .map(|v| v.as_str().map(str::to_owned).ok_or("Invalid Guest capability"))
+            let caps = observed_guest_capabilities
+                .as_ref()
+                .ok_or("Missing live Guest capabilities")?;
+            let major = caps["major"]
+                .as_u64()
+                .ok_or("Missing Guest protocol major")?;
+            let minor = caps["minor"]
+                .as_u64()
+                .ok_or("Missing Guest protocol minor")?;
+            let guest_caps: Vec<String> = caps["capabilities"]
+                .as_array()
+                .ok_or("Missing Guest capabilities")?
+                .iter()
+                .map(|v| {
+                    v.as_str()
+                        .map(str::to_owned)
+                        .ok_or("Invalid Guest capability")
+                })
                 .collect::<Result<_, _>>()?;
             let staging = if opaque == GraphicsSupport::Unsupported {
                 let observation = observe_staging_capabilities(dir, &selected)?;
-                write_new(&dir.join("staging-capability-observation.json"),
-                    &serde_json::to_vec_pretty(&observation).map_err(|e| e.to_string())?)?;
-                if observation["staging_necessary_conditions_observed"] == true { GraphicsSupport::Supported }
-                else { GraphicsSupport::Unsupported }
-            } else { GraphicsSupport::Unknown };
+                write_new(
+                    &dir.join("staging-capability-observation.json"),
+                    &serde_json::to_vec_pretty(&observation).map_err(|e| e.to_string())?,
+                )?;
+                if observation["staging_necessary_conditions_observed"] == true {
+                    GraphicsSupport::Supported
+                } else {
+                    GraphicsSupport::Unsupported
+                }
+            } else {
+                GraphicsSupport::Unknown
+            };
             // A verified component pair is not a hardware success assertion.
             let staging_source = product_root.join("staging-copy");
-            let staging_available = if opaque == GraphicsSupport::Unsupported && staging == GraphicsSupport::Supported
-                && linear_guest_verified && staging_source.try_exists().map_err(|e| format!("Inspect staging bundle: {e}"))? {
-                crate::runtime_bundle::verify_packaged_directory(&staging_source, "staging-copy", major, minor, &guest_caps)?;
+            let staging_available = if opaque == GraphicsSupport::Unsupported
+                && staging == GraphicsSupport::Supported
+                && linear_guest_verified
+                && staging_source
+                    .try_exists()
+                    .map_err(|e| format!("Inspect staging bundle: {e}"))?
+            {
+                crate::runtime_bundle::verify_packaged_directory(
+                    &staging_source,
+                    "staging-copy",
+                    major,
+                    minor,
+                    &guest_caps,
+                )?;
                 true
-            } else { false };
-            let chosen = crate::graphics::select_owner_path(opaque, staging,
-                staging_available, linear_guest_verified, machine_paths, false)
-                .map_err(|error| format!("Automatic graphics selection failed: {error}; diagnostics: {}", dir.display()))?;
-            let mode = match chosen { OwnerPathChoice::ZeroCopy => "zero-copy", OwnerPathChoice::StagingCopy => "staging-copy" };
+            } else {
+                false
+            };
+            let chosen = crate::graphics::select_owner_path(
+                opaque,
+                staging,
+                staging_available,
+                linear_guest_verified,
+                machine_paths,
+                false,
+            )
+            .map_err(|error| {
+                format!(
+                    "Automatic graphics selection failed: {error}; diagnostics: {}",
+                    dir.display()
+                )
+            })?;
+            let mode = match chosen {
+                OwnerPathChoice::ZeroCopy => "zero-copy",
+                OwnerPathChoice::StagingCopy => "staging-copy",
+            };
             if chosen == OwnerPathChoice::StagingCopy && !linear_only_guest {
-                preflight = guest_control(reg, dir, json!({"action":"preflight","kernel":kernel,
+                preflight = guest_control(
+                    reg,
+                    dir,
+                    json!({"action":"preflight","kernel":kernel,
                     "previous":device_previous,"distribution":item.distribution,"compatibility":compatibility,
                     "module_manifest_sha256":module_manifest_sha256,"requested_sharing_path":"linear-v1",
-                    "session_instance":if use_v2 { json!(pinned_instance) } else { Value::Null }}))?;
-                if preflight["sharing_path"] != "linear-v1" || preflight["kernel"]["symbol_crc_compatibility_admitted"] != true
-                    || preflight["existing_owner"] != false {
-                    return Err("Guest did not admit the selected staging path and kernel modules".into());
+                    "session_instance":if use_v2 { json!(pinned_instance) } else { Value::Null }}),
+                )?;
+                if preflight["sharing_path"] != "linear-v1"
+                    || preflight["kernel"]["symbol_crc_compatibility_admitted"] != true
+                    || preflight["existing_owner"] != false
+                {
+                    return Err(
+                        "Guest did not admit the selected staging path and kernel modules".into(),
+                    );
                 }
             }
             let selected_path = match stock_direct.filter(|_| chosen == OwnerPathChoice::ZeroCopy) {
                 Some(path) => path,
                 None => OwnerRenderingPath::admit_preflight(&preflight["sharing_path"])?,
             };
-            if selected_path.machine_path() != chosen { return Err("Guest sharing path differs from the selected graphics route".into()); }
+            if selected_path.machine_path() != chosen {
+                return Err("Guest sharing path differs from the selected graphics route".into());
+            }
             let selected_directory = product_root.join(mode);
-            crate::runtime_bundle::verify_packaged_directory(&selected_directory, mode, major, minor, &guest_caps)?;
-            let identity = crate::runtime_bundle::verify_packaged_identity(&selected_directory)?.ok_or("Missing Native runtime declaration")?;
-            if !identity["native_capabilities"].as_array().is_some_and(|caps| caps.contains(&json!("session-profile-cwd-v1"))) {
-                return Err("Selected Native Host does not support a separate session directory".into());
+            crate::runtime_bundle::verify_packaged_directory(
+                &selected_directory,
+                mode,
+                major,
+                minor,
+                &guest_caps,
+            )?;
+            let identity = crate::runtime_bundle::verify_packaged_identity(&selected_directory)?
+                .ok_or("Missing Native runtime declaration")?;
+            if !identity["native_capabilities"]
+                .as_array()
+                .is_some_and(|caps| caps.contains(&json!("session-profile-cwd-v1")))
+            {
+                return Err(
+                    "Selected Native Host does not support a separate session directory".into(),
+                );
             }
             native_executable = selected_directory.join("wsx-native-host.exe");
-            write_new(&dir.join("component-source.json"), &serde_json::to_vec_pretty(&json!({
-                "directory": selected_directory, "mode": mode
-            })).map_err(|e| e.to_string())?)?;
+            write_new(
+                &dir.join("component-source.json"),
+                &serde_json::to_vec_pretty(&json!({
+                    "directory": selected_directory, "mode": mode
+                }))
+                .map_err(|e| e.to_string())?,
+            )?;
             if use_v2 {
-                if !identity["native_capabilities"].as_array().is_some_and(|caps| caps.contains(&json!("guest-bootstrap-v2"))) {
-                    return Err("Selected Native Host cannot retire a Guest v2 pinned session".into());
+                if !identity["native_capabilities"]
+                    .as_array()
+                    .is_some_and(|caps| caps.contains(&json!("guest-bootstrap-v2")))
+                {
+                    return Err(
+                        "Selected Native Host cannot retire a Guest v2 pinned session".into(),
+                    );
                 }
             }
             write_new(&dir.join("automatic-path-selection.json"), &serde_json::to_vec_pretty(&json!({
@@ -1308,10 +1892,24 @@ fn start_inner(
             })).map_err(|e| e.to_string())?)?;
             selected_path
         } else {
-            if use_v2 { return Err("Guest v2 requires a catalogued product Native runtime".into()); }
+            if use_v2 {
+                return Err("Guest v2 requires a catalogued product Native runtime".into());
+            }
             let selected_path = OwnerRenderingPath::admit_preflight(&preflight["sharing_path"])?;
-            let chosen = crate::graphics::select_owner_path(opaque, GraphicsSupport::Unknown, false, false, machine_paths, false)
-                .map_err(|error| format!("Automatic graphics selection failed: {error}; diagnostics: {}",dir.display()))?;
+            let chosen = crate::graphics::select_owner_path(
+                opaque,
+                GraphicsSupport::Unknown,
+                false,
+                false,
+                machine_paths,
+                false,
+            )
+            .map_err(|error| {
+                format!(
+                    "Automatic graphics selection failed: {error}; diagnostics: {}",
+                    dir.display()
+                )
+            })?;
             if chosen != OwnerPathChoice::ZeroCopy || selected_path.machine_path() != chosen {
                 return Err("Selected graphics path differs from the admitted Guest path".into());
             }
@@ -1325,8 +1923,12 @@ fn start_inner(
     };
     // This check is inside the machine admission lock held by the caller.
     // Diagnostics do not implicitly authorize mixed production Owners.
-    crate::graphics::ensure_machine_path_compatible(owner_rendering_path.machine_path(), machine_paths, false)
-        .map_err(|error| format!("{error}; diagnostics: {}", dir.display()))?;
+    crate::graphics::ensure_machine_path_compatible(
+        owner_rendering_path.machine_path(),
+        machine_paths,
+        false,
+    )
+    .map_err(|error| format!("{error}; diagnostics: {}", dir.display()))?;
     write_new(
         &dir.join("preflight.json"),
         &serde_json::to_vec_pretty(&preflight).map_err(|e| e.to_string())?,
@@ -1356,7 +1958,15 @@ fn start_inner(
     // short retirement-helper handshake deadline. A cold system exec can stall
     // even after the user distribution is accepting commands.
     let mut system_guest = Command::new(system("wsl.exe")?);
-    system_guest.args(["--system", "--user", "root", "--cd", "/", "--exec", "/bin/true"]);
+    system_guest.args([
+        "--system",
+        "--user",
+        "root",
+        "--cd",
+        "/",
+        "--exec",
+        "/bin/true",
+    ]);
     captured(system_guest, dir, "system-guest-preflight", None, 60)?;
 
     // Preserve the old receipt and publish the successor before any side effect.
@@ -1399,9 +2009,15 @@ fn start_inner(
         )?;
     }
     let instance = field(&observed, "instance")?;
-    let (mut audio, mut audio_status) = match crate::store::data_root().and_then(|root|
-        audio::Audio::start(&root, dir, reg, instance, observed_guest_capabilities.as_ref())
-    ) {
+    let (mut audio, mut audio_status) = match crate::store::data_root().and_then(|root| {
+        audio::Audio::start(
+            &root,
+            dir,
+            reg,
+            instance,
+            observed_guest_capabilities.as_ref(),
+        )
+    }) {
         Ok(relay) => (relay, json!({"status":"disabled"})),
         Err(error) => (None, json!({"status":"unavailable","error":error})),
     };
@@ -1415,17 +2031,30 @@ fn start_inner(
         b"Native creation may have occurred; do not retry automatically.\n",
     )?;
     if native_executable.parent() != Some(dir) {
-        crate::runtime_bundle::verify_packaged_identity(native_executable.parent().ok_or("Missing Native component directory")?)?
-            .ok_or("Native component declaration disappeared before launch")?;
+        crate::runtime_bundle::verify_packaged_identity(
+            native_executable
+                .parent()
+                .ok_or("Missing Native component directory")?,
+        )?
+        .ok_or("Native component declaration disappeared before launch")?;
     }
     let sync_fd = stock_linear;
     let modifier_abi = match owner_rendering_path {
         OwnerRenderingPath::StockOpaque(abi) => abi,
         _ => 0,
     };
-    let mut native = launch_native(dir, &native_executable, field(&observed, "vm")?, field(&observed, "instance")?, sync_fd, modifier_abi)?;
+    let mut native = launch_native(
+        dir,
+        &native_executable,
+        field(&observed, "vm")?,
+        field(&observed, "instance")?,
+        sync_fd,
+        modifier_abi,
+    )?;
     native["guest_protocol"] = profile["guest_protocol"].clone();
-    if use_v2 { native["guest_protocol_major"] = json!(2); }
+    if use_v2 {
+        native["guest_protocol_major"] = json!(2);
+    }
     let log = Path::new(field(&native, "log")?);
     let deadline = Instant::now() + Duration::from_secs(45);
     loop {
@@ -1482,13 +2111,12 @@ fn start_inner(
 
     if stock_linear || modifier_abi != 0 {
         if let Some(address) = prepared["drm_pci_address"].as_str() {
-            let valid = address.len() == 12 && address.bytes().enumerate().all(|(i, byte)| {
-                match i {
+            let valid = address.len() == 12
+                && address.bytes().enumerate().all(|(i, byte)| match i {
                     4 | 7 => byte == b':',
                     10 => byte == b'.',
                     _ => byte.is_ascii_hexdigit(),
-                }
-            });
+                });
             if !valid || prepared["device"] != address {
                 return Err("Guest DRM PCI address differs from the prepared device".into());
             }
@@ -1514,17 +2142,19 @@ fn start_inner(
         }
     }
     if use_v2 {
-        session_args.extend(["/usr/bin/python3", "-I", "/usr/lib/wsx/bootstrap-v2.py", "dispatch"]);
+        session_args.extend([
+            "/usr/bin/python3",
+            "-I",
+            "/usr/lib/wsx/bootstrap-v2.py",
+            "dispatch",
+        ]);
     } else {
         session_args.push("/usr/bin/wsx-guest");
     }
     session_args.extend(["start", "--instance", instance.trim_matches(['{', '}'])]);
 
-    let (mut session, session_created) = crate::platform::process::spawn_session(
-        &system("wsl.exe")?,
-        &session_args,
-        dir,
-    )?;
+    let (mut session, session_created) =
+        crate::platform::process::spawn_session(&system("wsl.exe")?, &session_args, dir)?;
     if let Some(relay) = audio.as_mut() {
         if let Err(error) = relay.handoff() {
             audio_status = json!({"status":"unavailable","error":error});
@@ -1552,7 +2182,10 @@ fn start_inner(
             initial_output = text.lines().find_map(|line| {
                 let (_, extent) = line.split_once("WSX_INITIAL_OUTPUT: work-area client ")?;
                 let (width, height) = extent.split_once('x')?;
-                Some((width.parse::<u32>().ok()?, height.trim().parse::<u32>().ok()?))
+                Some((
+                    width.parse::<u32>().ok()?,
+                    height.trim().parse::<u32>().ok()?,
+                ))
             });
         }
         if text

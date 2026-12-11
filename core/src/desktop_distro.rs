@@ -19,9 +19,13 @@ pub enum Command {
 
 pub fn default_name() -> Result<String, String> {
     #[cfg(windows)]
-    { crate::platform::registration::default_name() }
+    {
+        crate::platform::registration::default_name()
+    }
     #[cfg(not(windows))]
-    { Err("Default WSL distribution requires Windows".into()) }
+    {
+        Err("Default WSL distribution requires Windows".into())
+    }
 }
 
 pub fn parse(args: &[String]) -> Result<(&str, Command), String> {
@@ -103,9 +107,14 @@ pub fn execute(distro: &str, command: Command) -> Result<Value, String> {
 pub fn terminate(distro: &str, expected_guid: Option<&str>) -> Result<(), String> {
     validate_name(distro)?;
     #[cfg(windows)]
-    { super::windows::distro::execute_bound(distro, Command::Terminate, expected_guid).map(|_| ()) }
+    {
+        super::windows::distro::execute_bound(distro, Command::Terminate, expected_guid).map(|_| ())
+    }
     #[cfg(not(windows))]
-    { let _ = expected_guid; Err("Distribution termination requires Windows WSL".into()) }
+    {
+        let _ = expected_guid;
+        Err("Distribution termination requires Windows WSL".into())
+    }
 }
 
 /// WSL determines identity. The installation journal only establishes ownership.
@@ -190,7 +199,12 @@ mod tests {
                 Command::Launch
             );
         }
-        assert_eq!(parse(&args(&["-d", "My Linux", "desktop", "fit"])).unwrap().1, Command::Fit);
+        assert_eq!(
+            parse(&args(&["-d", "My Linux", "desktop", "fit"]))
+                .unwrap()
+                .1,
+            Command::Fit
+        );
         assert!(parse(&args(&["-d", "My Linux", "desktop", "fit", "--force"])).is_err());
         assert_eq!(
             parse(&args(&["-d", "My Linux", "desktop", "status"]))

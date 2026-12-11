@@ -19,7 +19,10 @@ impl Request {
     pub fn parse(input: &str) -> Result<Self, String> {
         if let Some(version) = version_suffix(input, CACHYOS_ISO_PREFIX) {
             if cachyos_iso_order(version).is_some() {
-                return Ok(Self { distribution: "WSX-cachyos-plasma".into(), version: Some(version.into()) });
+                return Ok(Self {
+                    distribution: "WSX-cachyos-plasma".into(),
+                    version: Some(version.into()),
+                });
             }
         }
         for distro in DISTROS {
@@ -56,7 +59,8 @@ fn cachyos_iso_order(version: &str) -> Option<[u64; 4]> {
         }
         None => (version, 0),
     };
-    if date.len() != 6 || date.starts_with('0') || !date.bytes().all(|digit| digit.is_ascii_digit()) {
+    if date.len() != 6 || date.starts_with('0') || !date.bytes().all(|digit| digit.is_ascii_digit())
+    {
         return None;
     }
     let year = 2000 + date[..2].parse::<u64>().ok()?;
@@ -141,15 +145,28 @@ pub(crate) fn image_tag(distribution: &str, version: &str) -> String {
 }
 
 pub(crate) const ARCHIVE_FORMATS: [&str; 2] = ["tar.zst", "tar.xz"];
-pub(crate) const PAYLOAD_METADATA: [&str; 4] =
-    ["manifest.json", "SHA256SUMS", "sources.json", "validation.json"];
-pub(crate) const SOURCE_ARCHIVES_V1: [&str; 3] =
-    ["component-sources.tar", "component-materials.json", "component-source.json"];
-pub(crate) const SOURCE_ARCHIVES_V2: [&str; 3] =
-    ["image-recipe.tar.gz", "graphics-sources.json", "component-source.json"];
+pub(crate) const PAYLOAD_METADATA: [&str; 4] = [
+    "manifest.json",
+    "SHA256SUMS",
+    "sources.json",
+    "validation.json",
+];
+pub(crate) const SOURCE_ARCHIVES_V1: [&str; 3] = [
+    "component-sources.tar",
+    "component-materials.json",
+    "component-source.json",
+];
+pub(crate) const SOURCE_ARCHIVES_V2: [&str; 3] = [
+    "image-recipe.tar.gz",
+    "graphics-sources.json",
+    "component-source.json",
+];
 
 pub(crate) fn manifest_tag(manifest: &Value) -> Result<String, String> {
-    Ok(image_tag(field(manifest, "distribution_id")?, field(manifest, "image_version")?))
+    Ok(image_tag(
+        field(manifest, "distribution_id")?,
+        field(manifest, "image_version")?,
+    ))
 }
 
 fn field<'a>(v: &'a Value, key: &str) -> Result<&'a str, String> {
@@ -306,26 +323,41 @@ fn archive_assets(manifest: &Value) -> Result<BTreeMap<String, Asset>, String> {
     let name = field(manifest, "asset_name")?;
     let compressed = size(manifest, "compressed_size")?;
     let Some(parts) = manifest.get("archive_parts") else {
-        return Ok(BTreeMap::from([(name.to_owned(), Asset {
-            size: compressed,
-            sha256: field(manifest, "sha256")?.to_owned(),
-        })]));
+        return Ok(BTreeMap::from([(
+            name.to_owned(),
+            Asset {
+                size: compressed,
+                sha256: field(manifest, "sha256")?.to_owned(),
+            },
+        )]));
     };
-    let parts: Vec<Asset> = serde_json::from_value(parts.clone())
-        .map_err(|_| "Invalid archive parts")?;
+    let parts: Vec<Asset> =
+        serde_json::from_value(parts.clone()).map_err(|_| "Invalid archive parts")?;
     if !(2..=MAX_ARCHIVE_PARTS).contains(&parts.len())
-        || parts.iter().any(|part| part.size == 0 || part.size >= 1 << 31 || !hex(&part.sha256, 64))
+        || parts
+            .iter()
+            .any(|part| part.size == 0 || part.size >= 1 << 31 || !hex(&part.sha256, 64))
         || parts.iter().map(|part| part.size).sum::<u64>() != compressed
     {
         return Err("Invalid split archive".into());
     }
-    Ok(parts.into_iter().enumerate()
+    Ok(parts
+        .into_iter()
+        .enumerate()
         .map(|(index, part)| (archive_part_name(name, index + 1), part))
         .collect())
 }
 
-pub(crate) fn archive_paths(directory: &Path, manifest: &Value) -> Result<Vec<std::path::PathBuf>, String> {
-    archive_assets(manifest).map(|assets| assets.into_keys().map(|name| directory.join(name)).collect())
+pub(crate) fn archive_paths(
+    directory: &Path,
+    manifest: &Value,
+) -> Result<Vec<std::path::PathBuf>, String> {
+    archive_assets(manifest).map(|assets| {
+        assets
+            .into_keys()
+            .map(|name| directory.join(name))
+            .collect()
+    })
 }
 
 fn safe_name(name: &str) -> bool {
@@ -374,7 +406,9 @@ fn verify_directory_inner(directory: &Path, skip_source_archives: bool) -> Resul
     }
     let assets: BTreeMap<String, Asset> = serde_json::from_value(completion["assets"].clone())
         .map_err(|e| format!("Invalid completion assets: {e}"))?;
-    if !(5..=PAYLOAD_METADATA.len() + MAX_ARCHIVE_PARTS + SOURCE_ARCHIVES_V1.len()).contains(&assets.len()) {
+    if !(5..=PAYLOAD_METADATA.len() + MAX_ARCHIVE_PARTS + SOURCE_ARCHIVES_V1.len())
+        .contains(&assets.len())
+    {
         return Err("Unsupported completion payload count".into());
     }
     let mut verified_metadata = BTreeMap::new();
@@ -382,7 +416,11 @@ fn verify_directory_inner(directory: &Path, skip_source_archives: bool) -> Resul
         if !safe_name(name) || !hex(&asset.sha256, 64) || asset.size == 0 {
             return Err("Unsafe or invalid completion entry".into());
         }
-        if skip_source_archives && ["component-sources.tar", "image-recipe.tar.gz"].contains(&name.as_str()) { continue; }
+        if skip_source_archives
+            && ["component-sources.tar", "image-recipe.tar.gz"].contains(&name.as_str())
+        {
+            continue;
+        }
         let path = directory.join(name);
         if fs::symlink_metadata(&path)
             .map_err(|e| e.to_string())?
@@ -402,7 +440,13 @@ fn verify_directory_inner(directory: &Path, skip_source_archives: bool) -> Resul
         ]
         .contains(&name.as_str())
         {
-            let limit = if ["sources.json", "component-materials.json", "graphics-sources.json"].contains(&name.as_str()) {
+            let limit = if [
+                "sources.json",
+                "component-materials.json",
+                "graphics-sources.json",
+            ]
+            .contains(&name.as_str())
+            {
                 32 * 1024 * 1024
             } else if name == "SHA256SUMS" {
                 65536
@@ -452,8 +496,14 @@ fn verify_directory_inner(directory: &Path, skip_source_archives: bool) -> Resul
     let m = metadata("manifest.json")?;
     validate_manifest(&m)?;
     let mut required: std::collections::BTreeSet<String> = [
-        "manifest.json", "SHA256SUMS", "sources.json", "validation.json",
-    ].into_iter().map(String::from).collect();
+        "manifest.json",
+        "SHA256SUMS",
+        "sources.json",
+        "validation.json",
+    ]
+    .into_iter()
+    .map(String::from)
+    .collect();
     let archives = archive_assets(&m)?;
     required.extend(archives.keys().cloned());
     let source_names: &[&str] = match m.get("source_delivery_schema") {
@@ -463,13 +513,21 @@ fn verify_directory_inner(directory: &Path, skip_source_archives: bool) -> Resul
         _ => return Err("Unsupported source delivery schema".into()),
     };
     required.extend(source_names.iter().map(|s| s.to_string()));
-    if assets.keys().cloned().collect::<std::collections::BTreeSet<_>>() != required {
+    if assets
+        .keys()
+        .cloned()
+        .collect::<std::collections::BTreeSet<_>>()
+        != required
+    {
         return Err("Completion payload set does not match manifest schema".into());
     }
     if m["build_identity"] != completion["build_identity"] {
         return Err("Completion build identity mismatch".into());
     }
-    if archives.iter().any(|(name, record)| assets.get(name) != Some(record)) {
+    if archives
+        .iter()
+        .any(|(name, record)| assets.get(name) != Some(record))
+    {
         return Err("Archive manifest mismatch".into());
     }
     let validation = metadata("validation.json")?;
@@ -487,13 +545,20 @@ fn verify_directory_inner(directory: &Path, skip_source_archives: bool) -> Resul
         if delivery["schema_version"] != m["source_delivery_schema"] {
             return Err("Source delivery schema mismatch".into());
         }
-        let files = delivery["files"].as_array().ok_or("Missing source delivery files")?;
+        let files = delivery["files"]
+            .as_array()
+            .ok_or("Missing source delivery files")?;
         if files.len() != source_names.len() {
             return Err("Incorrect source delivery file count".into());
         }
         for (entry, expected_name) in files.iter().zip(source_names) {
-            let asset = assets.get(*expected_name).ok_or("Missing source delivery asset")?;
-            if entry["name"] != *expected_name || entry["sha256"] != asset.sha256 || entry["size"].as_u64() != Some(asset.size) {
+            let asset = assets
+                .get(*expected_name)
+                .ok_or("Missing source delivery asset")?;
+            if entry["name"] != *expected_name
+                || entry["sha256"] != asset.sha256
+                || entry["size"].as_u64() != Some(asset.size)
+            {
                 return Err("Source delivery metadata differs from completion".into());
             }
         }
@@ -506,7 +571,9 @@ fn verify_directory_inner(directory: &Path, skip_source_archives: bool) -> Resul
             if materials["collection_complete"] != true
                 || materials["source_receipt_sha256"] != assets["component-source.json"].sha256
                 || materials["sources"]["sha256"] != assets["component-sources.tar"].sha256
-                || materials["sources"]["size"].as_u64() != Some(assets["component-sources.tar"].size) {
+                || materials["sources"]["size"].as_u64()
+                    != Some(assets["component-sources.tar"].size)
+            {
                 return Err("Source materials do not match verified receipt and archive".into());
             }
         }
@@ -599,7 +666,9 @@ pub fn resolve_file(input: &str, index: &Path) -> Result<Value, String> {
             Err(e) => reasons.push(format!("{}: {e}", release.tag_name)),
         }
     }
-    choices.sort_by_key(|m| order_for(&request.distribution, m["image_version"].as_str().unwrap()).unwrap());
+    choices.sort_by_key(|m| {
+        order_for(&request.distribution, m["image_version"].as_str().unwrap()).unwrap()
+    });
     choices.pop().map(|m| json!({"resolved_manifest":m,"installation_admitted":false,"blocker":"Paired Windows host/kernel component admission is not established"})).ok_or_else(||format!("No admissible release; explicit versions never fall back. {}",reasons.join("; ")))
 }
 #[cfg(test)]
@@ -611,16 +680,27 @@ mod tests {
         let request = Request::parse(tag).unwrap();
         assert_eq!(request.distribution, "WSX-cachyos-plasma");
         assert_eq!(request.version.as_deref(), Some("261123-48334642557"));
-        assert_eq!(image_tag(&request.distribution, request.version.as_deref().unwrap()), tag);
-        assert_eq!(order_for(&request.distribution, request.version.as_deref().unwrap()).unwrap(),
-                   [2026, 11, 23, 48334642557]);
+        assert_eq!(
+            image_tag(&request.distribution, request.version.as_deref().unwrap()),
+            tag
+        );
+        assert_eq!(
+            order_for(&request.distribution, request.version.as_deref().unwrap()).unwrap(),
+            [2026, 11, 23, 48334642557]
+        );
         assert!(Request::parse("WSX-CachyOS-261131-48334642557").is_err());
         assert!(Request::parse("WSX-CachyOS-261123-0").is_err());
         assert!(Request::parse("WSX-CachyOS-261131").is_err());
         let stable = Request::parse("WSX-CachyOS-261123").unwrap();
         assert_eq!(stable.version.as_deref(), Some("261123"));
-        assert_eq!(image_tag(&stable.distribution, "261123"), "WSX-CachyOS-261123");
-        assert_eq!(order_for(&stable.distribution, "261123").unwrap(), [2026, 11, 23, 0]);
+        assert_eq!(
+            image_tag(&stable.distribution, "261123"),
+            "WSX-CachyOS-261123"
+        );
+        assert_eq!(
+            order_for(&stable.distribution, "261123").unwrap(),
+            [2026, 11, 23, 0]
+        );
     }
 
     #[test]
@@ -635,13 +715,30 @@ mod tests {
         ] {
             let run = format!("{version}-47494029732");
             assert_eq!(order_for(distro, &run).unwrap()[3], 47494029732);
-            assert_eq!(Request::parse(&image_tag(distro, &run)).unwrap().version.as_deref(), Some(run.as_str()));
-            assert_eq!(Request::parse(&image_tag(distro, version)).unwrap().version.as_deref(), Some(version));
+            assert_eq!(
+                Request::parse(&image_tag(distro, &run))
+                    .unwrap()
+                    .version
+                    .as_deref(),
+                Some(run.as_str())
+            );
+            assert_eq!(
+                Request::parse(&image_tag(distro, version))
+                    .unwrap()
+                    .version
+                    .as_deref(),
+                Some(version)
+            );
             assert!(order_for(distro, &format!("{version}-0")).is_err());
         }
         assert!(!rolling_ubuntu("WSX-ubuntu", "26.04.1-47494029732"));
-        assert_eq!(order_for("WSX-ubuntu", "26.10").unwrap(), order_for("WSX-ubuntu", "26.10.0").unwrap());
-        assert!(order_for("WSX-ubuntu", "26.10.1").unwrap() > order_for("WSX-ubuntu", "26.10").unwrap());
+        assert_eq!(
+            order_for("WSX-ubuntu", "26.10").unwrap(),
+            order_for("WSX-ubuntu", "26.10.0").unwrap()
+        );
+        assert!(
+            order_for("WSX-ubuntu", "26.10.1").unwrap() > order_for("WSX-ubuntu", "26.10").unwrap()
+        );
     }
 
     #[test]
@@ -656,8 +753,10 @@ mod tests {
         assert!(Request::parse("WSX-ubuntu-26.4.1-r3").is_err());
         assert!(Request::parse("WSX-ubuntu-26.05.1-r3").is_err());
         assert!(Request::parse("WSX-omarchy-26.04.1-r3").is_err());
-        assert!(order_for("WSX-ubuntu", "26.10.0-r1").unwrap()
-            > order_for("WSX-ubuntu", "26.04.1-r3").unwrap());
+        assert!(
+            order_for("WSX-ubuntu", "26.10.0-r1").unwrap()
+                > order_for("WSX-ubuntu", "26.04.1-r3").unwrap()
+        );
     }
 
     #[test]
@@ -678,8 +777,10 @@ mod tests {
         ] {
             assert!(Request::parse(bad).is_err(), "{bad}");
         }
-        assert!(order_for("WSX-omarchy", "4.10.0-r1").unwrap()
-            > order_for("WSX-omarchy", "4.9.99-r10").unwrap());
+        assert!(
+            order_for("WSX-omarchy", "4.10.0-r1").unwrap()
+                > order_for("WSX-omarchy", "4.9.99-r10").unwrap()
+        );
     }
     #[test]
     fn payload_size_hash_and_path_rejection() {
