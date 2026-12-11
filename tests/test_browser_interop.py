@@ -1,7 +1,7 @@
 import importlib.util
 import json
 from pathlib import Path
-from subprocess import CompletedProcess
+from subprocess import CompletedProcess, check_output
 from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
@@ -91,6 +91,38 @@ class BrowserInteropTests(unittest.TestCase):
             self.assertFalse(override.exists())
             self.assertEqual(chromium.read_text(), stock)
             self.assertEqual(user_entry.read_text(), '[Desktop Entry]\nName=Custom Store\n')
+
+    def test_chromium_snap_hook_scopes_venus_to_the_admitted_wayland_session(self):
+        with TemporaryDirectory() as directory:
+            home = Path(directory)
+            runtime = home / 'runtime'
+            runtime.mkdir()
+            for component in INTEROP.COMPONENTS:
+                (runtime / component).write_text(component)
+            (runtime / 'instance').write_text('test-instance')
+            executable = home / 'chromium'
+            executable.touch()
+            hook = home / '.chromium-browser.init'
+            with patch.object(INTEROP, 'CHROMIUM_SNAP', executable):
+                INTEROP.configure_chromium_snap(runtime, home)
+                payload = hook.read_bytes()
+                INTEROP.configure_chromium_snap(runtime, home)
+                self.assertEqual(hook.read_bytes(), payload)
+                command = ['/bin/sh', '-c',
+                           '. "$1"; printf "%s\\n" "$CHROMIUM_FLAGS" "${VK_DRIVER_FILES:-}"',
+                           'test', str(hook)]
+                env = {'CHROMIUM_FLAGS': '--gtk-version=3', 'WAYLAND_DISPLAY': 'wayland-0',
+                       'SNAP_VERSION': '159.0', 'WSX_DESKTOP_INSTANCE': 'test-instance'}
+                result = check_output(command, env=env, text=True)
+                self.assertIn('--enable-features=ForceEnableWebGpuInterop', result)
+                self.assertIn(str(home / 'snap/chromium/common/wsx-venus/runtime/virtio_icd.json'), result)
+                for overrides in ({'WSX_DESKTOP_INSTANCE': 'another'}, {'SNAP_VERSION': '157.0'},
+                                  {'WAYLAND_DISPLAY': ''}):
+                    self.assertEqual(check_output(command, env={**env, **overrides}, text=True),
+                                     '--gtk-version=3\n\n')
+                hook.write_text('CHROMIUM_FLAGS=--incognito\n')
+                INTEROP.configure_chromium_snap(runtime, home)
+                self.assertEqual(hook.read_text(), 'CHROMIUM_FLAGS=--incognito\n')
 
     def test_cachyos_stock_firefox_preserves_native_menu_and_user_overrides(self):
         with TemporaryDirectory() as directory:
