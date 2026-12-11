@@ -1,4 +1,5 @@
 import importlib.util
+import json
 from pathlib import Path
 from subprocess import CompletedProcess
 from tempfile import TemporaryDirectory
@@ -83,29 +84,38 @@ class BrowserInteropTests(unittest.TestCase):
                 self.assertIn('Name=Custom Firefox', destination.read_text())
             self.assertEqual(source.read_text(), '[Desktop Entry]\nExec=/usr/lib/firefox/firefox %u\n')
 
-    def test_cachyos_webgpu_targets_release_profile_and_respects_explicit_opt_out(self):
+    def test_cachyos_webgpu_sets_installation_default_without_a_profile(self):
+        with TemporaryDirectory() as directory:
+            firefox = Path(directory) / 'firefox' / 'firefox'
+            firefox.parent.mkdir()
+            with patch.object(INTEROP, 'NATIVE_FIREFOX', firefox):
+                INTEROP.configure_cachyos_firefox_default()
+                INTEROP.configure_cachyos_firefox_default()
+            preferences = firefox.parent / 'defaults/pref/wsx-webgpu.js'
+            self.assertEqual(preferences.read_text(), 'pref("dom.webgpu.enabled", true);\n')
+            self.assertEqual(preferences.stat().st_mode & 0o777, 0o644)
+
+    def test_snap_store_discovers_wsx_venus_without_a_desktop_override(self):
         with TemporaryDirectory() as directory:
             home = Path(directory)
-            config = home / '.config'
-            base = config / 'mozilla/firefox'
-            release = base / 'p7g3.custom-owner'
-            legacy = base / 'legacy-name'
-            release.mkdir(parents=True)
-            legacy.mkdir()
-            (base / 'profiles.ini').write_text(
-                '[InstallABC]\nDefault=p7g3.custom-owner\n'
-                '[Profile0]\nDefault=1\nIsRelative=1\nPath=legacy-name\n')
-            prefs = release / 'prefs.js'
-            prefs.write_text('user_pref("dom.webgpu.enabled", false);\n')
-            with patch.dict(INTEROP.os.environ, {'XDG_CONFIG_HOME': str(config)}):
-                INTEROP.configure_cachyos_firefox(home)
-                self.assertFalse((release / 'user.js').exists())
-                prefs.unlink()
-                INTEROP.configure_cachyos_firefox(home)
-                INTEROP.configure_cachyos_firefox(home)
-            self.assertEqual((release / 'user.js').read_text(),
-                             'user_pref("dom.webgpu.enabled", true);\n')
-            self.assertFalse((legacy / 'user.js').exists())
+            snap = home / 'installed/1447'
+            snap.mkdir(parents=True)
+            current = snap.parent / 'current'
+            current.symlink_to(snap.name)
+            runtime = home / 'runtime'
+            runtime.mkdir()
+            for component in INTEROP.COMPONENTS:
+                (runtime / component).write_bytes(b'Staged graphics component')
+            (runtime / 'virtio_icd.json').write_text(
+                '{"ICD":{"library_path":"./libvulkan_virtio.so"}}')
+            with patch.object(INTEROP, 'SNAP_STORE', current):
+                INTEROP.configure_snap_store_venus(runtime, home)
+                INTEROP.configure_snap_store_venus(runtime, home)
+            config = home / 'snap/snap-store/1447/.config/vulkan/icd.d/wsx-virtio_icd.json'
+            library = Path(json.loads(config.read_text())['ICD']['library_path'])
+            self.assertEqual(library, home / 'snap/snap-store/common/wsx-venus/runtime/libvulkan_virtio.so')
+            self.assertEqual(library.read_bytes(), b'Staged graphics component')
+            self.assertFalse((home / '.local/share/applications').exists())
 
     def test_uses_venus_for_native_firefox_but_not_unrecognized_wrappers(self):
         for command in ('/usr/lib/wsx/launch-seeded-firefox', '/snap/bin/firefox'):

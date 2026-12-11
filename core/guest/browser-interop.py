@@ -19,6 +19,7 @@ FIREFOX_SNAP = Path('/snap/bin/firefox')
 NATIVE_FIREFOX = Path('/usr/lib/firefox/firefox')
 SYSTEM_VENUS_ICD = Path('/usr/share/vulkan/icd.d/virtio_icd.json')
 SEEDED_FIREFOX = Path('/usr/lib/wsx/launch-seeded-firefox')
+SNAP_STORE = Path('/snap/snap-store/current')
 SNAP_MESA_2604 = Path('/snap/mesa-2604/current/meta/snap.yaml')
 OMARCHY_BROWSER = Path('/usr/bin/omarchy-cmd-default-browser')
 OMARCHY_CHROME_LAUNCHER = 'wsx-omarchy-chrome'
@@ -184,22 +185,11 @@ def enable_firefox_webgpu(directory):
             + b'user_pref("dom.webgpu.enabled", true);\n')
 
 
-def configure_cachyos_firefox(home):
-    config = Path(os.environ.get('XDG_CONFIG_HOME') or home / '.config')
-    for base in (config / 'mozilla/firefox', home / '.mozilla/firefox'):
-        profiles = configparser.ConfigParser(interpolation=None)
-        if not profiles.read(base / 'profiles.ini'):
-            continue
-        defaults = {profiles[section].get('Default') for section in profiles.sections()
-                    if section.startswith('Install') and profiles[section].get('Default')}
-        if not defaults:
-            defaults = {row['Path'] for row in profiles.values()
-                        if row.get('Default') == '1' and row.get('IsRelative') == '1' and row.get('Path')}
-        if len(defaults) == 1:
-            directory = (base / defaults.pop()).resolve()
-            if directory.is_relative_to(base.resolve()) and directory.is_dir():
-                enable_firefox_webgpu(directory)
-        return
+def configure_cachyos_firefox_default():
+    # Firefox loads installation defaults even before it creates a profile.
+    preferences = NATIVE_FIREFOX.parent / 'defaults/pref'
+    preferences.mkdir(parents=True, exist_ok=True)
+    replace(preferences / 'wsx-webgpu.js', b'pref("dom.webgpu.enabled", true);\n', 0o644)
 
 
 def find_browser(kind):
@@ -236,6 +226,9 @@ def stage(uid, package, instance):
                 raise ValueError(f'Invalid Venus ICD component: {name}')
             files[name] = payload
 
+    if cachyos_native_firefox():
+        configure_cachyos_firefox_default()
+
     # The remainder writes into the account's home and may never run as root.
     os.initgroups(account.pw_name, account.pw_gid)
     os.setgid(account.pw_gid)
@@ -247,12 +240,6 @@ def stage(uid, package, instance):
     remove_legacy_entries(apps)
     store = 'snap-store_snap-store.desktop'
     override_entry(SNAP_APPS / store, apps / store)
-    if cachyos_native_firefox():
-        try:
-            configure_cachyos_firefox(home)
-        except (OSError, UnicodeError, configparser.Error):
-            # A profile managed outside WSX must not block desktop startup.
-            pass
     if not files:
         return 'desktop-entries-only'
     configure_firefox(home)
@@ -274,6 +261,11 @@ def stage(uid, package, instance):
 
 
 def refresh_browser_entries(script, home):
+    try:
+        configure_snap_store_venus(script.parent, home)
+    except (OSError, ValueError, KeyError):
+        # A Snap runtime setup failure must not block other desktop entries.
+        pass
     apps = home / '.local/share/applications'
     # The Desktop Entry Exec grammar does not use shell quoting.
     quoted = str(script).replace('\\', '\\\\').replace('"', '\\"').replace('`', '\\`').replace('$', '\\$').replace('%', '%%')
@@ -335,8 +327,9 @@ def watch_browser_entries(script, home):
     enabled = units / 'default.target.wants' / path_unit
     target = Path('..') / path_unit
     quoted = json.dumps(str(script).replace('%', '%%').replace('$', '$$'), ensure_ascii=False)
+    watched = (*APPLICATION_DIRS, SNAP_STORE.parent)
     definitions = {
-        path_unit: '[Path]\n' + ''.join(f'PathChanged={path}\n' for path in APPLICATION_DIRS),
+        path_unit: '[Path]\n' + ''.join(f'PathChanged={path}\n' for path in watched),
         service_unit: f'[Service]\nType=oneshot\nExecStart=/usr/bin/python3 -I {quoted} --refresh-desktop\n',
     }
     try:
@@ -381,9 +374,9 @@ def browser_options(flags):
     return [*preserved, '--enable-features=' + ','.join(dict.fromkeys([*enabled, FEATURE]))]
 
 
-def snap_driver(directory, kind):
+def snap_driver(directory, kind, home):
     # Strict snaps can read their own common directory across revisions.
-    target = Path.home() / 'snap' / kind / 'common/wsx-venus' / directory.name
+    target = home / 'snap' / kind / 'common/wsx-venus' / directory.name
     target.mkdir(mode=0o700, parents=True, exist_ok=True)
     for name in COMPONENTS:
         data = (directory / name).read_bytes()
@@ -391,6 +384,26 @@ def snap_driver(directory, kind):
         if not destination.is_file() or destination.read_bytes() != data:
             replace(destination, data)
     return target
+
+
+def configure_snap_store_venus(directory, home):
+    try:
+        revision = SNAP_STORE.resolve(strict=True).name
+    except FileNotFoundError:
+        return
+    if not re.fullmatch(r'[0-9]+', revision):
+        return
+    # Use the Vulkan loader's XDG discovery inside the Snap so the stock
+    # desktop command can keep using the session's Zink configuration.
+    driver = snap_driver(directory, 'snap-store', home)
+    manifest = json.loads((driver / 'virtio_icd.json').read_bytes())
+    manifest['ICD']['library_path'] = str(driver / 'libvulkan_virtio.so')
+    icds = home / 'snap/snap-store' / revision / '.config/vulkan/icd.d'
+    icds.mkdir(parents=True, exist_ok=True)
+    entry = icds / 'wsx-virtio_icd.json'
+    payload = (json.dumps(manifest) + '\n').encode()
+    if not entry.is_file() or entry.read_bytes() != payload:
+        replace(entry, payload)
 
 
 def firefox_snap_supports_venus():
@@ -454,7 +467,7 @@ def adapted_launch(kind, browser, base, arguments=()):
             return None
         if firefox_snap and not firefox_snap_supports_venus():
             return None
-        driver = snap_driver(directory, kind) if firefox_snap else directory
+        driver = snap_driver(directory, kind, Path.home()) if firefox_snap else directory
         env = dict(base, VK_DRIVER_FILES=str(driver / 'virtio_icd.json'))
         env.setdefault('MESA_LOADER_DRIVER_OVERRIDE', 'zink')
         env.setdefault('GALLIUM_DRIVER', 'zink')
@@ -490,7 +503,7 @@ def adapted_launch(kind, browser, base, arguments=()):
     proc = subprocess.run([browser, '--version'], capture_output=True, text=True, timeout=5)
     version = re.match(r'(?:Google Chrome|Chromium) (\d+)\.\d+', proc.stdout.strip())
     if adapted and version and int(version[1]) >= 158:
-        driver = snap_driver(directory, kind) if chromium_snap else directory
+        driver = snap_driver(directory, kind, Path.home()) if chromium_snap else directory
         env = dict(base, VK_DRIVER_FILES=str(driver / 'virtio_icd.json'),
                    WSX_VENUS_OPAQUE_SEMAPHORE='1', WSX_VENUS_PROBE_OPTIMAL_OPAQUE_IMAGE='1',
                    WSX_VENUS_PROBE_CANVAS_ALIAS='1', WSX_VENUS_PROBE_ZINK_CANVAS='1')
