@@ -67,6 +67,31 @@ class BrowserInteropTests(unittest.TestCase):
             self.assertEqual(preferences.read_text(), 'user_pref("test.preference", true);\n'
                              'user_pref("dom.webgpu.enabled", true);\n')
 
+    def test_refresh_uses_exported_snap_desktop_ids(self):
+        with TemporaryDirectory() as directory:
+            home = Path(directory)
+            exports = home / 'snap-exports'
+            exports.mkdir()
+            apps = home / '.local/share/applications'
+            apps.mkdir(parents=True)
+            chromium = exports / 'chromium_chromium.desktop'
+            stock = '[Desktop Entry]\nExec=/snap/bin/chromium %U\n'
+            chromium.write_text(stock)
+            override = apps / chromium.name
+            INTEROP.override_entry(chromium, override, lambda _: 'wsx')
+            store = exports / 'snap-store_snap-store.desktop'
+            store.touch()
+            user_entry = apps / store.name
+            user_entry.write_text('[Desktop Entry]\nName=Custom Store\n')
+            with (patch.object(INTEROP, 'SNAP_APPS', exports),
+                  patch.object(INTEROP, 'APPLICATION_DIRS', (str(exports),)),
+                  patch.dict('os.environ', {'XDG_DATA_DIRS': ''})):
+                INTEROP.refresh_browser_entries(home / 'launch.py', home)
+                INTEROP.refresh_browser_entries(home / 'launch.py', home)
+            self.assertFalse(override.exists())
+            self.assertEqual(chromium.read_text(), stock)
+            self.assertEqual(user_entry.read_text(), '[Desktop Entry]\nName=Custom Store\n')
+
     def test_cachyos_stock_firefox_preserves_native_menu_and_user_overrides(self):
         with TemporaryDirectory() as directory:
             home = Path(directory)

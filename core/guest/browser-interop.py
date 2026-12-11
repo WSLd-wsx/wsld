@@ -153,6 +153,18 @@ def remove_legacy_entries(apps):
             path.unlink(missing_ok=True)
 
 
+def preserve_snap_entries(apps):
+    snap_ids = {entry.name for entry in SNAP_APPS.glob('*.desktop')}
+    for ident in snap_ids:
+        path = apps / ident
+        try:
+            if not path.is_symlink() and MARKER.encode() in path.read_bytes().splitlines():
+                path.unlink(missing_ok=True)
+        except OSError:
+            continue
+    return snap_ids
+
+
 def configure_firefox(home):
     base = home / 'snap/firefox/common/.mozilla/firefox'
     profiles = configparser.ConfigParser(interpolation=None)
@@ -238,8 +250,7 @@ def stage(uid, package, instance):
     apps = data / 'applications'
     apps.mkdir(parents=True, exist_ok=True)
     remove_legacy_entries(apps)
-    store = 'snap-store_snap-store.desktop'
-    override_entry(SNAP_APPS / store, apps / store)
+    preserve_snap_entries(apps)
     if not files:
         return 'desktop-entries-only'
     configure_firefox(home)
@@ -267,6 +278,8 @@ def refresh_browser_entries(script, home):
         # A Snap runtime setup failure must not block other desktop entries.
         pass
     apps = home / '.local/share/applications'
+    # Snap's privileged desktop launcher requires the original exported entry.
+    snap_ids = preserve_snap_entries(apps)
     # The Desktop Entry Exec grammar does not use shell quoting.
     quoted = str(script).replace('\\', '\\\\').replace('"', '\\"').replace('`', '\\`').replace('$', '\\$').replace('%', '%%')
     launcher = f'/usr/bin/python3 -I "{quoted}"'
@@ -280,6 +293,8 @@ def refresh_browser_entries(script, home):
             chrome_launcher = str(shim)
     native_firefox = cachyos_native_firefox()
     for ident, source in system_desktop_entries():
+        if ident in snap_ids or source.parent == SNAP_APPS:
+            continue
         try:
             destination = apps / ident
             if native_firefox and stock_firefox_entry(source):
