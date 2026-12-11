@@ -168,12 +168,18 @@ class BoundaryTests(unittest.TestCase):
         instance=str(uuid.UUID('11111111-1111-1111-1111-111111111111'))
         for sharing_path in ('opaque-v1','linear-v1'):
             with self.subTest(sharing_path=sharing_path), tempfile.TemporaryDirectory() as tmp:
-                root=Path(tmp);device=root/'device';device.mkdir()
+                root = Path(tmp)
+                device = root / '0000:00:03.0'
+                device.mkdir()
                 (device/'vendor').write_text('0x1af4');(device/'device').write_text('0x1050')
                 (root/'guest').mkdir();(root/'guest/wsx_virtio_msg_pci.ko').write_bytes(b'fixture')
                 target=root/'wsx-virtio-msg-pci';target.mkdir()
-                cards=root/'cards';cards.mkdir();(cards/'card0').symlink_to(device/'drm-card')
-                (device/'drm-card').mkdir()
+                cards = root / 'cards'
+                cards.mkdir()
+                drm_card = device / 'drm-card'
+                drm_card.mkdir()
+                (cards / 'card0').symlink_to(drm_card)
+                (drm_card / 'device').symlink_to(device)
                 probe=root/'drivers_probe';probe.write_text('')
                 submitted=[]
                 def fake_path(value):
@@ -189,6 +195,7 @@ class BoundaryTests(unittest.TestCase):
                      patch.object(control.runpy,'run_path',return_value={'check':lambda *a:{'reload_required':False,'loaded':loaded}}):
                     result=control.prepare(root,dict(guest_protocol=True,vendor_id=0x1af4,device_id=0x1050,
                         port=20000,aperture_size=4096,device_number=1),instance,sharing_path=sharing_path)
+                self.assertEqual(result['drm_pci_address'], '0000:00:03.0')
                 self.assertEqual(result['sharing_path'],sharing_path)
                 self.assertEqual(submitted[0]['sharing_path'],sharing_path)
                 self.assertEqual(submitted[0]['drm_node'],'/dev/dri/card0')
