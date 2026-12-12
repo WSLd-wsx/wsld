@@ -141,16 +141,47 @@ class BrowserInteropTests(unittest.TestCase):
                 self.assertIn('Name=Custom Firefox', destination.read_text())
             self.assertEqual(source.read_text(), '[Desktop Entry]\nExec=/usr/lib/firefox/firefox %u\n')
 
-    def test_cachyos_webgpu_sets_installation_default_without_a_profile(self):
+    def test_arch_webgpu_default_before_firefox_installation(self):
         with TemporaryDirectory() as directory:
             firefox = Path(directory) / 'firefox' / 'firefox'
-            firefox.parent.mkdir()
             with patch.object(INTEROP, 'NATIVE_FIREFOX', firefox):
-                INTEROP.configure_cachyos_firefox_default()
-                INTEROP.configure_cachyos_firefox_default()
+                INTEROP.configure_arch_firefox_default()
+                INTEROP.configure_arch_firefox_default()
             preferences = firefox.parent / 'defaults/pref/wsx-webgpu.js'
             self.assertEqual(preferences.read_text(), 'pref("dom.webgpu.enabled", true);\n')
             self.assertEqual(preferences.stat().st_mode & 0o777, 0o644)
+
+            custom = 'pref("dom.webgpu.enabled", false);\n'
+            preferences.write_text(custom)
+            with patch.object(INTEROP, 'NATIVE_FIREFOX', firefox):
+                INTEROP.configure_arch_firefox_default()
+            self.assertEqual(preferences.read_text(), custom)
+
+    def test_arch_defaults_do_not_change_native_menu_selection(self):
+        with TemporaryDirectory() as directory:
+            profile = Path(directory) / 'profile.json'
+            with (patch.object(INTEROP, 'GUEST_PROFILE', profile),
+                  patch.object(INTEROP, 'cachyos_native_firefox', return_value=False)):
+                for desktop, stack, expected in [('hyprland', 'arch-system', True),
+                                                 ('plasma', 'arch-system', True),
+                                                 ('mutter', 'ubuntu-system', False),
+                                                 ('hyprland', 'other', False)]:
+                    profile.write_text(json.dumps(dict(schema_version=1, implementation=desktop,
+                                                       graphics_stack=stack)))
+                    self.assertEqual(INTEROP.arch_firefox_defaults_supported(True), expected)
+                    self.assertFalse(INTEROP.arch_firefox_defaults_supported(False))
+                profile.write_text('invalid')
+                self.assertFalse(INTEROP.arch_firefox_defaults_supported(True))
+            with patch.object(INTEROP, 'cachyos_native_firefox', return_value=True):
+                self.assertTrue(INTEROP.arch_firefox_defaults_supported(False))
+
+    def test_firefox_default_skips_linked_installation(self):
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / 'firefox').symlink_to(root)
+            with patch.object(INTEROP, 'NATIVE_FIREFOX', root / 'firefox/firefox'):
+                INTEROP.configure_arch_firefox_default()
+            self.assertFalse((root / 'defaults').exists())
 
     def test_snap_store_discovers_wsx_venus_without_a_desktop_override(self):
         with TemporaryDirectory() as directory:

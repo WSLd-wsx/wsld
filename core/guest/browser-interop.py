@@ -16,6 +16,7 @@ from tempfile import NamedTemporaryFile
 CHROME_WRAPPER = Path('/opt/google/chrome/google-chrome')
 CHROMIUM_SNAP = Path('/snap/bin/chromium')
 FIREFOX_SNAP = Path('/snap/bin/firefox')
+GUEST_PROFILE = Path('/usr/lib/wsx/guest-profile.json')
 NATIVE_FIREFOX = Path('/usr/lib/firefox/firefox')
 SYSTEM_VENUS_ICD = Path('/usr/share/vulkan/icd.d/virtio_icd.json')
 SEEDED_FIREFOX = Path('/usr/lib/wsx/launch-seeded-firefox')
@@ -205,11 +206,33 @@ def enable_firefox_webgpu(directory):
             + b'user_pref("dom.webgpu.enabled", true);\n')
 
 
-def configure_cachyos_firefox_default():
-    # Firefox loads installation defaults even before it creates a profile.
-    preferences = NATIVE_FIREFOX.parent / 'defaults/pref'
-    preferences.mkdir(parents=True, exist_ok=True)
-    replace(preferences / 'wsx-webgpu.js', b'pref("dom.webgpu.enabled", true);\n', 0o644)
+def arch_firefox_defaults_supported(staged_venus):
+    # Older Plasma images may not advertise their graphics stack.
+    if cachyos_native_firefox():
+        return True
+    if not staged_venus:
+        return False
+    try:
+        profile = json.loads(GUEST_PROFILE.read_bytes())
+    except (OSError, ValueError):
+        return False
+    return (isinstance(profile, dict) and profile.get('schema_version') == 1
+            and profile.get('graphics_stack') == 'arch-system'
+            and profile.get('implementation') in ('plasma', 'hyprland'))
+
+
+def configure_arch_firefox_default():
+    # Stage before package installation too: the menu watcher runs unprivileged.
+    # A Firefox default leaves explicit user preferences and policies in control.
+    directory = NATIVE_FIREFOX.parent
+    for path in (directory, directory / 'defaults', directory / 'defaults/pref'):
+        if path.is_symlink():
+            return
+        path.mkdir(mode=0o755, exist_ok=True)
+    preference = directory / 'defaults/pref/wsx-webgpu.js'
+    if preference.is_symlink() or preference.exists():
+        return
+    replace(preference, b'pref("dom.webgpu.enabled", true);\n', 0o644)
 
 
 def find_browser(kind):
@@ -246,8 +269,11 @@ def stage(uid, package, instance):
                 raise ValueError(f'Invalid Venus ICD component: {name}')
             files[name] = payload
 
-    if cachyos_native_firefox():
-        configure_cachyos_firefox_default()
+    if arch_firefox_defaults_supported(bool(files)):
+        try:
+            configure_arch_firefox_default()
+        except OSError as error:
+            print(f'Cannot stage Firefox WebGPU default: {error}', file=sys.stderr)
 
     # The remainder writes into the account's home and may never run as root.
     os.initgroups(account.pw_name, account.pw_gid)
