@@ -39,7 +39,7 @@ FILES = ('LICENSE', 'LICENSING.md', 'scripts/build-kernel-modules.py', 'scripts/
          'scripts/export-kernel-build-inputs.py',
          'scripts/export-kernel-module-sources.py', 'scripts/export-kernel-release-assets.py',
          'scripts/export-kernel-groups.py', 'scripts/attach-kernel-source-evidence.py',
-         'scripts/discover-kernel-series.py',
+         'scripts/discover-kernel-series.py', 'scripts/plan-kernel-release.py',
          'scripts/kernel_release_selection.py', 'scripts/select-kernel-release.py',
          'scripts/export-kernel-buildid-asset.py',
          'scripts/kernel-staging-snapshots.py',

@@ -1017,6 +1017,158 @@ pub fn archive_preflight_failure(id: &str) -> Result<(), String> {
         .map_err(|e| format!("Archive failed preflight pointer: {e}"))
 }
 
+fn copy_pinned_group(group_source: &Path, dir: &Path, group_pin: &str) -> Result<(), String> {
+    crate::candidate::reject_reparse(group_source)?;
+    let manifest = group_source.join("module-group.json");
+    crate::candidate::reject_reparse(&manifest)?;
+    let size = fs::metadata(&manifest).map_err(|e| e.to_string())?.len();
+    if size == 0 || size > 65536 || crate::catalog::hash_file(&manifest, size)? != group_pin {
+        return Err("Independent module group manifest mismatch".into());
+    }
+    let group = read_json(&manifest)?;
+    let files = group["files"]
+        .as_object()
+        .ok_or("Invalid module group files")?;
+    let names = [
+        "drm_kms_helper.ko",
+        "virtio_dma_buf.ko",
+        "virtio-gpu.ko",
+        "virtio_msg.ko",
+        "virtio_msg_vsock.ko",
+        "wsx_virtio_msg_pci.ko",
+    ];
+    if files.len() != names.len() || group["owner_configuration_abi"] != 2 {
+        return Err("Invalid module group contract".into());
+    }
+    let dest = dir.join("module-group");
+    fs::create_dir(&dest).map_err(|e| e.to_string())?;
+    for name in names {
+        let entry = files.get(name).ok_or("Missing module group file")?;
+        let size = entry["bytes"].as_u64().ok_or("Missing module group size")?;
+        let expected = entry["sha256"]
+            .as_str()
+            .ok_or("Missing module group hash")?;
+        let source = group_source.join(name);
+        crate::candidate::reject_reparse(&source)?;
+        if crate::catalog::hash_file(&source, size)? != expected {
+            return Err(format!("Module group mismatch: {name}"));
+        }
+        fs::copy(source, dest.join(name)).map_err(|e| e.to_string())?;
+        if crate::catalog::hash_file(&dest.join(name), size)? != expected {
+            return Err(format!("Staged module group mismatch: {name}"));
+        }
+    }
+    fs::copy(&manifest, dest.join("module-group.json")).map_err(|e| e.to_string())?;
+    if crate::catalog::hash_file(&dest.join("module-group.json"), size)? != group_pin {
+        return Err("Staged module group manifest mismatch".into());
+    }
+    Ok(())
+}
+
+fn retained_group(previous: &Value) -> Option<PathBuf> {
+    if previous["native_retirement_confirmed"] != true {
+        return None;
+    }
+    Some(Path::new(previous["directory"].as_str()?).join("module-group"))
+}
+
+fn screen_group(
+    reg: &str,
+    dir: &Path,
+    kernel: &str,
+    compatibility: &Value,
+    pin: &str,
+    compare_manifest: Option<&str>,
+) -> Result<Value, String> {
+    let group = read_json(&dir.join("module-group").join("module-group.json"))?;
+    let modules = group["files"]
+        .as_object()
+        .ok_or("Missing staged module entries")?;
+    if compatibility["rejected_module_sha256"]
+        .as_array()
+        .is_some_and(|rejected| modules.values().any(|m| rejected.contains(&m["sha256"])))
+    {
+        return Err("Kernel module group contains a module rejected by the image".into());
+    }
+    let screen = guest_control(
+        reg,
+        dir,
+        json!({"action":"screen-module-group","kernel":kernel,"module_manifest_sha256":pin,"compare_manifest":compare_manifest}),
+    )?;
+    if screen["manifest_sha256"] != pin {
+        return Err("Screened module manifest mismatch".into());
+    }
+    if screen.get("loaded_module_conflict").is_none()
+        && screen["kernel"]["symbol_crc_compatibility_admitted"] != true
+    {
+        return Err("Kernel symbol CRC admission failed".into());
+    }
+    Ok(screen)
+}
+
+fn screen_retained_group(
+    source: &Path,
+    reg: &str,
+    dir: &Path,
+    kernel: &str,
+    compatibility: &Value,
+    current_pin: &str,
+) -> Result<String, String> {
+    // The prior audit identifies the files to compare. Only the current
+    // package supplies the reference for executable content.
+    crate::candidate::reject_reparse(source)?;
+    let prior = read_json(
+        &source
+            .parent()
+            .ok_or("Missing prior session")?
+            .join("preflight.json"),
+    )?;
+    let manifest = source.join("module-group.json");
+    let group = read_json(&manifest)?;
+    let files = group["files"]
+        .as_object()
+        .ok_or("Missing prior module entries")?;
+    let audit = &prior["kernel"];
+    if audit["symbol_crc_compatibility_admitted"] != true
+        || files.len() != 6
+        || files
+            .iter()
+            .any(|(name, file)| file["sha256"] != audit["modules"][name]["sha256"])
+    {
+        return Err("Retained files differ from prior kernel audit".into());
+    }
+    use sha2::{Digest, Sha256};
+    let pin = format!(
+        "{:x}",
+        Sha256::digest(serde_json::to_vec(&group).map_err(|e| e.to_string())?)
+    );
+    fs::rename(
+        dir.join("module-group"),
+        dir.join("conflicting-module-group"),
+    )
+    .map_err(|e| format!("Preserve conflicting module group: {e}"))?;
+    copy_pinned_group(source, dir, &pin)?;
+    let verified = screen_group(reg, dir, kernel, compatibility, &pin, Some(current_pin))?;
+    require_loaded_group(&verified, current_pin, audit)?;
+    write_new(
+        &dir.join("module-reuse.json"),
+        &serde_json::to_vec_pretty(&verified).map_err(|e| e.to_string())?,
+    )?;
+    Ok(pin)
+}
+
+fn require_loaded_group(screen: &Value, current_pin: &str, prior: &Value) -> Result<(), String> {
+    if screen.get("loaded_module_conflict").is_some()
+        || screen["loaded_module_count"] != 6
+        || screen["kernel"]["symbol_crc_compatibility_admitted"] != true
+        || screen["equivalent_to"] != current_pin
+        || field(&screen["kernel"], "kernel_build_id")? != field(prior, "kernel_build_id")?
+    {
+        return Err("Retained module group does not match all six live modules".into());
+    }
+    Ok(())
+}
+
 pub fn start(
     id: &str,
     runtime: &Path,
@@ -1159,50 +1311,7 @@ fn start_with_registration(
     let group_source = root.join("cache").join("kernel-modules").join(group_pin);
     let mut module_manifest_sha256 = None;
     if !catalogued_product && group_source.exists() && !cfg!(feature = "remote-kernel-acceptance") {
-        crate::candidate::reject_reparse(&group_source)?;
-        let manifest = group_source.join("module-group.json");
-        crate::candidate::reject_reparse(&manifest)?;
-        let size = fs::metadata(&manifest).map_err(|e| e.to_string())?.len();
-        if size == 0 || size > 65536 || crate::catalog::hash_file(&manifest, size)? != group_pin {
-            return Err("Independent module group manifest mismatch".into());
-        }
-        let group = read_json(&manifest)?;
-        let files = group["files"]
-            .as_object()
-            .ok_or("Invalid module group files")?;
-        let names = [
-            "drm_kms_helper.ko",
-            "virtio_dma_buf.ko",
-            "virtio-gpu.ko",
-            "virtio_msg.ko",
-            "virtio_msg_vsock.ko",
-            "wsx_virtio_msg_pci.ko",
-        ];
-        if files.len() != names.len() || group["owner_configuration_abi"] != 2 {
-            return Err("Invalid module group contract".into());
-        }
-        let dest = dir.join("module-group");
-        fs::create_dir(&dest).map_err(|e| e.to_string())?;
-        for name in names {
-            let entry = files.get(name).ok_or("Missing module group file")?;
-            let size = entry["bytes"].as_u64().ok_or("Missing module group size")?;
-            let expected = entry["sha256"]
-                .as_str()
-                .ok_or("Missing module group hash")?;
-            let source = group_source.join(name);
-            crate::candidate::reject_reparse(&source)?;
-            if crate::catalog::hash_file(&source, size)? != expected {
-                return Err(format!("Module group mismatch: {name}"));
-            }
-            fs::copy(source, dest.join(name)).map_err(|e| e.to_string())?;
-            if crate::catalog::hash_file(&dest.join(name), size)? != expected {
-                return Err(format!("Staged module group mismatch: {name}"));
-            }
-        }
-        fs::copy(&manifest, dest.join("module-group.json")).map_err(|e| e.to_string())?;
-        if crate::catalog::hash_file(&dest.join("module-group.json"), size)? != group_pin {
-            return Err("Staged module group manifest mismatch".into());
-        }
+        copy_pinned_group(&group_source, &dir, group_pin)?;
         module_manifest_sha256 = Some(group_pin);
     }
     for (name, bytes) in [
@@ -1596,19 +1705,51 @@ fn start_inner(
                         )
                     });
                     let attempt = attempt.and_then(|prepared| {
-                        let group = read_json(&dir.join("module-group").join("module-group.json"))?;
-                        let modules = group["files"].as_object().ok_or("Missing staged module entries")?;
-                        if compatibility["rejected_module_sha256"].as_array().is_some_and(|rejected|
-                            modules.values().any(|module| rejected.contains(&module["sha256"])))
-                        {
-                            return Err("Kernel module group contains a module rejected by the image".into());
-                        }
-                        let screen = guest_control(reg, dir, json!({"action":"screen-module-group","kernel":kernel,"module_manifest_sha256":prepared.manifest_sha256}))?;
-                        if screen["kernel"]["symbol_crc_compatibility_admitted"] != true { return Err("Kernel symbol CRC admission failed".into()); }
-                        Ok(prepared)
+                        let screen = screen_group(
+                            reg,
+                            dir,
+                            &kernel,
+                            compatibility,
+                            &prepared.manifest_sha256,
+                            None,
+                        )?;
+                        Ok((prepared, screen))
                     });
                     match attempt {
-                        Ok(prepared) => {
+                        Ok((prepared, screen))
+                            if screen.get("loaded_module_conflict").is_some() =>
+                        {
+                            let mut detail = String::new();
+                            if let Some(source) = retained_group(&device_previous) {
+                                let reuse = screen_retained_group(
+                                    &source,
+                                    reg,
+                                    dir,
+                                    &kernel,
+                                    compatibility,
+                                    &prepared.manifest_sha256,
+                                );
+                                match reuse {
+                                    Ok(pin) => {
+                                        downloaded_manifest = Some(pin);
+                                        break;
+                                    }
+                                    Err(e) => {
+                                        detail = format!(" Retained group check failed: {e}.")
+                                    }
+                                }
+                            }
+                            let conflict = &screen["loaded_module_conflict"];
+                            return Err(format!(
+                                "WSL already has a different build of {} loaded for {release} (loaded {}, expected {} from {}).{detail} Save work in all WSL distributions, run wsl.exe --shutdown in Windows PowerShell, then retry. Diagnostics: {}",
+                                field(conflict, "module")?,
+                                field(conflict, "loaded")?,
+                                field(conflict, "expected")?,
+                                asset.version,
+                                dir.display()
+                            ));
+                        }
+                        Ok((prepared, _)) => {
                             downloaded_manifest = Some(prepared.manifest_sha256);
                             break;
                         }
@@ -2267,6 +2408,36 @@ pub fn control(id: &str, stop: bool) -> Result<Value, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn retained_modules_require_both_pins_retirement_and_complete_live_identity() {
+        let mut previous = json!({"directory":"prior","native_retirement_confirmed":true});
+        assert!(retained_group(&previous).is_some());
+        previous["native_retirement_confirmed"] = json!(false);
+        assert!(retained_group(&previous).is_none());
+
+        let prior = json!({"kernel_build_id":"kernel"});
+        let valid = json!({
+            "loaded_module_count":6, "equivalent_to":"current",
+            "kernel":{"symbol_crc_compatibility_admitted":true,"kernel_build_id":"kernel"}
+        });
+        assert!(require_loaded_group(&valid, "current", &prior).is_ok());
+        for (key, value) in [
+            ("loaded_module_count", json!(0)),
+            ("loaded_module_count", json!(5)),
+            ("equivalent_to", json!("other")),
+            (
+                "kernel",
+                json!({"symbol_crc_compatibility_admitted":true,"kernel_build_id":"other"}),
+            ),
+            ("kernel", json!({"symbol_crc_compatibility_admitted":false})),
+            ("loaded_module_conflict", json!({})),
+        ] {
+            let mut bad = valid.clone();
+            bad[key] = value;
+            assert!(require_loaded_group(&bad, "current", &prior).is_err());
+        }
+    }
+
     #[test]
     fn detached_helper() {
         let Some(dir) = std::env::var_os("WSX_DESKTOP_DETACH_TEST_DIR") else {

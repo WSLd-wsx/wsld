@@ -58,6 +58,63 @@ class BoundaryTests(unittest.TestCase):
         self.assertEqual(calls,[('verify','a'*64),('audit','kernel'),('loaded','/isolated/module-group')])
         self.assertFalse(result['runtime_admitted'])
 
+    def test_loaded_build_conflict_is_terminal_only_for_a_crc_compatible_group(self):
+        reuse = runpy.run_path(str(ROOT / 'core/guest/module-reuse.py'))
+        mismatch = reuse['LoadedModuleMismatch']('drm_kms_helper', bytes(16) + b'old', bytes(16) + b'new')
+        def reject(*args):
+            raise mismatch
+        reuse['inspect_loaded'] = reject
+        def load(path):
+            if path.endswith('module-group.py'):
+                return {'verify': lambda *args: {'manifest_sha256': 'a'*64}}
+            if path.endswith('kernel-exports.py'):
+                return {'audit': lambda *args: {'symbol_crc_compatibility_admitted': compatible}}
+            return reuse
+        with patch.object(control.os, 'geteuid', return_value=0), patch.object(control.runpy, 'run_path', side_effect=load):
+            compatible = True
+            result = control.screen_module_group(Path('/isolated'), 'kernel', 'a'*64)
+            self.assertFalse(result['runtime_admitted'])
+            self.assertNotIn('kernel', result)
+            self.assertEqual(result['loaded_module_conflict'],
+                             dict(module='drm_kms_helper', loaded='6f6c64', expected='6e6577'))
+            compatible = False
+            with self.assertRaises(reuse['LoadedModuleMismatch']):
+                control.screen_module_group(Path('/isolated'), 'kernel', 'a'*64)
+
+    def test_retained_screen_compares_all_files_and_requires_live_group(self):
+        names = control.MODULES
+        live = {name: 'id' for name, _ in names}
+        compared = []
+        def verify(directory, pin, script):
+            return {'manifest_sha256': pin,
+                    'files': {filename: {'sha256': pin} for _, filename in names}}
+        def equivalent(current, retained, new_hash, old_hash):
+            self.assertEqual((new_hash, old_hash), ('new', 'old'))
+            self.assertEqual(current.parent.name, 'conflicting-module-group')
+            self.assertEqual(retained.parent.name, 'module-group')
+            compared.append(current.name)
+            return current.name != changed
+        def load(path):
+            if path.endswith('module-group.py'):
+                return {'verify': verify, 'verify_loaded': lambda *args: None}
+            if path.endswith('kernel-exports.py'):
+                return {'audit': lambda *args: {'symbol_crc_compatibility_admitted': True}}
+            return {'inspect_loaded': lambda *args: live, 'MODULES': names, 'SYS': None,
+                    'equivalent_module': equivalent}
+        def screen():
+            return control.screen_module_group(Path('/isolated'), 'kernel', 'old', 'new')
+        with patch.object(control.os, 'geteuid', return_value=0), patch.object(control.runpy, 'run_path', side_effect=load):
+            changed = None
+            result = screen()
+            self.assertEqual(result['equivalent_to'], 'new')
+            self.assertEqual(compared, [filename for _, filename in names])
+            changed = names[-1][1]
+            with self.assertRaisesRegex(RuntimeError, 'runtime content'):
+                screen()
+            live.clear()
+            with self.assertRaisesRegex(RuntimeError, 'every loaded module'):
+                screen()
+
     def test_group_screen_rejects_partial_loaded_set(self):
         def load(path):
             if path.endswith('module-group.py'):

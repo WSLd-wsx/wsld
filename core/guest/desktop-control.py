@@ -322,7 +322,7 @@ def observed_kernel_identity(root, notes_path=Path('/sys/kernel/notes'), kernel_
     return result
 
 
-def screen_module_group(root, kernel, manifest_sha256):
+def screen_module_group(root, kernel, manifest_sha256, compare_manifest=None):
     """Verify one staged group and inspect its CRCs without changing kernel state."""
     if os.geteuid() != 0:
         raise RuntimeError('Root control channel required')
@@ -332,12 +332,30 @@ def screen_module_group(root, kernel, manifest_sha256):
         directory, manifest_sha256, root / 'module-reuse.py')
     audit = runpy.run_path(str(root / 'kernel-exports.py'))['audit'](kernel, directory)
     reuse = runpy.run_path(str(root / 'module-reuse.py'))
-    loaded = reuse['inspect_loaded'](root, directory)
+    try:
+        loaded = reuse['inspect_loaded'](root, directory)
+    except reuse['LoadedModuleMismatch'] as error:
+        if audit.get('symbol_crc_compatibility_admitted') is not True:
+            raise
+        # A conflict is a terminal rejection, never a successful CRC screen.
+        return {'manifest_sha256': group['manifest_sha256'], 'runtime_admitted': False,
+                'loaded_module_conflict': error.details, 'rejected_kernel_audit': audit}
+    if compare_manifest is not None:
+        if len(loaded) != len(reuse['MODULES']):
+            raise RuntimeError('Retained group must match every loaded module')
+        current = root / 'conflicting-module-group'
+        reference = group_tools['verify'](current, compare_manifest, root / 'module-reuse.py')
+        for _, filename in reuse['MODULES']:
+            if not reuse['equivalent_module'](
+                    current / filename, directory / filename,
+                    reference['files'][filename]['sha256'], group['files'][filename]['sha256']):
+                raise RuntimeError('Retained module differs in runtime content: ' + filename)
     if loaded and len(loaded) != len(reuse['MODULES']):
         raise RuntimeError('Independent module group is only partially loaded')
     if loaded:
         group_tools['verify_loaded'](group, reuse['SYS'])
     return {'manifest_sha256': group['manifest_sha256'], 'kernel': audit,
+            'equivalent_to': compare_manifest,
             'loaded_module_count': len(loaded),
             'runtime_admitted': False,
             'scope': 'Read-only CRC and loaded module identity screening; loader and component admission are separate'}
@@ -351,7 +369,8 @@ if __name__ == '__main__':
     elif request['action'] == 'kernel-identity':
         result = observed_kernel_identity(root, kernel_image=request.get('kernel'))
     elif request['action'] == 'screen-module-group':
-        result = screen_module_group(root, request['kernel'], request['module_manifest_sha256'])
+        result = screen_module_group(root, request['kernel'], request['module_manifest_sha256'],
+                                     request.get('compare_manifest'))
     elif request['action'] == 'audit-default-modules':
         if os.geteuid() != 0:
             raise RuntimeError('Root control channel required')

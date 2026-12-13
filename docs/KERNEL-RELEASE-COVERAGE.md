@@ -114,20 +114,44 @@ preview WSL releases from 3.0.3 onward and produces versioned GitHub Release
 assets. Its builds retain source and verification evidence; they do not by
 themselves establish runtime acceptance or complete corresponding source.
 
-The workflow also checks the latest stable release of `microsoft/WSL2-Linux-Kernel`
-and Microsoft's WSL kernel package index. It prebuilds the newest exact package
-for that source release if it is newer than the kernels referenced by released
-WSL. An RC tag, a prerelease, or a source release without a matching package
-does not trigger this path. The prebuild runs the normal static module CRC
-verification and saves the build workspace in the Actions cache.
+The workflow includes the newest stable upstream kernel with an exact
+Microsoft package and retains earlier targets while their packages remain
+available. Discovery pins one published release and its asset digests.
+The build list contains new targets and targets whose upstream source commit,
+module sources, pinned toolchain or build scripts changed. Use
+`rebuild_existing` to request a full refresh. Changes confined to discovery,
+publication planning, input inventory bookkeeping, Guest control scripts or
+the hosted runner package versions leave existing binaries in place.
+The original runner dependency record stays with each reused build.
 
-The release target list still comes from official WSL releases. A cached build
-can be reused when that list includes the same full kernel package version.
-The release build fetches the exact package again and checks its SHA-256,
-the upstream source commit and the build generation before reusing the
-workspace. It still runs the normal snapshot and release evidence checks.
-The cache follows the newest stable source and may expire or be evicted.
-A cache miss or identity mismatch uses the regular build path.
+When the build list is empty, publication is skipped. Otherwise the release
+contains the full target list. For each reused target the planner checks the
+published digests, original checksums, source tree, build records and CRC
+evidence. It preserves the module archive byte for byte, records the original
+release and updates release-scoped filenames and checksums. A failed check
+stops publication. The workflow still reads back every uploaded asset.
+
+### Upgrading with live WSL modules
+
+WSL distributions can share loaded modules. A matching kernel version and
+symbol CRCs alone cannot establish the identity of the loaded binaries.
+After confirmed retirement, Core can compare the previous session's
+six audited files with the verified package. Each retained file must match
+its prior SHA-256 and the live module's build ID. Both groups must pass
+image restrictions, manifest verification and kernel CRC checks. The kernel
+build ID must match the previous audit and the live Owner must expose ABI 2.
+
+For different module build IDs, Core requires identical ELF layouts and
+compares the files byte for byte except for the GNU build ID payload,
+non-allocated debug sections and the random eight-character build directory
+token in known diagnostic header paths. Code, relocations, symbol versions,
+module metadata and all other data must match. Reuse requires all six
+modules to remain loaded. Core records the comparison in `module-reuse.json`.
+It never installs a retained group as a fallback for missing modules.
+
+On an unresolved identity conflict, save work in every WSL distribution,
+run `wsl.exe --shutdown` in Windows PowerShell, then retry startup. Core
+does not automatically shut down WSL or unload the shared module group.
 
 The following observations concern a historical diagnostic run and not the
 current release workflow:

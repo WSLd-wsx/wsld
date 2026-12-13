@@ -110,7 +110,7 @@ def gh_json(endpoint):
     return json.loads(subprocess.check_output(['gh', 'api', endpoint], text=True))
 
 
-def published_release_assets(repository):
+def published_release_assets(repository, snapshot=None):
     """Find an existing release or safely plan the first publication."""
     metadata = gh_json(f'repos/{repository}')
     if repository != 'WSLd-wsx/wsld' or metadata.get('full_name') != repository:
@@ -124,10 +124,14 @@ def published_release_assets(repository):
     else:
         raise ValueError('Target release inventory exceeds page limit')
     try:
-        return selection.select(releases)['assets']
+        selected = selection.select(releases)
     except ValueError as error:
-        if str(error) == 'No published kernel rebuild release': return []
-        raise
+        if str(error) != 'No published kernel rebuild release':
+            raise
+        selected = None
+    if snapshot:
+        snapshot.write_text(json.dumps(selected))
+    return selected['assets'] if selected else []
 
 
 def tag_commit(tag, repository='microsoft/WSL'):
@@ -154,7 +158,7 @@ def main():
     repository = sys.argv[1]
     releases = published_releases('microsoft/WSL')
     kernels = {item['tag']: wsl_kernel(item['tag']) for item in selected_releases(releases)}
-    assets = published_release_assets(repository)
+    assets = published_release_assets(repository, Path(sys.argv[2]) if len(sys.argv) > 2 else None)
     spec = importlib.util.spec_from_file_location('feed', ROOT / 'wsl-kernel-feed.py')
     feed = importlib.util.module_from_spec(spec); spec.loader.exec_module(feed)
     with urlopen(Request(feed.BASE + '/index.json', headers={'User-Agent':'WSX-kernel-builder'}), timeout=60) as response:

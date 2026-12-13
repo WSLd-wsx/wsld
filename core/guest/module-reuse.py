@@ -4,7 +4,9 @@ Adapted from the prototype's normal rmmod/insmod restart contract. Never force
 unload, touch the other five modules, replace a bound owner, or infer GPU drain.
 Core supplies independently verified native retirement and previous receipts.
 """
+import hashlib
 import json
+import re
 import os
 from pathlib import Path
 import runpy
@@ -55,6 +57,63 @@ def build_note(path):
     return found[0]
 
 
+def equivalent_module(current, retained, current_sha, retained_sha):
+    """Compare exact ELF layouts, ignoring only non-code build artifacts."""
+    def read(path, expected):
+        with path.open('rb') as stream:
+            data = stream.read(32 * 1024 * 1024 + 1)
+        if len(data) > 32 * 1024 * 1024 or hashlib.sha256(data).hexdigest() != expected:
+            raise ValueError('Module changed during equivalence check')
+        return data
+
+    new = read(current, current_sha)
+    old = read(retained, retained_sha)
+    if new == old:
+        return True
+    if (len(new) != len(old) or len(new) < 64 or new[:64] != old[:64]
+            or new[:6] != b'\x7fELF\x02\x01' or struct.unpack_from('<HH', new, 16) != (1, 62)):
+        return False
+    table = struct.unpack_from('<Q', new, 40)[0]
+    size, count, names_index = struct.unpack_from('<HHH', new, 58)
+    if (size != 64 or not 0 < names_index < count <= 4096 or table < 64
+            or table + count * size != len(new) or new[table:] != old[table:]):
+        return False
+    # Interpret both files using only the verified package's section table.
+    entries = list(struct.iter_unpack('<IIQQQQIIQQ', new[table:]))
+    start, length = entries[names_index][4:6]
+    names = new[start:start + length]
+    cursor = 64
+    for entry in sorted(entries, key=lambda e: e[4]):
+        index, kind, flags, _, start, length = entry[:6]
+        if not length or kind == 8:  # SHT_NOBITS has no on-disk payload.
+            continue
+        end = start + length
+        if start < cursor or end > table or new[cursor:start] != old[cursor:start]:
+            return False
+        cursor = end
+        left, right = new[start:end], old[start:end]
+        if left == right:
+            continue
+        name = names[index:names.index(0, index)]
+        if name == b'.note.gnu.build-id' and kind == 7 and left[:16] == right[:16]:
+            continue
+        if not flags & 2 and name.startswith((b'.debug_', b'.rela.debug_')):
+            continue
+        if name == b'.rodata.str1.8' and kind == 1 and flags == 0x32:
+            # Match only the eight random characters in the builder's header paths.
+            pattern = rb'(/diagnostic-builds/linux-msft-wsl-[0-9.]+/attempt-)[a-z0-9_]{8}(/workspace/kernel/include/)'
+            if re.sub(pattern, rb'\g<1>________\g<2>', left) == re.sub(pattern, rb'\g<1>________\g<2>', right):
+                continue
+        return False
+    return new[cursor:table] == old[cursor:table]
+
+
+class LoadedModuleMismatch(RuntimeError):
+    def __init__(self, name, actual, expected):
+        super().__init__('Loaded module differs from the pinned reference: ' + name)
+        self.details = {'module': name, 'loaded': actual[16:].hex(), 'expected': expected[16:].hex()}
+
+
 def inspect_loaded(root, module_directory=None):
     loaded = {}
     module_directory = module_directory or root / 'guest'
@@ -65,8 +124,9 @@ def inspect_loaded(root, module_directory=None):
         if (directory / 'initstate').read_text().strip() != 'live':
             raise RuntimeError('Module is not live: ' + name)
         actual = (directory / 'notes/.note.gnu.build-id').read_bytes()
-        if actual != build_note(module_directory / file):
-            raise RuntimeError('Loaded module differs from the pinned reference: ' + name)
+        expected = build_note(module_directory / file)
+        if actual != expected:
+            raise LoadedModuleMismatch(name, actual, expected)
         loaded[name] = actual.hex()
     return loaded
 
@@ -136,6 +196,8 @@ def check(root, previous, module_directory=None, manifest_digest=None):
             raise RuntimeError('Unsupported module group Owner ABI')
     loaded = inspect_loaded(root, module_directory)
     if module_directory is not None:
+        if not loaded and (root / 'conflicting-module-group').exists():
+            raise RuntimeError('Retained modules may only be reused while fully loaded')
         if loaded and len(loaded) != len(MODULES):
             raise RuntimeError('Independent module group is only partially loaded')
         if loaded:
