@@ -286,6 +286,7 @@ pub(crate) fn verify(
             "plasma-retirement-v1",
             "guest-bootstrap-v2",
             "session-profile-cwd-v1",
+            "hardware-cursor-v1",
             "win32-sync-fd-bridge-v1",
             "stock-opaque-modifier-v1",
             "stock-opaque-modifier-v2",

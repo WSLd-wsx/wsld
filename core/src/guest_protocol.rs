@@ -16,6 +16,8 @@ pub fn supports_capability(name: &str) -> bool {
         || [
             "graphics.distro-device-view-v1",
             "graphics.distro-input-view-v1",
+            "graphics.hardware-cursor-v1",
+            "graphics.pointer-lock-v1",
             "graphics.linear-preflight-v1",
             "graphics.linear-only-v1",
             "audio.pulse-relay-v1",

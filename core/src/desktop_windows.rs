@@ -2002,6 +2002,21 @@ fn start_inner(
                     "Selected Native Host does not support a separate session directory".into(),
                 );
             }
+            if use_v2
+                && guest_caps
+                    .iter()
+                    .any(|c| c == "graphics.hardware-cursor-v1")
+                && identity["native_capabilities"]
+                    .as_array()
+                    .is_some_and(|caps| caps.contains(&json!("hardware-cursor-v1")))
+            {
+                if guest_caps.iter().any(|c| c == "graphics.pointer-lock-v1") {
+                    profile["pointer_lock"] = json!(true);
+                }
+                if std::env::var_os("WSX_SOFTWARE_CURSOR").is_none() {
+                    profile["hardware_cursor"] = json!(true);
+                }
+            }
             native_executable = selected_directory.join("wsx-native-host.exe");
             write_new(
                 &dir.join("component-source.json"),

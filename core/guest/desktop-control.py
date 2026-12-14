@@ -285,6 +285,10 @@ def prepare(root, profile, instance, previous=None, sharing_path='opaque-v1', mo
         raise RuntimeError('Expected one DRM card under the actual PCI owner')
     spec = dict(guest_interface_abi=1, instance_id=str(instance), drm_node=cards[0],
                 input_port=profile['port'] + 1, sharing_path=sharing_path)
+    if guest_protocol_major == 2 and profile.get('hardware_cursor') is True:
+        spec['hardware_cursor'] = True
+    if guest_protocol_major == 2 and profile.get('pointer_lock') is True:
+        spec['pointer_lock'] = True
     if audio and audio.get('status') == 'ready':
         spec.update(pulse_server=audio['server'], pulse_client_config=audio['client_config'])
     try:
