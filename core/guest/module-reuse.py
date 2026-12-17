@@ -19,6 +19,8 @@ MODULES = [('drm_kms_helper', 'drm_kms_helper.ko'),
            ('virtio_dma_buf', 'virtio_dma_buf.ko'), ('virtio_gpu', 'virtio-gpu.ko'),
            ('virtio_msg', 'virtio_msg.ko'), ('virtio_msg_vsock', 'virtio_msg_vsock.ko'),
            ('wsx_virtio_msg_pci', 'wsx_virtio_msg_pci.ko')]
+# File-backed virtio_gpu imports the window lookup exported by virtio_msg.
+SECTIONFS = MODULES[:2] + [MODULES[3], MODULES[2], ('wsx_sectionfs', 'wsx_sectionfs.ko')]
 SYS = Path('/sys')
 RUN = Path('/run')
 PROC = Path('/proc')
@@ -114,10 +116,10 @@ class LoadedModuleMismatch(RuntimeError):
         self.details = {'module': name, 'loaded': actual[16:].hex(), 'expected': expected[16:].hex()}
 
 
-def inspect_loaded(root, module_directory=None):
+def inspect_loaded(root, module_directory=None, names=None):
     loaded = {}
     module_directory = module_directory or root / 'guest'
-    for name, file in MODULES:
+    for name, file in (names or MODULES):
         directory = SYS / 'module' / name
         if not directory.exists():
             continue
@@ -192,6 +194,16 @@ def check(root, previous, module_directory=None, manifest_digest=None):
     if module_directory is not None:
         group = runpy.run_path(str(root / 'module-group.py'))['verify'](
             module_directory, manifest_digest, root / 'module-reuse.py')
+        if group['owner_configuration_abi'] == 3:
+            if any((SYS / 'module' / name).exists() for name, _ in MODULES[4:]):
+                raise RuntimeError('A different Guest transport is loaded')
+            loaded = inspect_loaded(root, module_directory, SECTIONFS)
+            if 'wsx_sectionfs' in loaded:
+                raise RuntimeError('SectionFS device already owned or pending recovery')
+            if list((RUN / 'wsx').glob('*.json')):
+                retired_owner(previous, allow_peers=True)
+            return dict(loaded=loaded, reload_required=False, multi_owner=False,
+                        transport='sectionfs-v1', descriptor_archive_required=False)
         if group['owner_configuration_abi'] != 2:
             raise RuntimeError('Unsupported module group Owner ABI')
     loaded = inspect_loaded(root, module_directory)

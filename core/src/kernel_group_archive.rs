@@ -1,4 +1,4 @@
-//! Extract only the six expected kernel modules from a bounded gzip tar stream.
+//! Extract only the exact admitted kernel group from a bounded gzip tar stream.
 use crate::kernel_group_index::Candidate;
 use flate2::read::GzDecoder;
 use sha2::{Digest, Sha256};
@@ -17,6 +17,22 @@ const NAMES: [&str; 6] = [
     "virtio_msg_vsock.ko",
     "wsx_virtio_msg_pci.ko",
 ];
+const SECTIONFS: [&str; 5] = [
+    "drm_kms_helper.ko",
+    "virtio_dma_buf.ko",
+    "virtio-gpu.ko",
+    "virtio_msg.ko",
+    "wsx_sectionfs.ko",
+];
+/// Extraction, manifest creation and staging must agree on the exact file set.
+pub(crate) fn module_names(abi: u64) -> Result<&'static [&'static str], String> {
+    match abi {
+        2 => Ok(&NAMES),
+        3 => Ok(&SECTIONFS),
+        _ => Err("Unsupported Owner configuration ABI".into()),
+    }
+}
+
 const LIMIT: u64 = 64 * 1024 * 1024;
 const OWNER_ABI: &[u8] = b"wsx_owner_configuration_abi=2\0";
 
@@ -121,7 +137,7 @@ fn extract_checked(
         }
         let end = header[..100].iter().position(|b| *b == 0).unwrap_or(100);
         let name = std::str::from_utf8(&header[..end]).map_err(|_| "Invalid module filename")?;
-        if !NAMES.contains(&name) || files.contains_key(name) {
+        if (!NAMES.contains(&name) && !SECTIONFS.contains(&name)) || files.contains_key(name) {
             return Err("Unexpected module archive member".into());
         }
         let size = octal(&header[124..136])?;
@@ -166,7 +182,12 @@ fn extract_checked(
             return Err("Invalid module tar trailing data".into());
         }
     }
-    if files.len() != NAMES.len() {
+    let names = module_names(if files.contains_key("wsx_sectionfs.ko") {
+        3
+    } else {
+        2
+    })?;
+    if files.len() != names.len() || names.iter().any(|name| !files.contains_key(*name)) {
         return Err("Incomplete module archive".into());
     }
     let encoded = serde_json::to_vec(&files).map_err(|e| e.to_string())?;
@@ -194,7 +215,9 @@ pub fn create_guest_manifest(directory: &Path, group: &str) -> Result<String, St
         return Err("Invalid module group identity".into());
     }
     let mut files: BTreeMap<String, serde_json::Value> = BTreeMap::new();
-    for name in NAMES {
+    let sectionfs = directory.join("wsx_sectionfs.ko").exists();
+    let abi = if sectionfs { 3 } else { 2 };
+    for &name in module_names(abi)? {
         let path = directory.join(name);
         #[cfg(windows)]
         crate::candidate::reject_reparse(&path)?;
@@ -204,10 +227,15 @@ pub fn create_guest_manifest(directory: &Path, group: &str) -> Result<String, St
             return Err("Invalid module file".into());
         }
         let digest = crate::catalog::hash_file(&path, metadata.len())?;
-        if name == "wsx_virtio_msg_pci.ko" {
+        if name == "wsx_virtio_msg_pci.ko" || name == "wsx_sectionfs.ko" {
+            let marker = if sectionfs {
+                b"wsx_sectionfs_abi=1\0".as_slice()
+            } else {
+                OWNER_ABI
+            };
             let owner = fs::read(&path).map_err(|e| format!("Read Owner module: {e}"))?;
-            if !owner.windows(OWNER_ABI.len()).any(|part| part == OWNER_ABI) {
-                return Err("Module group does not declare Owner configuration ABI 2".into());
+            if !owner.windows(marker.len()).any(|part| part == marker) {
+                return Err(format!("Module group lacks the Owner marker for ABI {abi}"));
             }
         }
         files.insert(
@@ -223,7 +251,7 @@ pub fn create_guest_manifest(directory: &Path, group: &str) -> Result<String, St
         return Err("Module group identity mismatch".into());
     }
     let manifest = serde_json::to_vec(
-        &serde_json::json!({"schema_version":1,"owner_configuration_abi":2,"files":files}),
+        &serde_json::json!({"schema_version":1,"owner_configuration_abi":abi,"files":files}),
     )
     .map_err(|e| e.to_string())?;
     let path = directory.join("module-group.json");
@@ -382,6 +410,17 @@ pub fn prepare_from_pinned_index(
 mod tests {
     use super::*;
     use flate2::{write::GzEncoder, Compression};
+
+    #[test]
+    fn exact_module_set_depends_on_owner_abi() {
+        let pci = module_names(2).unwrap();
+        let section = module_names(3).unwrap();
+        assert_eq!(&pci[..4], &section[..4]);
+        assert_eq!(&pci[4..], &["virtio_msg_vsock.ko", "wsx_virtio_msg_pci.ko"]);
+        assert_eq!(&section[4..], &["wsx_sectionfs.ko"]);
+        assert!(module_names(0).is_err());
+        assert!(module_names(4).is_err());
+    }
 
     fn fixture(bad_name: bool) -> (Vec<u8>, String) {
         let mut tar = Vec::new();

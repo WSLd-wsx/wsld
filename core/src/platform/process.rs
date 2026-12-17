@@ -176,7 +176,57 @@ fn quoted(value: &str) -> String {
     out.push('"');
     out
 }
-pub fn spawn_graphics(
+fn check_namespace(status: Option<u32>, output: &[u8]) -> Result<(), &'static str> {
+    match status {
+        Some(0) if output == b"wsx-ok" => Ok(()),
+        Some(0) => Err("unexpected WSL probe response"),
+        Some(_) => Err("WSL probe failed"),
+        None => Err("WSL probe timed out"),
+    }
+}
+
+pub(crate) fn prepare_sectionfs(exe: &Path, distro: &str, dir: &Path) -> Result<(), String> {
+    // Probe with the same Windows account and token as the Native Host.
+    let (mut probe, _) = spawn_owned(
+        exe,
+        &[
+            "-d",
+            distro,
+            "-u",
+            "root",
+            "--cd",
+            "/",
+            "--exec",
+            "/usr/bin/printf",
+            "wsx-ok",
+        ],
+        dir,
+        "namespace.stdout",
+        "namespace.stderr",
+        None,
+    )?;
+    // Allow a cold WSL connection the same budget as Guest boot.
+    // Never read a partial marker from a probe that is still running.
+    let status = match unsafe { WaitForSingleObject(probe._handle.as_raw_handle(), 30_000) } {
+        0 => probe.try_wait()?,
+        258 => None,
+        _ => return Err(std::io::Error::last_os_error().to_string()),
+    };
+    let output = if status == Some(0) {
+        std::fs::read(dir.join("namespace.stdout")).map_err(|e| e.to_string())?
+    } else {
+        Vec::new()
+    };
+    check_namespace(status, &output).map_err(|reason| {
+        format!(
+            "SectionFS {reason} (PID {}). No Host started. Inspect {}",
+            probe.id(),
+            dir.display()
+        )
+    })
+}
+
+pub(crate) fn spawn_graphics(
     exe: &Path,
     args: &[&str],
     dir: &Path,
@@ -322,32 +372,34 @@ fn spawn_owned(
     }
     // EXTENDED_STARTUPINFO_PRESENT | CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP.
     // The allowlist excludes caller pipes and any unrelated inheritable handles.
-    if unsafe {
+    let flags = 0x00080000
+        | 0x08000000
+        | 0x00000200
+        | if graphics_profile.is_some() {
+            0x00000400
+        } else {
+            0
+        };
+    let env = if graphics_profile.is_some() {
+        environment.as_mut_ptr().cast()
+    } else {
+        null_mut()
+    };
+    let created = unsafe {
         CreateProcessW(
             application.as_ptr(),
             command.as_mut_ptr(),
             null_mut(),
             null_mut(),
             1,
-            0x00080000
-                | 0x08000000
-                | 0x00000200
-                | if graphics_profile.is_some() {
-                    0x00000400
-                } else {
-                    0
-                },
-            if graphics_profile.is_some() {
-                environment.as_mut_ptr().cast()
-            } else {
-                null_mut()
-            },
+            flags,
+            env,
             directory.as_ptr(),
             &mut startup.startup,
             &mut info,
         )
-    } == 0
-    {
+    };
+    if created == 0 {
         return Err(format!(
             "Create graphics process: {}",
             std::io::Error::last_os_error()
@@ -383,4 +435,55 @@ fn spawn_owned(
         },
         (((creation.high as u64) << 32) | creation.low as u64).to_string(),
     ))
+}
+
+#[cfg(test)]
+#[test]
+fn graphics_child_inherits_caller_token() {
+    // Exercise the same process, stdio and environment setup as the graphics host.
+    let dir = std::env::temp_dir().join(format!(
+        "wsx-child-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir(&dir).unwrap();
+    let exe = std::path::PathBuf::from(std::env::var_os("SystemRoot").unwrap())
+        .join("System32/whoami.exe");
+    let (mut child, _) = spawn_owned(
+        &exe,
+        &["/groups", "/fo", "csv", "/nh"],
+        &dir,
+        "out",
+        "err",
+        Some((true, 2)),
+    )
+    .unwrap();
+    assert_eq!(
+        unsafe { WaitForSingleObject(child._handle.as_raw_handle(), 10000) },
+        0
+    );
+    assert_eq!(child.try_wait().unwrap(), Some(0));
+    let out = std::fs::read(dir.join("out")).unwrap();
+    std::fs::remove_file(dir.join("out")).unwrap();
+    std::fs::remove_file(dir.join("err")).unwrap();
+    std::fs::remove_dir(dir).unwrap();
+    let parent = std::process::Command::new(exe)
+        .args(["/groups", "/fo", "csv", "/nh"])
+        .output()
+        .unwrap();
+    assert!(parent.status.success());
+    assert_eq!(out, parent.stdout);
+}
+
+#[cfg(test)]
+#[test]
+fn standard_namespace_requires_completed_success_and_exact_marker() {
+    assert!(check_namespace(Some(0), b"wsx-ok").is_ok());
+    assert!(check_namespace(None, b"wsx-ok").is_err());
+    assert!(check_namespace(Some(1), b"wsx-ok").is_err());
+    assert!(check_namespace(Some(0), b"").is_err());
+    assert!(check_namespace(Some(0), b"wsx-ok extra").is_err());
 }

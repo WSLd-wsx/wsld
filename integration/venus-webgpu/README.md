@@ -54,6 +54,21 @@ The browser requires the process-scoped interop flag because
 does not admit this virtual adapter by default. The initial end-to-end
 qualification covers native Chrome on Omarchy 4.6 with ABI 2.
 
+## Experimental small upload reuse
+
+Set `WSX_VENUS_SMALL_UPLOAD_REUSE=1` in the process environment before the
+application loads this ICD. Unset the variable or set it to `0`, then fully
+restart the application to use the original allocation path. For diagnostics,
+`WSX_VENUS_SMALL_UPLOAD_REUSE_STATS=1` prints the hit and retention counts
+when an enabled Vulkan device is destroyed.
+
+The experiment retains up to four existing mappings per single-queue device.
+It admits private 32-byte host-visible, coherent, cached allocations after a
+transfer-source buffer used for a copy has been destroyed and an observed
+renderer fence covers all submissions through the current queue serial.
+An allocation miss follows the normal Venus path. Device destruction releases
+the retained allocations and mappings.
+
 ## Graphics acceptance
 
 ### Main driver acceptance

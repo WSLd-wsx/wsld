@@ -361,16 +361,159 @@ fn guest_observation(
     }
 }
 
-fn snapshot(
-    root: &Path,
-    dir: &Path,
-    distro: &str,
-    session_only: bool,
-    observe_guest: bool,
-) -> Result<Value, String> {
+// Only a status query correlates these observations. Mutation paths retain
+// their own identity checks and never take authorization from this summary.
+fn live_status(snapshot: &Value) -> Option<&'static str> {
+    if snapshot["desktop_observation"] != "native_running_unverified"
+        || snapshot["native_hosts"].as_array()?.len() != 1
+        || !snapshot["unresolved_native_hosts"].as_array()?.is_empty()
+        || snapshot["distribution"]["running"] != true
+        || !snapshot.get("vm_query_error")?.is_null()
+    {
+        return None;
+    }
+    let host = &snapshot["native_hosts"][0];
+    let instance = host["instance"].as_str()?;
+    let vm = host["vm"].as_str()?;
+    if host["identity_valid"] != true
+        || host["registration_binding"] != "matched"
+        || host["lifecycle"] != "native_running_unverified"
+        || !super::super::canonical_uuid(instance)
+        || !super::super::canonical_uuid(vm)
+        || !snapshot["wsl_vms"].as_array()?.contains(&host["vm"])
+    {
+        return None;
+    }
+    let guest = &snapshot["guest"];
+    let session = &guest["session"];
+    match host["stop_event"].as_str()? {
+        "requested" => Some("native_stopping"),
+        "ready"
+            if guest["initialized"] == true
+                && guest["state"] != "query_failed"
+                && session["state"] == "running"
+                && session["result"] == "success"
+                && session["gpu_retired"] == false
+                && instance.eq_ignore_ascii_case(session["instance"].as_str()?) =>
+        {
+            Some("native_running")
+        }
+        _ => None,
+    }
+}
+
+pub(super) fn candidate_live_status(distro: &str, record: &Value) -> Option<&'static str> {
+    let root = crate::store::data_root().ok()?;
+    let dir = query_directory(&root).ok()?;
+    let status = snapshot(&root, &dir, distro, Observation::Full).ok()?;
+    let host = &status["native_hosts"][0];
+    if record["pid"] != host["pid"]
+        || record["creation_filetime"] != host["creation_filetime"]
+        || !same_registration_guid(record["instance"].as_str()?, host["instance"].as_str()?)
+        || !same_registration_guid(record["vm"].as_str()?, host["vm"].as_str()?)
+    {
+        return None;
+    }
+    live_status(&status)
+}
+
+// Select the newest recorded lifetime before looking for retirement evidence.
+// Never fall back to an older success when a newer Host exited without a receipt.
+fn last_session(root: &Path, registration: &Value) -> Result<Option<Value>, String> {
+    let desktop = root.join("desktop");
+    crate::candidate::reject_reparse(&desktop)?;
+    if !desktop.try_exists().map_err(|e| e.to_string())? {
+        return Ok(None);
+    }
+    let mut latest = None;
+    let mut newest = 0;
+    for entry in fs::read_dir(&desktop).map_err(|e| e.to_string())? {
+        let entry = entry.map_err(|e| e.to_string())?;
+        if !entry.file_type().map_err(|e| e.to_string())?.is_dir() {
+            continue;
+        }
+        let dir = entry.path();
+        crate::candidate::reject_reparse(&dir)?;
+        let binding = dir.join("registration.json");
+        if !binding.try_exists().map_err(|e| e.to_string())? {
+            continue;
+        }
+        let binding = read_json(&binding)?;
+        if binding["id"] != registration["registration_guid"]
+            || binding["disk"] != registration["disk"]
+            || binding["name"] != registration["name"]
+        {
+            continue;
+        }
+        let path = dir.join("native.json");
+        if !path.try_exists().map_err(|e| e.to_string())? {
+            continue;
+        }
+        let record = read_json(&path)?;
+        let time = field(&record, "creation_filetime")?
+            .parse::<u64>()
+            .ok()
+            .filter(|v| *v > 0)
+            .ok_or("Invalid native creation time")?;
+        if time >= newest {
+            latest = (time > newest).then_some((dir, record));
+            newest = time;
+        }
+    }
+    let Some((dir, record)) = latest else {
+        return Ok(None);
+    };
+    let instance = field(&record, "instance")?.trim_matches(['{', '}']);
+    if !super::super::canonical_uuid(instance) {
+        return Err("Invalid lifetime instance".into());
+    }
+    let log = native_log_path(&dir, Path::new(field(&record, "executable")?), instance);
+    if Path::new(field(&record, "log")?) != log {
+        return Err("Native log binding mismatch".into());
+    }
+    crate::candidate::reject_reparse(&log)?;
+    let state = super::super::observed_lifecycle(&log_tail(&log), instance, false);
+    Ok(Some(
+        json!({"instance":instance,"creation_filetime":record["creation_filetime"],"lifecycle":state}),
+    ))
+}
+
+fn reconcile_status(root: &Path, snapshot: &mut Value) {
+    if let Some(state) = live_status(snapshot) {
+        snapshot["desktop_observation"] = json!(state);
+        snapshot["native_hosts"][0]["lifecycle"] = json!(state);
+    }
+    snapshot["observed_lifecycle"] = snapshot["desktop_observation"].clone();
+    if !matches!(
+        snapshot["desktop_observation"].as_str(),
+        Some("native_not_observed" | "distro_stopped_native_not_observed")
+    ) {
+        return;
+    }
+    match last_session(root, &snapshot["distribution"]) {
+        Ok(Some(session)) => {
+            snapshot["native_retirement_confirmed"] =
+                json!(session["lifecycle"] == "native_retired");
+            snapshot["observed_lifecycle"] = session["lifecycle"].clone();
+            snapshot["last_native_session"] = session;
+        }
+        Ok(None) => (),
+        Err(error) => snapshot["last_session_error"] = json!(error),
+    }
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Observation {
+    Full,
+    Launch,
+    Terminate,
+}
+
+fn snapshot(root: &Path, dir: &Path, distro: &str, purpose: Observation) -> Result<Value, String> {
+    let session_only = purpose == Observation::Launch;
     let windows = observe_windows(
         dir,
-        json!({"action":"discover","distribution":distro,"skip_vm_query":session_only}),
+        json!({"action":"discover","distribution":distro,"skip_vm_query":session_only,"terminate":purpose == Observation::Terminate}),
     )?;
     let registration = &windows["registration"];
     let running = registration["running"]
@@ -385,7 +528,8 @@ fn snapshot(
         match admit_native(root, process, registration) {
             Ok(Some(value)) => native.push(value),
             Ok(None) => (),
-            Err(error) => unresolved.push(json!({"pid":process["pid"],"error":error})),
+            Err(error) => unresolved.push(json!({"pid":process["pid"],"error":error,
+                "identity_valid":process["identity_valid"] == true})),
         }
     }
     let selected = if native.len() == 1 {
@@ -393,13 +537,15 @@ fn snapshot(
     } else {
         None
     };
-    let guest = if observe_guest {
+    let guest = if purpose != Observation::Terminate && unresolved.is_empty() {
         // Compatibility provenance is an import fact, not a running-state index.
         let receipt_path = Path::new(field(registration, "disk")?).join("wsx-import.json");
         let declared = if receipt_path.try_exists().map_err(|e| e.to_string())? {
+            // Without a live v2 session there is no pinned adapter. Use the
+            // existing read-only account observer instead of invoking v1.
             read_json(&receipt_path)?["release_manifest"]
                 .get("desktop_compatibility")
-                .is_some()
+                .is_some_and(|c| selected.is_some() || c["guest_bootstrap_major"] != 2)
         } else {
             false
         };
@@ -470,8 +616,9 @@ pub(crate) fn execute_bound(
     let root = crate::store::data_root()?;
     let dir = query_directory(&root)?;
     if command == DesktopCommand::Status {
-        let mut result = snapshot(&root, &dir, distro, false, true);
+        let mut result = snapshot(&root, &dir, distro, Observation::Full);
         if let Ok(snapshot) = &mut result {
+            reconcile_status(&root, snapshot);
             if crate::cleanup::mark_status_complete(&dir, snapshot) {
                 // Only a fully observed, stopped query is disposable. Leave all
                 // failures and uncertain evidence in the persistent directory.
@@ -514,8 +661,11 @@ pub(crate) fn execute_bound(
         &root,
         &dir,
         distro,
-        command == DesktopCommand::Launch,
-        !terminate,
+        match command {
+            DesktopCommand::Launch => Observation::Launch,
+            DesktopCommand::Terminate => Observation::Terminate,
+            _ => Observation::Full,
+        },
     )?;
     if !field(&current["distribution"], "registration_guid")?
         .trim_matches(['{', '}'])
@@ -566,6 +716,15 @@ pub(crate) fn execute_bound(
     let unresolved = current["unresolved_native_hosts"]
         .as_array()
         .ok_or("Missing native ownership observations")?;
+    if unresolved
+        .iter()
+        .any(|host| host["identity_valid"] == false)
+    {
+        return Err(format!(
+            "Cannot verify Native Host identity. Retry from the same Windows user and elevation level that started the desktop. No lifecycle action performed. Inspect {}",
+            dir.display()
+        ));
+    }
     if !unresolved.is_empty() || hosts.len() > 1 {
         return Err(format!(
             "Native ownership is ambiguous; no lifecycle action performed. Inspect {}",
@@ -990,6 +1149,145 @@ fn validate_account(state: &Value) -> Result<(), String> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn terminate_discovery_only_queries_vm_for_identifiable_hosts() {
+        // Exercise the actual discovery branch without starting a WSL distribution.
+        let root = std::env::temp_dir().join(format!("wsx-discovery-{}", std::process::id()));
+        fs::create_dir(&root).unwrap();
+        let dir = query_directory(&root).unwrap();
+        let script = include_str!("platform/desktop-discovery.ps1");
+        let (_, discovery) = script
+            .split_once("if($request.action -ne 'discover')")
+            .unwrap();
+        let fixture = r#"
+$ErrorActionPreference='Stop'
+$request=[Console]::In.ReadToEnd() | ConvertFrom-Json
+$registration=@{name='fixture';disk='C:\fixture'}
+$entry=$registration
+$entry.DistributionName='fixture'
+$native=@($request.inventory)
+function Test-Wsl {
+ $script:LASTEXITCODE=0
+ if($args[0] -eq '--list'){return 'fixture'}
+ if(!$request.allow_vm){throw 'Unexpected VM query'}
+ return '11111111-2222-3333-4444-555555555555'
+}
+if($request.action -ne 'discover')"#;
+        let script = discovery.replace(r#"& "$env:SystemRoot\System32\wsl.exe""#, "Test-Wsl");
+        assert!(!script.contains("wsl.exe"));
+        fs::write(dir.join("discovery.ps1"), format!("{fixture}{script}")).unwrap();
+        for (inventory, allow_vm) in [
+            (json!([]), false),
+            (json!([{"identity_valid":false}]), false),
+            (
+                json!([{"identity_valid":true},{"identity_valid":false}]),
+                false,
+            ),
+            (json!([{"identity_valid":true}]), true),
+        ] {
+            let result = observe_windows(
+                &dir,
+                json!({"action":"discover","terminate":true,
+                "inventory":inventory,"allow_vm":allow_vm}),
+            )
+            .unwrap();
+            assert_eq!(result["registration"]["running"], true);
+            assert_eq!(result["native_processes"], inventory);
+            assert_eq!(result["vm_query_error"].is_null(), allow_vm);
+            assert_ne!(result["vm_query_error"], "Unexpected VM query");
+            assert_eq!(
+                result["wsl_vms"].as_array().unwrap().len(),
+                usize::from(allow_vm)
+            );
+        }
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn status_correlates_session_and_vm_without_claiming_render_health() {
+        let id = "12345678-1234-1234-1234-123456789abc";
+        let vm = "11111111-2222-3333-4444-555555555555";
+        let current = json!({"distribution":{"running":true},"desktop_observation":"native_running_unverified",
+            "unresolved_native_hosts":[],"vm_query_error":null,"wsl_vms":[vm],
+            "native_hosts":[{"instance":id,"vm":vm,"identity_valid":true,"registration_binding":"matched",
+                "stop_event":"ready","lifecycle":"native_running_unverified","window_present":false}],
+            "guest":{"initialized":true,"session":{"instance":id,"state":"running","result":"success","gpu_retired":false}}});
+        assert_eq!(live_status(&current), Some("native_running"));
+        for (pointer, value) in [
+            ("/guest/session/instance", json!(vm)),
+            ("/guest/session/state", json!("unknown")),
+            ("/guest/session/gpu_retired", json!(true)),
+            ("/guest/session/result", json!("failed")),
+            (
+                "/native_hosts/0/registration_binding",
+                json!("legacy_unverified"),
+            ),
+            ("/native_hosts/0/stop_event", json!("unavailable")),
+            ("/wsl_vms", json!([])),
+            ("/vm_query_error", json!("failed")),
+            ("/unresolved_native_hosts", json!([{}])),
+            ("/desktop_observation", json!("failed_retained")),
+            ("/distribution/running", json!(false)),
+        ] {
+            let mut invalid = current.clone();
+            *invalid.pointer_mut(pointer).unwrap() = value;
+            assert_eq!(live_status(&invalid), None, "{pointer}");
+        }
+        let mut stopping = current;
+        stopping["native_hosts"][0]["stop_event"] = json!("requested");
+        assert_eq!(live_status(&stopping), Some("native_stopping"));
+    }
+
+    #[test]
+    fn status_never_substitutes_an_earlier_retirement() {
+        let root = std::env::temp_dir().join(format!(
+            "wsx-query-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let registration = json!({"name":"test","disk":"disk","registration_guid":"reg"});
+        let id = "12345678-1234-1234-1234-123456789abc";
+        let add = |name: &str, time: u64, guid: &str| {
+            let dir = root.join("desktop").join(name);
+            fs::create_dir_all(&dir).unwrap();
+            let log = dir.join(format!("wsx-native-{{{id}}}.log"));
+            fs::write(
+                dir.join("registration.json"),
+                json!({"name":"test","disk":"disk","id":guid}).to_string(),
+            )
+            .unwrap();
+            fs::write(
+                dir.join("native.json"),
+                json!({"instance":id,"executable":root.join("host.exe"),
+                "log":log,"creation_filetime":time.to_string()})
+                .to_string(),
+            )
+            .unwrap();
+            log
+        };
+        let first = add("first", 9, "reg");
+        let receipt = format!(
+            "WSX_NATIVE: SectionFS retired instance={id} guest=closed gpu=drained broker=closed"
+        );
+        fs::write(first, &receipt).unwrap();
+        add("replaced", 11, "different");
+        let mut result =
+            json!({"desktop_observation":"native_not_observed","distribution":registration});
+        reconcile_status(&root, &mut result);
+        assert_eq!(result["observed_lifecycle"], "native_retired");
+        assert_eq!(result["native_retirement_confirmed"], true);
+        let second = add("second", 10, "reg");
+        fs::write(second, receipt.replace(id, "wrong")).unwrap();
+        reconcile_status(&root, &mut result);
+        assert_eq!(result["observed_lifecycle"], "native_exit_unverified");
+        assert_eq!(result["native_retirement_confirmed"], false);
+        add("ambiguous", 10, "reg");
+        assert!(last_session(&root, &registration).unwrap().is_none());
+        fs::remove_dir_all(root).unwrap();
+    }
     #[test]
     fn automatic_candidate_only_retries_proven_module_incompatibility() {
         let path = std::env::temp_dir().join(format!(

@@ -1,21 +1,28 @@
 use std::{thread, time::Duration};
 
 pub fn requires_administrator(args: &[String]) -> Result<bool, String> {
+    requires_administrator_with(args, wsx_core::desktop::sectionfs_desktop)
+}
+
+fn requires_administrator_with(
+    args: &[String],
+    sectionfs: impl FnOnce() -> bool,
+) -> Result<bool, String> {
     use wsx_core::desktop::distro::{parse, Command};
     match args.first().map(String::as_str) {
         Some("--install") => Ok(!parse_install(&args[1..])?.2),
-        Some("-t" | "--terminate") => Ok(args.len() == 2),
-        Some("-d" | "--distribution") if args.len() == 1 => Ok(true),
+        Some("-t" | "--terminate") => Ok(args.len() == 2 && !sectionfs()),
+        Some("-d" | "--distribution") if args.len() == 1 => Ok(!sectionfs()),
         Some("-d" | "--distribution") => {
             let (_, command) = parse(args)?;
-            Ok(matches!(
-                command,
+            Ok(match command {
                 Command::Launch
-                    | Command::Fit
-                    | Command::Stop
-                    | Command::Terminate
-                    | Command::Start { check: false, .. }
-            ))
+                | Command::Fit
+                | Command::Terminate
+                | Command::Stop
+                | Command::Start { check: false, .. } => !sectionfs(),
+                _ => false,
+            })
         }
         Some("candidate") => Ok(args.get(1).is_some_and(|operation| {
             matches!(
@@ -325,6 +332,19 @@ fn parse_install(
 mod tests {
     use super::*;
     use wsx_core::release::Channel;
+
+    #[test]
+    fn terminate_uses_desktop_transport_policy() {
+        for flag in ["-t", "--terminate"] {
+            let args = [flag.to_owned(), "WSX-omarchy-4.6.1".to_owned()];
+            assert_eq!(requires_administrator_with(&args, || true), Ok(false));
+            assert_eq!(requires_administrator_with(&args, || false), Ok(true));
+            assert_eq!(
+                requires_administrator_with(&args[..1], || panic!()),
+                Ok(false)
+            );
+        }
+    }
 
     #[test]
     fn store_elevation_is_required_only_for_privileged_commands() {

@@ -329,7 +329,6 @@ pub fn automatic_host_updates(plan: &Value) -> Vec<String> {
 }
 
 // The product catalog supplies the Host on this declared Guest contract.
-#[cfg(windows)]
 pub(crate) fn product_runtime(package: &std::path::Path) -> std::path::PathBuf {
     package.join("graphics").join("product").join("zero-copy")
 }

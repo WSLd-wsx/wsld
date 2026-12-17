@@ -31,6 +31,9 @@ def audit(package, output, kernel_evidence=None, require_egl_modifier=False, req
     with zipfile.ZipFile(package) as z:
         entries = [x for x in z.infolist() if not x.is_dir()]
         files = {x.filename: x for x in entries}
+        # WSL shares can expose NTFS stream names with a private-use colon.
+        if any(':' in name or '\uf03a' in name for name in files):
+            raise ValueError('Unexpected Windows stream in package path')
         if len(files) != len(entries) or len({x.casefold() for x in files}) != len(files):
             raise ValueError('Duplicate package paths')
         def read(name, limit=1024 * 1024):

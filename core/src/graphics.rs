@@ -456,7 +456,7 @@ pub fn verify_reference(
         return Ok(
             serde_json::json!({"reference_files_verified":true,"catalogued_component_identity":true,
             "rendering_mode":identity["mode"],"supplied_kernel_matches_reference":false,
-            "pci_owner_configuration_abi":2,"view_detach_contract":has("view-detach-v1"),"window_close_stop_contract":false,
+            "sectionfs_session":has("sectionfs-v1"),"pci_owner_configuration_abi":if has("sectionfs-v1"){0}else{2},"view_detach_contract":has("view-detach-v1"),"window_close_stop_contract":false,
             "external_lifetime_contract":has("external-lifetime-v1"),"vm_exit_aperture_contract":has("vm-exit-aperture-v1"),
             "native_call_trace_capable":false,"plasma_retirement_contract":has("plasma-retirement-v1"),
             "guest_protocol_contract":has("guest-protocol-v1"),"symbol_crcs_verified":false,
@@ -792,7 +792,7 @@ mod tests {
     fn reference_adapter_digest() {
         assert_eq!(
             format!("{:x}", Sha256::digest(super::DRM_ACCESS_GUEST)),
-            "15aa9e0db467da5977a3d9197965bec66543da4a8e32a505bf86f787aa629b01"
+            "fb83d5153944e441e81cf45db9ec9c34a0a9cdab1bca58104624a5b6c67e0368"
         );
     }
     #[test]
@@ -854,8 +854,8 @@ pub fn default_reference(root: &std::path::Path) -> std::path::PathBuf {
 
 pub fn verify_start_runtime(directory: &std::path::Path) -> Result<(), String> {
     let verified = verify_reference(directory, "6.18.54.1-microsoft-standard-WSL2")?;
-    if verified["vm_exit_aperture_contract"] != true {
-        return Err("Desktop startup requires the paired VM-exit aperture runtime; earlier components remain observation-only".into());
+    if verified["vm_exit_aperture_contract"] != true && verified["sectionfs_session"] != true {
+        return Err("Desktop startup requires a paired SectionFS or VM-exit aperture runtime; earlier components remain observation-only".into());
     }
     Ok(())
 }

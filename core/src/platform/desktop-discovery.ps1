@@ -13,7 +13,7 @@ function Observe-Native($item) {
   if(!$process.Path -or !$item.CommandLine){throw 'Native identity is inaccessible'}
   # Only accept the exact four-argument Native form. Windows file paths cannot
   # contain quotes, and any unusual quoting or additional arguments fail closed.
-  $pattern='^(?:"[^"\r\n]+"|[^\s"]+)\s+--direct\s+(\{?[0-9a-fA-F-]{36}\}?)\s+(\{?[0-9a-fA-F-]{36}\}?)\s*$'
+  $pattern='^(?:"[^"\r\n]+"|[^\s"]+)\s+--(?:direct|sectionfs-v1)\s+(\{?[0-9a-fA-F-]{36}\}?)\s+([0-9a-fA-F]{32}|\{?[0-9a-fA-F-]{36}\}?)\s*$'
   if($item.CommandLine -cnotmatch $pattern){throw 'Unsupported Native Host entry'}
   $vm=([guid]$Matches[1]).ToString('D');$instance=([guid]$Matches[2]).ToString('D')
   if([guid]$vm -eq [guid]::Empty -or [guid]$instance -eq [guid]::Empty){throw 'Empty native identity'}
@@ -63,11 +63,18 @@ if($LASTEXITCODE -ne 0){throw 'WSL running-distribution query failed'}
 $names=@($running | ForEach-Object {($_ -replace "`0",'').Trim().Trim([char]0xfeff)} | Where-Object {$_})
 $registration.running=($names -contains $entry.DistributionName)
 $vms=@();$vmError=$null
-if($request.skip_vm_query -eq $true){
+# An inaccessible Owner already prevents lifecycle actions. Do not start
+# another Guest command in a namespace that cannot verify the Owner.
+if(@($native | Where-Object { !$_.identity_valid }).Count -ne 0){
+ $vmError='Native process identity unavailable; VM query skipped'
+}elseif($request.terminate -eq $true -and $native.Count -eq 0){
+ $vmError='No Native Host to correlate for termination'
+}elseif($request.skip_vm_query -eq $true){
  $vmError='VM observation omitted for launch; startup performs its own admission'
 }else{try{
- $listing=(& "$env:SystemRoot\System32\hcsdiag.exe" list | Out-String)
- if($LASTEXITCODE -ne 0){throw 'HCS VM query failed'}
- $vms=@([regex]::Matches($listing,'(?im)^\s*([0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})\s*\r?\n\s*VM,.*\bWSL\b') | ForEach-Object {([guid]$_.Groups[1].Value).ToString('D')})
+ if(!$registration.running){throw 'Distribution is stopped'}
+ $vmText=(& "$env:SystemRoot\System32\wsl.exe" -d $entry.DistributionName --exec wslinfo --vm-id -n | Out-String).Trim()
+ if($LASTEXITCODE -ne 0 -or [guid]$vmText -eq [guid]::Empty){throw 'WSL VM query failed'}
+ $vms=@(([guid]$vmText).ToString('D'))
 }catch{$vmError=$_.Exception.Message}}
 @{registration=$registration;native_processes=$native;wsl_vms=$vms;vm_query_error=$vmError} | ConvertTo-Json -Depth 8 -Compress

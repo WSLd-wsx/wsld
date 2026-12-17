@@ -15,7 +15,7 @@ struct Component {
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Manifest {
+pub(crate) struct Manifest {
     schema_version: u32,
     kind: String,
     mode: String,
@@ -106,11 +106,7 @@ pub(crate) fn verify_packaged(
     Ok(actual)
 }
 
-/// Check a catalogued component identity for observation, without claiming
-/// that a live Guest, GPU, kernel, or lifetime has been admitted.
-pub(crate) fn verify_packaged_identity(
-    directory: &Path,
-) -> Result<Option<serde_json::Value>, String> {
+fn read_manifest(directory: &Path) -> Result<Option<(Vec<u8>, Manifest)>, String> {
     let path = directory.join("component-manifest.json");
     if !path
         .try_exists()
@@ -128,18 +124,27 @@ pub(crate) fn verify_packaged_identity(
     let bytes = std::fs::read(&path).map_err(|e| format!("Read Native component manifest: {e}"))?;
     let manifest: Manifest = serde_json::from_slice(&bytes)
         .map_err(|e| format!("Invalid Native runtime declaration: {e}"))?;
-    let mode = manifest.mode.clone();
-    let capabilities = manifest.required_guest_capabilities.clone();
+    Ok(Some((bytes, manifest)))
+}
+
+/// Check a catalogued component identity for observation, without claiming
+/// that a live Guest, GPU, kernel, or lifetime has been admitted.
+pub(crate) fn verify_packaged_identity(
+    directory: &Path,
+) -> Result<Option<serde_json::Value>, String> {
+    let Some((bytes, manifest)) = read_manifest(directory)? else {
+        return Ok(None);
+    };
     verify_packaged(
         directory,
         &bytes,
-        &mode,
+        &manifest.mode,
         manifest.guest_protocol_major,
         manifest.minimum_guest_protocol_minor,
-        &capabilities,
+        &manifest.required_guest_capabilities,
     )?;
     Ok(Some(
-        serde_json::json!({"mode": mode, "native_capabilities": manifest.native_capabilities}),
+        serde_json::json!({"mode": manifest.mode, "native_capabilities": manifest.native_capabilities}),
     ))
 }
 
@@ -152,16 +157,9 @@ pub(crate) fn verify_packaged_directory(
     guest_major: u64,
     guest_minor: u64,
     guest_capabilities: &[String],
-) -> Result<Vec<u8>, String> {
+) -> Result<(Vec<u8>, Manifest), String> {
     crate::candidate::reject_reparse(source)?;
-    let path = source.join("component-manifest.json");
-    crate::candidate::reject_reparse(&path)?;
-    let meta =
-        std::fs::symlink_metadata(&path).map_err(|e| format!("Inspect Native manifest: {e}"))?;
-    if !meta.is_file() || meta.file_type().is_symlink() || meta.len() > 65536 {
-        return Err("Unsafe Native manifest".into());
-    }
-    let bytes = std::fs::read(&path).map_err(|e| format!("Read Native manifest: {e}"))?;
+    let (bytes, manifest) = read_manifest(source)?.ok_or("Missing Native runtime declaration")?;
     verify_packaged(
         source,
         &bytes,
@@ -170,7 +168,14 @@ pub(crate) fn verify_packaged_directory(
         guest_minor,
         guest_capabilities,
     )?;
-    Ok(bytes)
+    Ok((bytes, manifest))
+}
+
+#[cfg(windows)]
+impl Manifest {
+    pub(crate) fn supports(&self, capability: &str) -> bool {
+        self.native_capabilities.iter().any(|c| c == capability)
+    }
 }
 
 /// Stage a catalogued pair into a new, exclusively owned lifetime before the
@@ -187,10 +192,8 @@ pub(crate) fn stage_packaged(
 ) -> Result<(), String> {
     use std::io::Write;
     crate::candidate::reject_reparse(lifetime)?;
-    let bytes =
+    let (bytes, manifest) =
         verify_packaged_directory(source, mode, guest_major, guest_minor, guest_capabilities)?;
-    let manifest: Manifest =
-        serde_json::from_slice(&bytes).map_err(|e| format!("Invalid Native manifest: {e}"))?;
     if lifetime
         .join("component-manifest.json")
         .try_exists()
@@ -263,11 +266,25 @@ pub(crate) fn verify(
     }
     let manifest: Manifest = serde_json::from_slice(manifest_bytes)
         .map_err(|e| format!("Invalid Native runtime declaration: {e}"))?;
+    let sectionfs = manifest
+        .native_capabilities
+        .iter()
+        .any(|name| name == "sectionfs-v1");
+    if sectionfs
+        && (manifest.mode != "zero-copy"
+            || ["broker", "relay", "owner"].iter().any(|part| {
+                !manifest
+                    .files
+                    .contains_key(&format!("wsx-sectionfs-{part}"))
+            }))
+    {
+        return Err("Incomplete SectionFS desktop component".into());
+    }
     if manifest.schema_version != 1
         || manifest.kind != "wsx-native-runtime"
         || !matches!(manifest.mode.as_str(), "zero-copy" | "staging-copy")
         || manifest.peer != "linaro-virtio-msg"
-        || manifest.owner_configuration_abi != 2
+        || manifest.owner_configuration_abi != (if sectionfs { 3 } else { 2 })
         || manifest.guest_protocol_major != guest_major
         || guest_major != crate::guest_protocol::MAJOR
         || guest_minor < manifest.minimum_guest_protocol_minor
@@ -281,6 +298,7 @@ pub(crate) fn verify(
         if ![
             "view-detach-v1",
             "vm-exit-aperture-v1",
+            "sectionfs-v1",
             "external-lifetime-v1",
             "guest-protocol-v1",
             "plasma-retirement-v1",
@@ -299,7 +317,11 @@ pub(crate) fn verify(
     }
     for capability in [
         "view-detach-v1",
-        "vm-exit-aperture-v1",
+        if sectionfs {
+            "sectionfs-v1"
+        } else {
+            "vm-exit-aperture-v1"
+        },
         "external-lifetime-v1",
         "guest-protocol-v1",
     ] {

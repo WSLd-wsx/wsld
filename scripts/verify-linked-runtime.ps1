@@ -35,7 +35,12 @@ foreach ($entry in $runtime.bundles) {
     $manifest = Verify-Manifest $dir 'component-manifest.json' $entry.manifest_sha256
     if ($manifest.schema_version -ne 1 -or $manifest.kind -cne 'wsx-native-runtime' -or $manifest.mode -cne $mode -or
         $manifest.peer -cne 'linaro-virtio-msg' -or 'guest-bootstrap-v2' -cnotin $manifest.native_capabilities) { throw 'Invalid Native runtime declaration' }
-    Verify-Files $dir $manifest.files @('wsx-native-host.exe','wsx-input-host.exe','libvirglrenderer-1.dll','libepoxy-0.dll')
+    $required = @('wsx-native-host.exe','wsx-input-host.exe','libvirglrenderer-1.dll','libepoxy-0.dll')
+    if ('sectionfs-v1' -cin $manifest.native_capabilities) {
+        if ($mode -cne 'zero-copy' -or $manifest.owner_configuration_abi -ne 3) { throw 'Invalid SectionFS runtime' }
+        $required += @('wsx-sectionfs-broker','wsx-sectionfs-relay','wsx-sectionfs-owner')
+    }
+    Verify-Files $dir $manifest.files $required
     # Inspect the verified executable bytes. A manifest claim cannot change its build edition.
     $hostImage = [IO.File]::ReadAllBytes((Join-Path $dir 'wsx-native-host.exe'))
     $storeHost = [Text.Encoding]::ASCII.GetString($hostImage).Contains('WSX_HOST_EDITION_STORE_V1')

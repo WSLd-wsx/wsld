@@ -86,7 +86,7 @@ def guest_call(operation, params, session_instance=None):
         command = ['/usr/bin/python3', '-I', '/usr/lib/wsx/bootstrap-v2.py',
                    'dispatch', 'host-call', '--instance', str(identity)]
     process = subprocess.run(command, input=json.dumps(request),
-                             check=True, capture_output=True, text=True, timeout=30)
+                             check=True, capture_output=True, text=True, timeout=120 if operation == 'session.stop' else 30)
     if len(process.stdout) > 1024 * 1024:
         raise ValueError('Guest protocol response exceeds limit')
     reply = json.loads(process.stdout)
@@ -236,55 +236,68 @@ def prepare(root, profile, instance, previous=None, sharing_path='opaque-v1', mo
     if sharing_path not in ('opaque-v1', 'linear-v1') or (
             sharing_path == 'linear-v1' and profile.get('guest_protocol') is not True):
         raise ValueError('Guest sharing path requires an admitted protocol')
-    # Recheck actual identities after native startup; do not unload at this stage.
-    checker = runpy.run_path(str(root / 'module-reuse.py'))['check']
-    modules = checker(root, previous) if module_manifest_sha256 is None else checker(root, previous, manifest_digest=module_manifest_sha256)
-    if modules['reload_required']:
-        raise RuntimeError('Previous Owner must be recycled before native startup')
-    module_directory = root / 'module-group' if (root / 'module-group').is_dir() else root / 'guest'
-    for name, file in MODULES[:-1]:
-        if name not in modules['loaded']:
-            run(['/usr/bin/insmod', str(module_directory / file)])
-    deadline = time.monotonic() + 60
-    while True:
-        device = find_device(instance)
-        if device:
-            break
-        if time.monotonic() >= deadline:
-            raise RuntimeError('Actual host-owned PCI function did not appear')
-        time.sleep(0.2)
-    if (int((device / 'vendor').read_text(), 16) != profile['vendor_id'] or
-            int((device / 'device').read_text(), 16) != profile['device_id']):
-        raise RuntimeError('PCI identity differs from the retained host profile')
-    if (device / 'driver').exists():
-        raise RuntimeError('Actual PCI function already has a driver')
-    if b'wsx_owner_configuration_abi=2\0' in (module_directory / 'wsx_virtio_msg_pci.ko').read_bytes():
-        if 'wsx_virtio_msg_pci' not in modules['loaded']:
-            run(['/usr/bin/insmod', str(module_directory / 'wsx_virtio_msg_pci.ko')])
-        driver = Path('/sys/bus/pci/drivers/wsx-virtio-msg-pci')
-        if (driver/'configuration_abi').read_text().strip() != '2':
-            raise RuntimeError('Expected Owner configuration ABI 2')
-        (driver/'configure').write_text(f"{device.name} {instance} {profile['port']} 0 {profile['aperture_size']} {profile['device_number']}\n")
+    sectionfs = profile.get('sectionfs')
+    if sectionfs:
+        if guest_protocol_major != 2 or sectionfs['module_sha256'] != module_manifest_sha256:
+            raise RuntimeError('Mismatched SectionFS session contract')
+        session = runpy.run_path(str(root / 'sectionfs-session.py'))
+        ready = json.loads((root / 'sectionfs.ready').read_text())
+        cards = [session['card_for'](instance)]
+        if ready != dict(instance=str(instance), card=cards[0]):
+            raise RuntimeError('Mismatched DRM readiness receipt')
+        device = Path('wsx_sectionfs')
     else:
-        run(['/usr/bin/insmod', str(module_directory / 'wsx_virtio_msg_pci.ko'),
-         'pci_bdf=' + device.name, 'host_instance=' + str(instance),
-         'service_port=' + str(profile['port']), 'aperture_bar=0',
-         'aperture_size=' + str(profile['aperture_size']),
-         'device_number=' + str(profile['device_number'])])
-    (device / 'driver_override').write_text('wsx-virtio-msg-pci\n')
-    Path('/sys/bus/pci/drivers_probe').write_text(device.name + '\n')
-    if (device / 'driver').resolve(strict=True).name != 'wsx-virtio-msg-pci':
-        raise RuntimeError('Actual Guest PCI owner binding failed')
-    if (device/'configuration').exists():
-        expected=f"{instance} {profile['port']} 0 {profile['aperture_size']} {profile['device_number']}"
-        if (device/'configuration').read_text().strip() != expected:
-            raise RuntimeError('Bound per-device configuration differs from the requested Owner')
-    cards = [str(Path('/dev/dri') / c.name) for c in Path('/sys/class/drm').glob('card[0-9]*')
-             if c.name[4:].isdigit() and device.resolve() in c.resolve().parents]
-    if len(cards) != 1:
-        raise RuntimeError('Expected one DRM card under the actual PCI owner')
+        # Recheck actual identities after native startup; do not unload at this stage.
+        checker = runpy.run_path(str(root / 'module-reuse.py'))['check']
+        modules = checker(root, previous) if module_manifest_sha256 is None else checker(root, previous, manifest_digest=module_manifest_sha256)
+        if modules['reload_required']:
+            raise RuntimeError('Previous Owner must be recycled before native startup')
+        module_directory = root / 'module-group' if (root / 'module-group').is_dir() else root / 'guest'
+        for name, file in MODULES[:-1]:
+            if name not in modules['loaded']:
+                run(['/usr/bin/insmod', str(module_directory / file)])
+        deadline = time.monotonic() + 60
+        while True:
+            device = find_device(instance)
+            if device:
+                break
+            if time.monotonic() >= deadline:
+                raise RuntimeError('Actual host-owned PCI function did not appear')
+            time.sleep(0.2)
+        if (int((device / 'vendor').read_text(), 16) != profile['vendor_id'] or
+                int((device / 'device').read_text(), 16) != profile['device_id']):
+            raise RuntimeError('PCI identity differs from the retained host profile')
+        if (device / 'driver').exists():
+            raise RuntimeError('Actual PCI function already has a driver')
+        if b'wsx_owner_configuration_abi=2\0' in (module_directory / 'wsx_virtio_msg_pci.ko').read_bytes():
+            if 'wsx_virtio_msg_pci' not in modules['loaded']:
+                run(['/usr/bin/insmod', str(module_directory / 'wsx_virtio_msg_pci.ko')])
+            driver = Path('/sys/bus/pci/drivers/wsx-virtio-msg-pci')
+            if (driver/'configuration_abi').read_text().strip() != '2':
+                raise RuntimeError('Expected Owner configuration ABI 2')
+            (driver/'configure').write_text(f"{device.name} {instance} {profile['port']} 0 {profile['aperture_size']} {profile['device_number']}\n")
+        else:
+            run(['/usr/bin/insmod', str(module_directory / 'wsx_virtio_msg_pci.ko'),
+             'pci_bdf=' + device.name, 'host_instance=' + str(instance),
+             'service_port=' + str(profile['port']), 'aperture_bar=0',
+             'aperture_size=' + str(profile['aperture_size']),
+             'device_number=' + str(profile['device_number'])])
+        (device / 'driver_override').write_text('wsx-virtio-msg-pci\n')
+        Path('/sys/bus/pci/drivers_probe').write_text(device.name + '\n')
+        if (device / 'driver').resolve(strict=True).name != 'wsx-virtio-msg-pci':
+            raise RuntimeError('Actual Guest PCI owner binding failed')
+        if (device/'configuration').exists():
+            expected=f"{instance} {profile['port']} 0 {profile['aperture_size']} {profile['device_number']}"
+            if (device/'configuration').read_text().strip() != expected:
+                raise RuntimeError('Bound per-device configuration differs from the requested Owner')
+        cards = [str(Path('/dev/dri') / c.name) for c in Path('/sys/class/drm').glob('card[0-9]*')
+                 if c.name[4:].isdigit() and device.resolve() in c.resolve().parents]
+        if len(cards) != 1:
+            raise RuntimeError('Expected one DRM card under the actual PCI owner')
     spec = dict(guest_interface_abi=1, instance_id=str(instance), drm_node=cards[0],
                 input_port=profile['port'] + 1, sharing_path=sharing_path)
+    if sectionfs:
+        spec['transport'] = 'sectionfs-v1'
     if guest_protocol_major == 2 and profile.get('hardware_cursor') is True:
         spec['hardware_cursor'] = True
     if guest_protocol_major == 2 and profile.get('pointer_lock') is True:
@@ -302,7 +315,7 @@ def prepare(root, profile, instance, previous=None, sharing_path='opaque-v1', mo
                   '--instance', str(instance)])
     drm_parent = (Path('/sys/class/drm') / Path(cards[0]).name / 'device').resolve(strict=True)
     return dict(prepared=True, instance=str(instance), device=device.name,
-                drm_pci_address=device.name if drm_parent == device.resolve(strict=True) else None,
+                drm_pci_address=device.name if not sectionfs and drm_parent == device.resolve(strict=True) else None,
                 access=json.loads(access.stdout), sharing_path=sharing_path, gpu_started=False)
 
 
@@ -336,6 +349,12 @@ def screen_module_group(root, kernel, manifest_sha256, compare_manifest=None):
         directory, manifest_sha256, root / 'module-reuse.py')
     audit = runpy.run_path(str(root / 'kernel-exports.py'))['audit'](kernel, directory)
     reuse = runpy.run_path(str(root / 'module-reuse.py'))
+    if group.get('owner_configuration_abi') == 3:
+        if compare_manifest is not None:
+            raise RuntimeError('A retained PCI device cannot serve SectionFS')
+        loaded = reuse['inspect_loaded'](root, directory, reuse['SECTIONFS'])
+        return dict(manifest_sha256=group['manifest_sha256'], kernel=audit,
+                    loaded_module_count=len(loaded), runtime_admitted=False)
     try:
         loaded = reuse['inspect_loaded'](root, directory)
     except reuse['LoadedModuleMismatch'] as error:

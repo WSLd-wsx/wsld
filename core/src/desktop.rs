@@ -12,6 +12,27 @@ pub(crate) fn install_graphics_preflight() -> Result<(), String> {
 #[path = "desktop_distro.rs"]
 pub mod distro;
 
+/// Use the installed catalog and the actual component files for launch policy.
+/// This observation does not reserve the component or authorize device creation.
+pub fn sectionfs_desktop() -> bool {
+    let Ok(exe) = std::env::current_exe() else {
+        return false;
+    };
+    let Some(parent) = exe.parent() else {
+        return false;
+    };
+    let directory = crate::compatibility::product_runtime(parent);
+    crate::runtime_bundle::verify_packaged_identity(&directory)
+        .ok()
+        .flatten()
+        .is_some_and(|identity| {
+            identity["mode"] == "zero-copy"
+                && identity["native_capabilities"]
+                    .as_array()
+                    .is_some_and(|caps| caps.iter().any(|cap| cap == "sectionfs-v1"))
+        })
+}
+
 pub enum ServiceCommand<'a> {
     Status,
     Verify,
@@ -138,6 +159,17 @@ pub fn validate_owned(instance: &crate::store::Instance) -> Result<(), String> {
 
 /// Process exit alone never establishes GPU or device retirement.
 pub fn retirement_evidence(log: &str, instance: &str, native_running: bool) -> bool {
+    let id = instance.trim_matches(['{', '}']).to_ascii_lowercase();
+    if !native_running
+        && !id.is_empty()
+        && log.lines().any(|line| {
+            line == format!(
+            "WSX_NATIVE: SectionFS retired instance={id} guest=closed gpu=drained broker=closed"
+        )
+        })
+    {
+        return true;
+    }
     !native_running
         && log.lines().any(|line| {
             let guest = line.strip_prefix("WSX_GUEST_RETIRED instance=");
@@ -171,30 +203,31 @@ pub fn reboot_recovery_admitted(
         && vm_query_succeeded
 }
 
+fn canonical_uuid(value: &str) -> bool {
+    value.len() == 36
+        && value.bytes().enumerate().all(|(i, b)| {
+            if [8, 13, 18, 23].contains(&i) {
+                b == b'-'
+            } else {
+                b.is_ascii_hexdigit()
+            }
+        })
+        && value
+            .bytes()
+            .any(|b| matches!(b,b'1'..=b'9'|b'a'..=b'f'|b'A'..=b'F'))
+}
+
 /// Fresh admission from current HCS enumeration and Host observations.
 /// Historical failure logs and operator receipts are not runtime authorities.
 /// This never proves normal GPU retirement or allows reuse of old modules,
 /// device identities or backing. Startup must still pass fresh Guest checks.
 pub fn vm_generation_recovery_admitted(observed: &Value) -> bool {
-    let canonical = |value: &str| {
-        value.len() == 36
-            && value.bytes().enumerate().all(|(i, b)| {
-                if [8, 13, 18, 23].contains(&i) {
-                    b == b'-'
-                } else {
-                    b.is_ascii_hexdigit()
-                }
-            })
-            && value
-                .bytes()
-                .any(|b| matches!(b,b'1'..=b'9'|b'a'..=b'f'|b'A'..=b'F'))
-    };
     let different_vm = match (
         observed["old_vm_id"].as_str(),
         observed["current_vm_id"].as_str(),
     ) {
         (Some(old), Some(current)) => {
-            canonical(old) && canonical(current) && !old.eq_ignore_ascii_case(current)
+            canonical_uuid(old) && canonical_uuid(current) && !old.eq_ignore_ascii_case(current)
         }
         _ => false,
     };
@@ -389,6 +422,23 @@ mod tests {
         assert!(!super::retirement_evidence(
             "WSX_NATIVE: memory, native device and bootstrap closed",
             "1234",
+            false
+        ));
+    }
+}
+
+#[cfg(test)]
+mod sectionfs_tests {
+    #[test]
+    fn retirement_requires_the_exact_session_and_process_exit() {
+        let line =
+            "WSX_NATIVE: SectionFS retired instance=abc guest=closed gpu=drained broker=closed";
+        assert!(super::retirement_evidence(line, "{ABC}", false));
+        assert!(!super::retirement_evidence(line, "abc", true));
+        assert!(!super::retirement_evidence(line, "def", false));
+        assert!(!super::retirement_evidence(
+            line.trim_end_matches(" broker=closed"),
+            "abc",
             false
         ));
     }

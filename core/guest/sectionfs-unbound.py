@@ -1,0 +1,97 @@
+"""Read-only check before fresh SectionFS recovery."""
+import errno
+import fcntl
+from pathlib import Path
+import os
+import subprocess
+import sys
+import time
+import uuid
+
+
+def unbound(instance, root=Path('/')):
+    identity = uuid.UUID(instance)
+    if not identity.int:
+        return False
+    for name in ('sys/module/wsx_sectionfs', 'dev/wsx_d1_drm', 'run/seatd.sock',
+                 'mnt/wsl/wsx-' + identity.hex, 'sys/module/wsx_virtio_msg_pci'):
+        path = root / name
+        if path.exists() or path.is_symlink():
+            return False
+    return not any((root / 'run/wsx').glob('*.json')) and not any(
+        (root / 'sys/bus/platform/devices').glob('wsx-virtio-msg.*'))
+
+
+def removed(instance, root=Path('/')):
+    if not unbound(instance, root):
+        return False
+    modules = root / 'sys/module'
+    if not modules.is_dir() or any((modules / name).exists() for name in (
+            'virtio_gpu', 'virtio_msg', 'virtio_dma_buf', 'drm_kms_helper')):
+        return False
+    return not (root / 'sys/devices/wsx-d1-native').exists() and not any(
+        (root / 'mnt/wsl').glob('wsx-*'))
+
+
+class RecoveryPending(RuntimeError):
+    pass
+
+
+def recover_once(instance, root):
+    identity = uuid.UUID(instance)
+    if not identity.int:
+        return False
+    module = root / 'sys/module/wsx_sectionfs'
+    if not module.exists():
+        return unbound(instance, root)
+    params = module / 'parameters'
+    if ((params / 'wsx_sectionfs_instance').read_text().strip() != identity.hex or
+            (params / 'session_mode').read_text().strip() != 'Y'):
+        return False
+    if ((root / 'run/seatd.sock').exists() or
+            (root / 'sys/devices/wsx-d1-native').exists() or
+            any((root / 'run/wsx').glob('*.json')) or
+            any((root / 'sys/bus/platform/devices').glob('wsx-virtio-msg.*'))):
+        raise RecoveryPending('Guest device or session teardown is still in progress')
+    # _IOW('D', 5, char[32]). The driver checks this same ID under its lock.
+    fd = os.open(root / 'dev/wsx_d1_drm', os.O_RDONLY | os.O_CLOEXEC | os.O_NOFOLLOW)
+    try:
+        try:
+            fcntl.ioctl(fd, 0x40204405, identity.hex.encode('ascii'))
+        except OSError as error:
+            if error.errno == errno.EBUSY:
+                raise RecoveryPending('SectionFS recovery blocked by retained Guest leases or unfinished device teardown') from error
+            if error.errno == errno.ENOTTY:
+                raise SystemExit('Loaded SectionFS module does not support session recovery') from error
+            raise
+    finally:
+        os.close(fd)
+    subprocess.run(['/usr/bin/rmmod', 'wsx_sectionfs'], check=True)
+    return unbound(instance, root)
+
+
+def recover(instance, root=Path('/')):
+    # Session stop can take 120 seconds, followed by owner and relay exit.
+    deadline = time.monotonic() + 190
+    while True:
+        try:
+            return recover_once(instance, root)
+        except RecoveryPending as error:
+            if time.monotonic() >= deadline:
+                raise SystemExit(str(error)) from error
+            time.sleep(0.25)
+
+
+if __name__ == '__main__':
+    mode = sys.argv[2]
+    if mode == 'recover':
+        current = subprocess.check_output(['wslinfo', '--vm-id', '-n'], text=True)
+        if uuid.UUID(current.strip()) != uuid.UUID(sys.argv[3]):
+            raise SystemExit('WSL VM changed before SectionFS recovery')
+    check = {'probe-removed': removed, 'probe-unbound': unbound, 'recover': recover}[mode]
+    if check(sys.argv[1]):
+        print('unbound')
+    elif mode.startswith('probe-'):
+        print('retained')
+    else:
+        raise SystemExit('SectionFS device or session is still present')

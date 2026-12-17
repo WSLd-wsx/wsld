@@ -23,7 +23,13 @@ def main():
         raise RuntimeError('Invalid DRM card')
     device=(Path('/sys/class/drm')/card.name/'device').resolve(strict=True)
     ancestors=[p for p in device.parents if (p/'subsystem').is_symlink() and (p/'subsystem').resolve().name=='vmbus']
-    if len(ancestors)!=1 or uuid.UUID((ancestors[0]/'device_id').read_text().strip().strip('{}'))!=instance:
+    sectionfs=spec.get('transport')=='sectionfs-v1'
+    if sectionfs:
+        import runpy
+        session=runpy.run_path(str(Path(__file__).with_name('sectionfs-session.py')))
+        if session['card_for'](instance)!=str(card):
+            raise RuntimeError('DRM node is outside this session')
+    elif len(ancestors)!=1 or uuid.UUID((ancestors[0]/'device_id').read_text().strip().strip('{}'))!=instance:
         raise RuntimeError('DRM device does not belong to the admitted instance')
     nodes=[]
     for entry in (device/'drm').iterdir():
@@ -38,9 +44,10 @@ def main():
     if card not in nodes or len(nodes)!=2 or not any(n.name.startswith('renderD') for n in nodes):
         raise RuntimeError('Expected one exact card and render sibling')
     subprocess.run(['setfacl','-m',f'u:{account.pw_uid}:rw',*[str(n) for n in nodes]],check=True)
-    subprocess.run(['runuser','-u',account.pw_name,'--','python3','-c',
+    if not sectionfs:
+        subprocess.run(['runuser','-u',account.pw_name,'--','python3','-c',
                     'import os,sys; [os.close(os.open(p,os.O_RDWR|os.O_CLOEXEC)) for p in sys.argv[1:]]',
                     *[str(n) for n in nodes]],check=True)
     print(json.dumps({'instance':str(instance),'user':account.pw_name,'uid':account.pw_uid,
-                      'nodes':[str(n) for n in nodes],'user_open_verified':True}))
+                      'nodes':[str(n) for n in nodes],'user_open_verified':not sectionfs}))
 if __name__=='__main__':main()

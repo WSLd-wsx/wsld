@@ -1,4 +1,4 @@
-"""Verify an independently pinned six-module group before Guest admission."""
+"""Verify an independently pinned module group before Guest admission."""
 import hashlib
 import json
 from pathlib import Path
@@ -7,6 +7,7 @@ import runpy
 
 NAMES = ('drm_kms_helper.ko', 'virtio_dma_buf.ko', 'virtio-gpu.ko',
          'virtio_msg.ko', 'virtio_msg_vsock.ko', 'wsx_virtio_msg_pci.ko')
+SECTIONFS = NAMES[:4] + ('wsx_sectionfs.ko',)
 SHA = re.compile(r'[0-9a-f]{64}\Z')
 
 
@@ -23,12 +24,14 @@ def verify(directory, manifest_digest, reuse_script):
     if hashlib.sha256(data).hexdigest() != manifest_digest:
         raise ValueError('Module group manifest digest mismatch')
     record = json.loads(data)
-    if (record.get('schema_version') != 1 or record.get('owner_configuration_abi') != 2
-            or not isinstance(record.get('files'), dict) or set(record['files']) != set(NAMES)):
+    abi = record.get('owner_configuration_abi')
+    names = SECTIONFS if abi == 3 else NAMES
+    if (record.get('schema_version') != 1 or abi not in (2, 3)
+            or not isinstance(record.get('files'), dict) or set(record['files']) != set(names)):
         raise ValueError('Unsupported module group or Owner ABI')
     build_note = runpy.run_path(str(reuse_script))['build_note']
     result = {}
-    for name in NAMES:
+    for name in names:
         path, entry = directory / name, record['files'][name]
         if path.is_symlink() or not path.is_file() or not isinstance(entry, dict):
             raise ValueError('Unsafe module file: ' + name)
@@ -40,8 +43,10 @@ def verify(directory, manifest_digest, reuse_script):
             raise ValueError('Module digest mismatch: ' + name)
         if name == 'wsx_virtio_msg_pci.ko' and b'wsx_owner_configuration_abi=2\0' not in path.read_bytes():
             raise ValueError('Module does not declare Owner configuration ABI 2')
+        if name == 'wsx_sectionfs.ko' and b'wsx_sectionfs_abi=1\0' not in path.read_bytes():
+            raise ValueError('Missing SectionFS session ABI')
         result[name] = {'sha256': actual, 'build_note': build_note(path).hex()}
-    return {'manifest_sha256': manifest_digest, 'owner_configuration_abi': 2,
+    return {'manifest_sha256': manifest_digest, 'owner_configuration_abi': abi,
             'files': result, 'runtime_admitted': False,
             'scope': 'Module file identity only; CRC, loaded identity, component compatibility and lifecycle require separate checks'}
 

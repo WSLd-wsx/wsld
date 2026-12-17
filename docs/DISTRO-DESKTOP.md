@@ -10,6 +10,12 @@ superseded for default launch. See [INSTALL.md](INSTALL.md).
 
 # Distro-addressed desktop commands
 
+Start SectionFS from a standard Windows terminal. An elevated launcher
+checks the standard user's WSL namespace before starting the Host. If
+that check fails, retry from a standard terminal. When an existing Host
+cannot be identified, retry `-t DISTRO_NAME` in the Windows account and
+elevation context that launched it. No stop is sent to an unverified Host.
+
 Fresh startup uses current HCS/Host observations and clean Guest checks, without
 requiring a previous failure log to say "retired" or a manually written recovery
 receipt. See [ADR 009](ADR-009.md). Old failed lifetimes remain diagnostic evidence.
@@ -81,6 +87,23 @@ The reference Host has only a named stop event, not a live status protocol.
 process/window presence are actual Windows observations; known retained-failure
 markers still come from its legacy log. No process/window observation is labelled
 healthy rendering or GPU retirement. Production retirement remains conservative.
+
+For both distro and candidate status, `observed_lifecycle` reports the
+correlated session state. A unique verified Host, matched registration,
+current VM, ready stop event and successful running Guest session for the
+same instance yield `native_running`. An observed stop request on that
+Host yields `native_stopping`. Incomplete corroboration leaves a live
+Host at `native_running_unverified`. A detached view is compatible with
+a running session. Rendering health requires separate evidence.
+
+With no live or unresolved Host, `desktop_observation` continues to report
+current absence. The query checks the latest recorded Host creation time
+for the registration GUID, name and disk. When unique, `last_native_session`
+identifies the instance and `observed_lifecycle` reports its outcome.
+Only an exact retirement receipt with no retained failure sets
+`native_retirement_confirmed` to true. Missing or ambiguous evidence cannot
+establish retirement. These read-only observations never authorize restart,
+module reuse or cleanup of a graphics lifetime.
 
 If WSL reports the distro running, a read-only Guest helper queries the trusted
 initialization record and actual account, then the exact Native-instance session

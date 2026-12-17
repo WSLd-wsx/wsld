@@ -176,19 +176,23 @@ def module_entries(path, option):
 
 
 def crc_compatible(records):
-    return len(records) == 6 and all(
+    return (len(records) == 6 or set(records) == SECTIONFS) and all(
         r['imports'] > 0 and r['has_module_layout'] and not r['unobserved'] and not r['mismatches']
         for r in records.values())
+
+
+SECTIONFS = {'drm_kms_helper.ko', 'virtio_dma_buf.ko', 'virtio-gpu.ko',
+             'virtio_msg.ko', 'wsx_sectionfs.ko'}
 
 
 def checked_module_files(candidate_directory):
     expected = {'drm_kms_helper.ko', 'virtio_dma_buf.ko', 'virtio-gpu.ko',
                 'virtio_msg.ko', 'virtio_msg_vsock.ko', 'wsx_virtio_msg_pci.ko'}
     modules = sorted(Path(candidate_directory).glob('*.ko'))
-    if {module.name for module in modules} != expected or any(module.is_symlink() for module in modules):
-        raise ValueError('Expected the exact six regular module files')
+    if {module.name for module in modules} not in (expected, SECTIONFS) or any(module.is_symlink() for module in modules):
+        raise ValueError('Expected the exact six PCI or five SectionFS regular module files')
     if any(not module.is_file() for module in modules):
-        raise ValueError('Expected the exact six regular module files')
+        raise ValueError('Expected the exact six PCI or five SectionFS regular module files')
     return modules
 
 

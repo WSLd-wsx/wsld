@@ -49,12 +49,13 @@ convert arbitrary existing WSL installations into WSX desktops. See
 
 - **Windows:** 64-bit Windows on an x86-64 PC, with hardware virtualization
   enabled and WSL 2 available. The installer checks for WSL **3.0.3 or later**.
-- **Administrator access (Community Edition):** Use an elevated Command
-  Prompt or PowerShell for installation and desktop commands. WSX needs Windows
-  Host Compute Service (HCS) permissions to attach and remove the virtual PCI
-  device used by the desktop. Elevate the same Windows account that owns the
-  WSL distribution. Starting the desktop manager (`wsxdesk.exe`) from Explorer
-  requests elevation through UAC.
+- **Windows permissions (Community Edition)** — Launch a SectionFS desktop
+  from a standard or elevated terminal under the account that owns the WSL
+  distribution. WSX prefers a standard user graphics process and can retain
+  the caller's level when restricted launch is unavailable. Desktop startup
+  does not request elevation. The same account can run `wsx.exe -t <distribution>`
+  or `--terminate <distribution>` without elevation to stop the desktop and all
+  processes in that distribution. Installation can still require administrator access.
 - **Graphics:** a Windows GPU and driver with the Vulkan capabilities required by
   the selected WSX graphics path, plus a compatible WSL kernel, WSX modules and
   matching Host/Guest components. The current desktop requires Vulkan
@@ -126,9 +127,8 @@ systems and untested Windows/WSL versions need independent validation. See
    .\wsld.exe --check-environment
    ```
 
-   Use that terminal for installation and desktop commands. Listing distributions,
-   help and version work in a standard terminal. If you open `wsxdesk.exe` from
-   Explorer, approve the UAC prompt with the account that owns the distribution.
+   Use that terminal for installation. After installation you can start the
+   SectionFS desktop from a regular terminal or open `wsxdesk.exe` from Explorer.
 
 4. **Choose and install an image.** List eligible stable desktop images and
    install Omarchy.

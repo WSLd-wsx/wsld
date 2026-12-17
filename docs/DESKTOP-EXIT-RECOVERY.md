@@ -64,7 +64,8 @@ concern different paths and do not cover this renderer close.
 ## Core changes
 
 Status reports `observed_lifecycle` separately from historical startup milestones:
-`native_running_unverified`, `failed_retained`, `native_exit_unverified`, or
+`native_running`, `native_stopping`, `native_running_unverified`,
+`failed_retained`, `native_exit_unverified`, or
 `native_retired`. Known quarantine overrides apparent retirement markers. Host
 liveness does not establish Guest, rendering or VM health, and does not identify
 which external action caused an interruption.

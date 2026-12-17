@@ -7,3 +7,5 @@ pub fn execute_cli(args: &[String]) -> Result<(), String> {
 }
 
 pub use cli::{is_list_command, requires_administrator};
+
+pub use wsx_core::desktop::sectionfs_desktop;

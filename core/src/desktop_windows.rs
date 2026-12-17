@@ -721,11 +721,25 @@ fn launch_native(
     instance: &str,
     sync_fd: bool,
     opaque_modifier: u8,
+    sectionfs: bool,
 ) -> Result<Value, String> {
     let vm = format!("{{{}}}", vm.trim_matches(['{', '}']));
+    let compact = instance
+        .trim_matches(['{', '}'])
+        .replace('-', "")
+        .to_ascii_lowercase();
+    let args = if sectionfs {
+        [
+            "--sectionfs-v1",
+            vm.trim_matches(['{', '}']),
+            compact.as_str(),
+        ]
+    } else {
+        ["--direct", &vm, instance]
+    };
     let (child, created) = crate::platform::process::spawn_graphics(
         exe,
-        &["--direct", &vm, instance],
+        &args,
         dir,
         sync_fd,
         opaque_modifier,
@@ -845,14 +859,16 @@ fn previous_retired(
     active: &Path,
     states: &Path,
     item: &crate::store::Instance,
+    recover_session: bool,
 ) -> Result<Value, String> {
-    previous_retired_pointer(read_json(active)?, states, item, 0)
+    previous_retired_pointer(read_json(active)?, states, item, 0, recover_session)
 }
 fn previous_retired_pointer(
     pointer: Value,
     states: &Path,
     item: &crate::store::Instance,
     depth: u8,
+    recover_session: bool,
 ) -> Result<Value, String> {
     if depth >= 8 {
         return Err("Pre-Native recovery history exceeds limit".into());
@@ -895,7 +911,7 @@ fn previous_retired_pointer(
         }
         // ABI 2 recycling only archives a verified old descriptor. Re-observe
         // the prior process and retirement log; a stale pointer is not liveness.
-        return previous_retired_pointer(previous["pointer"].clone(), states, item, depth + 1);
+        return previous_retired_pointer(previous["pointer"].clone(), states, item, depth + 1, recover_session);
     }
     let native = read_json(&dir.join("native.json"))?;
     let observed = adapter(dir, "Observe", &[])?;
@@ -924,15 +940,132 @@ fn previous_retired_pointer(
     let generation_recovered = lifecycle != "native_retired"
         && !reboot_recovered
         && super::vm_generation_recovery_admitted(&observed);
-    let recovered = reboot_recovered || generation_recovered;
+    let profile = read_json(&dir.join("wsx-runtime.json"))?;
+    if profile["distribution"] != item.registration {
+        return Err("Previous native distribution differs from ownership".into());
+    }
+    // Recovery starts fresh. It never certifies a normal logout.
+    let instance = field(&native, "instance")?;
+    let failed_after_drain = log.lines().any(|line| {
+        line.starts_with(&format!(
+            "WSX_NATIVE: SectionFS protocol-v2 session={} ",
+            instance.to_ascii_lowercase()
+        ))
+    }) && log
+        .contains("WSX_NATIVE: SectionFS retirement unconfirmed Session helper exited")
+        && log
+            .lines()
+            .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+            .any(|r| {
+                r["released"] == true
+                    && r["created"].as_u64().is_some()
+                    && r["created"] == r["retired"]
+            });
+    // A failed finish or a relay EOF during stop requires a fresh stack.
+    // Only admit a new device after the whole old stack disappeared,
+    // including the normally reusable modules.
+    let failed_final_drain = observed["old_vm_present"] == true
+        && observed["current_vm_id"].is_string()
+        && observed["current_vm_id"] == observed["old_vm_id"]
+        && failed_sectionfs_drain(&log)
+        && dir.join("sectionfs.stop").is_file()
+        && read_json(&dir.join("sectionfs.ready"))?["instance"]
+            == instance.trim_matches(['{', '}']).to_ascii_lowercase()
+        && read_json(&dir.join("session-pid.json"))?["instance"] == instance;
+    // The host can exit before sending the first mapping to the relay.
+    // Require a complete teardown even though no desktop became ready.
+    let failed_before_mapping = observed["old_vm_present"] == true
+        && observed["current_vm_id"].is_string()
+        && observed["current_vm_id"] == observed["old_vm_id"]
+        && early_mapping_failure(&log, instance)
+        && ["sectionfs.ready", "prepared.json", "session-pid.json"]
+            .iter()
+            .all(|name| matches!(dir.join(name).try_exists(), Ok(false)));
+    let mut unbound = false;
+    if !reboot_recovered
+        && !generation_recovered
+        && lifecycle == "native_exit_unverified"
+        && profile["sectionfs"].is_object()
+        && observed["graphics_owners_absent"] == true
+        && observed["vm_query_error"].is_null()
+        && (failed_before_mapping
+            || failed_final_drain
+            || failed_after_drain
+            || (log.contains("WSX_NATIVE: entry failed SectionFS status=19")
+                && log.lines().any(|l| {
+                    l.starts_with("subprocess.CalledProcessError: Command '['/usr/bin/insmod',")
+                        && l.contains("/module-group/")
+                        && l.contains("returned non-zero exit status")
+                })
+                && !dir
+                    .join("sectionfs.ready")
+                    .try_exists()
+                    .map_err(|e| e.to_string())?
+                && !dir
+                    .join("prepared.json")
+                    .try_exists()
+                    .map_err(|e| e.to_string())?
+                && !dir
+                    .join("session-pid.json")
+                    .try_exists()
+                    .map_err(|e| e.to_string())?))
+    {
+        let mut check = wsl(&item.registration)?;
+        check.args([
+            "/usr/bin/python3",
+            "-I",
+            "-c",
+            include_str!("../guest/sectionfs-unbound.py"),
+            field(&native, "instance")?,
+            if failed_before_mapping || failed_final_drain {
+                "probe-removed"
+            } else {
+                "probe-unbound"
+            },
+        ]);
+        match captured(check, dir, "sectionfs-unbound", None, 15)?.as_str() {
+            "unbound" => unbound = true,
+            "retained" => (),
+            _ => return Err("Unexpected SectionFS recovery probe response".into()),
+        }
+    }
+    if recover_session
+        && !unbound
+        && !reboot_recovered
+        && !generation_recovered
+        && lifecycle == "native_exit_unverified"
+        && profile["sectionfs"].is_object()
+        && observed["graphics_owners_absent"] == true
+        && observed["old_vm_present"] == true
+        && observed["current_vm_id"].is_string()
+        && observed["current_vm_id"] == observed["old_vm_id"]
+        && observed.get("vm_query_error").is_some_and(Value::is_null)
+        && read_json(&dir.join("sectionfs.ready")).is_ok_and(|ready| {
+            ready["instance"].as_str().is_some_and(|id| {
+                id.replace('-', "").eq_ignore_ascii_case(
+                    &instance.trim_matches(['{', '}']).replace('-', ""),
+                )
+            })
+        })
+    {
+        let mut cleanup = wsl(&item.registration)?;
+        cleanup.args([
+            "/usr/bin/python3",
+            "-I",
+            "-c",
+            include_str!("../guest/sectionfs-unbound.py"),
+            instance,
+            "recover",
+            field(&observed, "current_vm_id")?,
+        ]);
+        // Leave time for WSL exec setup in addition to the Guest recovery budget.
+        unbound = captured(cleanup, dir, "sectionfs-recover", None, 200)? == "unbound";
+    }
+    let recovered = reboot_recovered || generation_recovered || unbound;
     if !recovered {
         if let Some(reason) = super::restart_rejection(lifecycle) {
             return Err(reason.into());
         }
-    }
-    let profile = read_json(&dir.join("wsx-runtime.json"))?;
-    if profile["distribution"] != item.registration {
-        return Err("Previous native distribution differs from ownership".into());
     }
     // An early failure can leave no Guest preparation record. Fresh VM
     // admission does not reuse the old device or any of its preparation.
@@ -952,9 +1085,42 @@ fn previous_retired_pointer(
     };
     Ok(
         json!({"directory":dir,"pointer":pointer,"native":native,"prepared":prepared,"profile":profile,
-            "native_retirement_confirmed":!recovered,"recovered_after_windows_restart":reboot_recovered,
+            "recovered_unbound_sectionfs":unbound,"fresh_after_failed_drain":unbound && failed_final_drain,"fresh_after_mapping_failure":unbound && failed_before_mapping,"native_retirement_confirmed":!recovered,"recovered_after_windows_restart":reboot_recovered,
             "recovered_after_vm_and_host_exit":generation_recovered,"recovery_observation":observed}),
     )
+}
+
+fn early_mapping_failure(log: &str, instance: &str) -> bool {
+    let session = format!(
+        "WSX_NATIVE: SectionFS protocol-v2 session={} opaque=",
+        instance.to_ascii_lowercase()
+    );
+    let has = |marker: &str| log.lines().any(|line| line == marker);
+    let registration_failed = has("WSX_NATIVE: entry failed SectionFS status=2")
+        && has("SectionFS relay stopped at line 32")
+        && has("RuntimeError: Guest DRM registration failed")
+        && has("RuntimeError: Unconfirmed SectionFS drain");
+    let before_association = has("WSX_NATIVE: entry failed SectionFS status=17")
+        && has("WSX_INPUT: Input owner exited before association")
+        && has("NATIVE_INPUT packets=0 dropped=0 held_keys=0 held_buttons=0")
+        && !log.contains("Transport exited before desktop shutdown")
+        && !log.contains("WSX_RENDERER:")
+        && !log.contains("WSX_BLOB_")
+        && !log.contains("display: presented");
+    log.lines().any(|line| line.starts_with(&session))
+        && !log.contains("TOKEN elevated=")
+        && (registration_failed || before_association)
+}
+
+fn failed_sectionfs_drain(log: &str) -> bool {
+    let has = |marker: &str| log.lines().any(|line| line == marker);
+    has("RuntimeError: Unconfirmed SectionFS drain")
+        && (has("WSX_NATIVE: entry failed SectionFS status=21")
+            || (has("WSX_NATIVE: entry failed SectionFS status=19")
+                && log.lines().any(|line| {
+                    line.strip_prefix("SectionFS relay stopped at line ")
+                        .is_some_and(|n| n.parse::<u32>().is_ok_and(|v| v > 0))
+                })))
 }
 
 pub fn archive_preflight_failure(id: &str) -> Result<(), String> {
@@ -1029,20 +1195,17 @@ fn copy_pinned_group(group_source: &Path, dir: &Path, group_pin: &str) -> Result
     let files = group["files"]
         .as_object()
         .ok_or("Invalid module group files")?;
-    let names = [
-        "drm_kms_helper.ko",
-        "virtio_dma_buf.ko",
-        "virtio-gpu.ko",
-        "virtio_msg.ko",
-        "virtio_msg_vsock.ko",
-        "wsx_virtio_msg_pci.ko",
-    ];
-    if files.len() != names.len() || group["owner_configuration_abi"] != 2 {
+    let names = crate::kernel_group_archive::module_names(
+        group["owner_configuration_abi"]
+            .as_u64()
+            .ok_or("Missing Owner configuration ABI")?,
+    )?;
+    if files.len() != names.len() {
         return Err("Invalid module group contract".into());
     }
     let dest = dir.join("module-group");
     fs::create_dir(&dest).map_err(|e| e.to_string())?;
-    for name in names {
+    for &name in names {
         let entry = files.get(name).ok_or("Missing module group file")?;
         let size = entry["bytes"].as_u64().ok_or("Missing module group size")?;
         let expected = entry["sha256"]
@@ -1214,10 +1377,10 @@ fn start_with_registration(
         crate::cpu::admit(&json!({"architecture_level":"x86-64-v3"}))?;
     }
     crate::compatibility::verify_runtime(runtime, &compatibility)?;
-    let multi_owner =
-        crate::graphics::verify_reference(runtime, "6.18.54.1-microsoft-standard-WSL2")?
-            ["pci_owner_configuration_abi"]
-            == 2;
+    let reference =
+        crate::graphics::verify_reference(runtime, "6.18.54.1-microsoft-standard-WSL2")?;
+    let multi_owner = reference["pci_owner_configuration_abi"] == 2;
+    let session_owner = reference["sectionfs_session"] == true;
     // Lock ordering is registration -> machine admission -> legacy bootstrap.
     // Hold both admission locks through Owner creation and startup observation.
     let _machine_admission = crate::platform::desktop_lock::Lock::machine_bootstrap()?;
@@ -1259,11 +1422,6 @@ fn start_with_registration(
     crate::candidate::reject_reparse(&item.disk_directory)?;
     let states = state_root(&root)?;
     let active = states.join(format!("{id}.json"));
-    let previous = if active.exists() {
-        previous_retired(&active, &states, &item)?
-    } else {
-        Value::Null
-    };
     // Pin only the experimentally verified closure; no stable-release claim.
     crate::graphics::verify_start_runtime(runtime)?;
     let nonce = SystemTime::now()
@@ -1273,6 +1431,16 @@ fn start_with_registration(
     let dir = states.join(format!("{id}-{nonce}"));
     fs::create_dir(&dir).map_err(|e| e.to_string())?;
     fs::create_dir(dir.join("guest")).map_err(|e| e.to_string())?;
+    // Observe the previous VM through the owned distro even on cold launch.
+    // No device or active pointer changes before verified retirement.
+    let mut boot = wsl(&item.registration)?;
+    boot.arg("/usr/bin/true");
+    captured(boot, &dir, "guest-boot", None, 30)?;
+    let previous = if active.exists() {
+        previous_retired(&active, &states, &item, !check_only)?
+    } else {
+        Value::Null
+    };
     let catalogued_product = product_root
         .as_ref()
         .is_some_and(|root| runtime == root.join("zero-copy"));
@@ -1327,6 +1495,10 @@ fn start_with_registration(
             "desktop-control.py",
             include_bytes!("../guest/desktop-control.py").as_slice(),
         ),
+        (
+            "sectionfs-session.py",
+            include_bytes!("../guest/sectionfs-session.py").as_slice(),
+        ),
         ("drm-access.py", crate::graphics::DRM_ACCESS_GUEST),
         (
             "module-reuse.py",
@@ -1356,6 +1528,7 @@ fn start_with_registration(
         expected_registration,
         &compatibility,
         multi_owner,
+        session_owner,
         module_manifest_sha256,
         product_root.as_deref(),
     );
@@ -1379,12 +1552,14 @@ fn start_inner(
     expected_registration: Option<&str>,
     compatibility: &Value,
     multi_owner: bool,
+    session_owner: bool,
     module_manifest_sha256: Option<&str>,
     product_root: Option<&Path>,
 ) -> Result<Value, String> {
     // Neither recovery route supplies normal retirement evidence for module reuse.
     // The fresh path rejects loaded modules, retained descriptors and seat owners.
-    let fresh_recovery = previous["recovered_after_windows_restart"] == true
+    let fresh_recovery = previous["recovered_unbound_sectionfs"] == true
+        || previous["recovered_after_windows_restart"] == true
         || previous["recovered_after_vm_and_host_exit"] == true;
     let device_previous = if fresh_recovery {
         Value::Null
@@ -1392,9 +1567,6 @@ fn start_inner(
         previous.clone()
     };
     let reg = &item.registration;
-    let mut boot = wsl(reg)?;
-    boot.arg("/usr/bin/true");
-    captured(boot, dir, "guest-boot", None, 30)?;
     let mut inspect_args = vec!["-Registration", reg.as_str()];
     if multi_owner {
         inspect_args.push("-AllowConcurrent");
@@ -1495,7 +1667,7 @@ fn start_inner(
     let mut observed_guest_capabilities: Option<Value> = None;
     let mut linear_guest_verified = false;
     let mut linear_only_guest = false;
-    if multi_owner {
+    if multi_owner || session_owner {
         let capabilities = if use_v2 {
             protocol_call_v2(reg, dir, &pinned_instance, "capabilities", json!({}))?
         } else {
@@ -1554,7 +1726,7 @@ fn start_inner(
         );
         crate::guest_protocol::negotiate(
             &capabilities, &["graphics.distro-device-view-v1".to_owned(), "graphics.distro-input-view-v1".to_owned()], 0,
-        ).map_err(|e| format!("PCI Owner ABI 2 requires distro-local Guest graphics and input isolation: {e}; rebuild the rootfs or use a qualified test overlay"))?;
+        ).map_err(|e| format!("The graphics Owner requires distro-local Guest graphics and input isolation: {e}; rebuild the rootfs or use a qualified test overlay"))?;
         // The bootstrap mutex is already held: validate every live peer and its
         // Guest capabilities before admitting another device.
         write_new(
@@ -1882,9 +2054,11 @@ fn start_inner(
         #[cfg(not(feature = "simulate-opaque-unavailable"))]
         let opaque = actual_opaque;
         if let Some(product_root) = product_root {
-            if !multi_owner || compatibility["source"] != "release-declaration" {
+            if !(multi_owner || (session_owner && use_v2))
+                || compatibility["source"] != "release-declaration"
+            {
                 return Err(
-                    "Product graphics bundles require a protocol-aware Guest and Owner ABI 2"
+                    "Product graphics bundles require a protocol-aware Guest and matching Owner ABI"
                         .into(),
                 );
             }
@@ -1985,19 +2159,14 @@ fn start_inner(
                 return Err("Guest sharing path differs from the selected graphics route".into());
             }
             let selected_directory = product_root.join(mode);
-            crate::runtime_bundle::verify_packaged_directory(
+            let (_, manifest) = crate::runtime_bundle::verify_packaged_directory(
                 &selected_directory,
                 mode,
                 major,
                 minor,
                 &guest_caps,
             )?;
-            let identity = crate::runtime_bundle::verify_packaged_identity(&selected_directory)?
-                .ok_or("Missing Native runtime declaration")?;
-            if !identity["native_capabilities"]
-                .as_array()
-                .is_some_and(|caps| caps.contains(&json!("session-profile-cwd-v1")))
-            {
+            if !manifest.supports("session-profile-cwd-v1") {
                 return Err(
                     "Selected Native Host does not support a separate session directory".into(),
                 );
@@ -2006,9 +2175,7 @@ fn start_inner(
                 && guest_caps
                     .iter()
                     .any(|c| c == "graphics.hardware-cursor-v1")
-                && identity["native_capabilities"]
-                    .as_array()
-                    .is_some_and(|caps| caps.contains(&json!("hardware-cursor-v1")))
+                && manifest.supports("hardware-cursor-v1")
             {
                 if guest_caps.iter().any(|c| c == "graphics.pointer-lock-v1") {
                     profile["pointer_lock"] = json!(true);
@@ -2016,6 +2183,26 @@ fn start_inner(
                 if std::env::var_os("WSX_SOFTWARE_CURSOR").is_none() {
                     profile["hardware_cursor"] = json!(true);
                 }
+            }
+            let sectionfs = manifest.supports("sectionfs-v1");
+            let group_sectionfs = preflight["modules"]["transport"] == "sectionfs-v1";
+            if sectionfs != group_sectionfs || (mode == "zero-copy" && !sectionfs) {
+                return Err(
+                    "The selected runtime and admitted kernel group need matching transports"
+                        .into(),
+                );
+            }
+            if sectionfs {
+                if !use_v2 || mode != "zero-copy" {
+                    return Err("SectionFS requires a pinned Guest v2 adapter and Zero-Copy".into());
+                }
+                let script = guest_path(reg, &dir.join("sectionfs-session.py"), dir)?;
+                let tools = guest_path(reg, &selected_directory, dir)?;
+                profile["sectionfs"] = json!({
+                    "script":script, "tools":tools,
+                    "module_sha256":module_manifest_sha256.ok_or("Missing module pin")?,
+                    "opaque":matches!(selected_path, OwnerRenderingPath::StockOpaque(_))
+                });
             }
             native_executable = selected_directory.join("wsx-native-host.exe");
             write_new(
@@ -2025,15 +2212,8 @@ fn start_inner(
                 }))
                 .map_err(|e| e.to_string())?,
             )?;
-            if use_v2 {
-                if !identity["native_capabilities"]
-                    .as_array()
-                    .is_some_and(|caps| caps.contains(&json!("guest-bootstrap-v2")))
-                {
-                    return Err(
-                        "Selected Native Host cannot retire a Guest v2 pinned session".into(),
-                    );
-                }
+            if use_v2 && !manifest.supports("guest-bootstrap-v2") {
+                return Err("Selected Native Host cannot retire a Guest v2 pinned session".into());
             }
             write_new(&dir.join("automatic-path-selection.json"), &serde_json::to_vec_pretty(&json!({
                 "automatic_selection_performed":true,"selected":mode,"component_identity_verified":true,
@@ -2109,6 +2289,12 @@ fn start_inner(
     }
     if preflight["modules"]["reload_required"] == true && !allow_reload {
         return Err(format!("Retired Owner requires explicit --reload-retired-owner; no module or active pointer changed. Review {}",dir.join("restart-plan.json").display()));
+    }
+    // Prove WSL works under the launching account before replacing the
+    // active pointer, recycling an owner, or starting audio.
+    let sectionfs = profile["sectionfs"].is_object();
+    if sectionfs {
+        crate::platform::process::prepare_sectionfs(&system("wsl.exe")?, reg, dir)?;
     }
     // Establish WSL's system-distro exec path before creating an Owner with a
     // short retirement-helper handshake deadline. A cold system exec can stall
@@ -2206,13 +2392,14 @@ fn start_inner(
         field(&observed, "instance")?,
         sync_fd,
         modifier_abi,
+        sectionfs,
     )?;
     native["guest_protocol"] = profile["guest_protocol"].clone();
     if use_v2 {
         native["guest_protocol_major"] = json!(2);
     }
     let log = Path::new(field(&native, "log")?);
-    let deadline = Instant::now() + Duration::from_secs(45);
+    let deadline = Instant::now() + Duration::from_secs(if sectionfs { 120 } else { 45 });
     loop {
         let text = log_tail(log);
         if text.contains("WSX_NATIVE: entry failed") {
@@ -2228,7 +2415,10 @@ fn start_inner(
             }
             return Err(format!("Native Host failed; inspect {}", log.display()));
         }
-        if text.contains("WSX_PCI_RUNTIME: HDV Start HRESULT=0x00000000 phase=3") {
+        if sectionfs && dir.join("sectionfs.ready").is_file() {
+            break;
+        }
+        if !sectionfs && text.contains("WSX_PCI_RUNTIME: HDV Start HRESULT=0x00000000 phase=3") {
             break;
         }
         if Instant::now() >= deadline {
@@ -2415,6 +2605,13 @@ pub fn control(id: &str, stop: bool) -> Result<Value, String> {
             json!({"gpu_retirement_confirmed":false}),
         )?;
     }
+    // A live candidate may share the distro status only for the exact process
+    // and instance. Keep control and restart decisions independent of status.
+    let lifecycle = if !stop && lifecycle == "native_running_unverified" {
+        distro::candidate_live_status(&item.registration, &native).unwrap_or(lifecycle)
+    } else {
+        lifecycle
+    };
     Ok(
         json!({"state":read_json(&dir.join("state.json"))?,"observed_lifecycle":lifecycle,"native":observed,"stop_requested":stop && !retired,"native_retirement_confirmed":retired,"restart_requires_retirement":!retired,"diagnostics":dir}),
     )
@@ -2423,6 +2620,56 @@ pub fn control(id: &str, stop: bool) -> Result<Value, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn early_failure_is_bound_to_the_session_and_precedes_mapping() {
+        let log = "WSX_NATIVE: SectionFS protocol-v2 session={abc} opaque=true\nWSX_NATIVE: entry failed SectionFS status=2\nSectionFS relay stopped at line 32\nRuntimeError: Guest DRM registration failed\nRuntimeError: Unconfirmed SectionFS drain";
+        assert!(early_mapping_failure(log, "{ABC}"));
+        assert!(!early_mapping_failure(log, "{def}"));
+        assert!(!early_mapping_failure(
+            &log.replace("status=2", "status=21"),
+            "{abc}"
+        ));
+        assert!(!early_mapping_failure(
+            &format!("TOKEN elevated=0\n{log}"),
+            "{abc}"
+        ));
+        assert!(!early_mapping_failure(
+            "WSX_NATIVE: entry failed SectionFS status=2",
+            "{abc}"
+        ));
+    }
+    #[test]
+    fn pre_association_failure_excludes_active_desktop_loss() {
+        let log = "WSX_NATIVE: SectionFS protocol-v2 session={abc} opaque=true\nWSX_NATIVE: entry failed SectionFS status=17\nWSX_INPUT: Input owner exited before association\nNATIVE_INPUT packets=0 dropped=0 held_keys=0 held_buttons=0";
+        assert!(early_mapping_failure(log, "{abc}"));
+        assert!(!early_mapping_failure(log, "{def}"));
+        for marker in [
+            "display: presented",
+            "WSX_BLOB_CREATE",
+            "WSX_RENDERER:",
+            "Transport exited before desktop shutdown",
+        ] {
+            assert!(!early_mapping_failure(&format!("{log}\n{marker}"), "{abc}"));
+        }
+    }
+    #[test]
+    fn relay_eof_requires_failed_drain_evidence_and_never_proves_retirement() {
+        let eof = "WSX_NATIVE: entry failed SectionFS status=19";
+        let drain = "RuntimeError: Unconfirmed SectionFS drain";
+        let relay = "SectionFS relay stopped at line 114";
+        let log = format!("{relay}\n{drain}\n{eof}");
+        assert!(failed_sectionfs_drain(&log));
+        assert!(!failed_sectionfs_drain(&format!("{drain}\n{eof}")));
+        assert!(!failed_sectionfs_drain(&format!("{relay}\n{eof}")));
+        assert!(!failed_sectionfs_drain(&log.replace("114", "unknown")));
+        assert!(failed_sectionfs_drain(&format!(
+            "{drain}\nWSX_NATIVE: entry failed SectionFS status=21"
+        )));
+        assert_eq!(
+            super::super::observed_lifecycle(&log, "abc", false),
+            "native_exit_unverified"
+        );
+    }
     #[test]
     fn retained_modules_require_both_pins_retirement_and_complete_live_identity() {
         let mut previous = json!({"directory":"prior","native_retirement_confirmed":true});

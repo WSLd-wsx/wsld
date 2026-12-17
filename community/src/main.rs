@@ -27,11 +27,6 @@ fn main() -> ExitCode {
                     );
                 }
             }
-            GUI_EXECUTABLE if args.is_empty() => {
-                if let Some(code) = elevation::relaunch_if_needed(&path)? {
-                    std::process::exit(code);
-                }
-            }
             _ => {}
         }
         match name.as_str() {
@@ -69,9 +64,33 @@ fn cli_requires_administrator(args: &[String]) -> bool {
     if wsx_host::is_list_command(args) {
         return false;
     }
+    if matches!(args.first().map(String::as_str), Some("-d" | "--distribution" | "-t" | "--terminate" | "--install" | "--check-environment")) {
+        return wsx_host::requires_administrator(args).unwrap_or(true);
+    }
     match args {
         [] => false,
+        [flag, kind] if flag == "--internal-graphics-identity" && matches!(kind.as_str(), "display" | "vulkan") => false,
         [flag] if matches!(flag.as_str(), "--help" | "-h" | "help" | "--version") => false,
         _ => true,
+    }
+}
+
+#[cfg(all(windows, test))]
+#[test]
+fn install_inspection_uses_shared_cli_policy() {
+    for (args, required) in [
+        (vec!["-t"], false),
+        (vec!["--terminate"], false),
+        (vec!["--check-environment"], false),
+        (vec!["--internal-graphics-identity", "display"], false),
+        (vec!["--internal-graphics-identity", "vulkan"], false),
+        (vec!["--internal-graphics-identity", "unknown"], true),
+        (vec!["--install", "WSX-omarchy", "--check"], false),
+        (vec!["--install", "WSX-omarchy"], true),
+        (vec!["--install", "WSX-omarchy", "--no-launch"], true),
+        (vec!["--install", "--check"], true),
+    ] {
+        let args = args.into_iter().map(String::from).collect::<Vec<_>>();
+        assert_eq!(cli_requires_administrator(&args), required, "{args:?}");
     }
 }
