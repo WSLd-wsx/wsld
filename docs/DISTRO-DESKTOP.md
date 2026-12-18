@@ -311,3 +311,22 @@ Core exposes the service lifecycle through the CLI:
 The image must include APT and dpkg with configured signed repositories, in
 addition to the runtime prerequisites above. Import and upgrade keep
 service operations scoped to the current Windows user.
+
+
+### Virtual output refresh rate
+
+On Windows, WSX uses the current refresh rate of the monitor containing the
+desktop window when starting or fitting a desktop. It selects an advertised
+Guest refresh at the fitted resolution, up to the Windows rate (with a small
+rounding allowance). If the Guest only advertises 60 Hz, it continues to use
+that mode. Moving a running window to a different monitor takes effect at the
+next desktop fit.
+
+To keep an explicit preference across desktop restarts, set
+`WSX_DISPLAY_REFRESH_HZ` in your Windows user environment, for example
+`[Environment]::SetEnvironmentVariable('WSX_DISPLAY_REFRESH_HZ', '100', 'User')`.
+Use a new launch environment after changing the user variable. For the
+current PowerShell session, set `$env:WSX_DISPLAY_REFRESH_HZ = '100'`.
+Remove the user variable to restore automatic selection. The setting applies
+to desktops launched by that Windows user. It does not create new modes or
+change the physical monitor's configuration.

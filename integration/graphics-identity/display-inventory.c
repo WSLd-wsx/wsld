@@ -26,3 +26,17 @@ int wsx_display_inventory(void) {
  }
  puts("],\"vulkan_loaded\":false,\"gpu_submissions\":0}");free(p);free(m);return 0;
 }
+
+/* Return the current mode of the monitor containing the desktop window. */
+DWORD wsx_window_monitor_refresh_hz(HWND window)
+{
+    MONITORINFOEXW info = {0};
+    DEVMODEW mode = {0};
+    HMONITOR monitor = MonitorFromWindow(window, MONITOR_DEFAULTTONEAREST);
+    info.cbSize = sizeof(info);
+    mode.dmSize = sizeof(mode);
+    if (!monitor || !GetMonitorInfoW(monitor, (MONITORINFO *)&info) ||
+        !EnumDisplaySettingsW(info.szDevice, ENUM_CURRENT_SETTINGS, &mode))
+        return 0;
+    return mode.dmDisplayFrequency;
+}

@@ -64,7 +64,12 @@ const COMMON: &[(u32, u32)] = &[
     (640, 480),
 ];
 
-pub fn choose(g: &Geometry, modes: &[Mode]) -> Result<Fit, String> {
+#[cfg(test)]
+fn choose(g: &Geometry, modes: &[Mode]) -> Result<Fit, String> {
+    choose_refresh(g, modes, 60.0)
+}
+
+pub fn choose_refresh(g: &Geometry, modes: &[Mode], target_hz: f64) -> Result<Fit, String> {
     let width = i64::from(g.work.right) - i64::from(g.work.left) - i64::from(g.frame_width);
     let height = i64::from(g.work.bottom) - i64::from(g.work.top) - i64::from(g.frame_height);
     if !(48..=768).contains(&g.dpi) || width <= 0 || height <= 0 || width > 32767 || height > 32767
@@ -78,7 +83,7 @@ pub fn choose(g: &Geometry, modes: &[Mode]) -> Result<Fit, String> {
                 && i64::from(m.width) <= width
                 && i64::from(m.height) <= height
                 && m.refresh.is_finite()
-                && (55.0..=61.0).contains(&m.refresh)
+                && (55.0..=target_hz.max(60.0) + 0.5).contains(&m.refresh)
         })
         .max_by(|a, b| {
             (u64::from(a.width) * u64::from(a.height), a.width)
@@ -137,6 +142,21 @@ mod tests {
                 refresh: 60.0,
             })
             .collect()
+    }
+    #[test]
+    fn refresh_uses_advertised_mode_at_the_fitted_resolution() {
+        let geometry = geometry(2360, 1300, 96);
+        let mut modes = modes();
+        modes.push(Mode {
+            width: 2048,
+            height: 1152,
+            refresh: 99.97,
+        });
+        for (target, expected) in [(60.0, 60.0), (75.0, 60.0), (100.0, 99.97), (144.0, 99.97)] {
+            let fit = choose_refresh(&geometry, &modes, target).unwrap();
+            assert_eq!((fit.mode.width, fit.mode.height), (2048, 1152));
+            assert_eq!(fit.mode.refresh, expected);
+        }
     }
     #[test]
     fn largest_advertised_mode_fits_frame_and_taskbar_without_dpi_double_scaling() {

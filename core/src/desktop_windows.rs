@@ -2539,7 +2539,7 @@ fn start_inner(
             .any(|l| l.contains("WSX_PRESENT_FRAME:") && l.ends_with("result=0"))
         {
             let display = match initial_output {
-                Some((width, height)) => display::observe_initial_fit(reg, &native, width, height),
+                Some((width, height)) => display::observe_initial_fit(reg, &native, width, height, dir),
                 None => display::fit(reg, &native, dir),
             }.map_err(|e| format!("Desktop started, but display fitting failed: {e}. Host retained; use desktop fit to retry"))?;
             let result = json!({"display":display,"phase":"first_frame_observed","id":item.id,"registration":reg,"native":native,"diagnostics":dir,"sharing_path":owner_rendering_path.as_str(),"kernel_crc_verified":true,"input_apps_and_retirement_validated":false,"audio":audio_status,"browser_interop":browser});

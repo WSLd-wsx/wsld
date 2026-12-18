@@ -110,7 +110,9 @@ def execute_hyprland(request):
     deadline = time.monotonic() + 8
     while True:
         after = output(call)
-        if (after['width'], after['height']) == (mode['width'], mode['height']) and abs(after['scale']-scale) < 0.001:
+        if ((after['width'], after['height']) == (mode['width'], mode['height'])
+                and abs(after['refreshRate'] - mode['refresh']) <= 0.05
+                and abs(after['scale'] - scale) < 0.001):
             result.update(before=before, monitor=after, applied=True, control_reply=reply)
             return result
         if time.monotonic() >= deadline:
@@ -217,7 +219,8 @@ def execute_kwin(request):
     deadline = time.monotonic() + 8
     while True:
         _, after, _ = kwin_output(json.loads(call(['--json'])))
-        if (after['width'], after['height']) == (mode['width'], mode['height']) and abs(after['scale']-scale) < 0.001:
+        if ((after['width'], after['height']) == (mode['width'], mode['height'])
+                and abs(after['scale'] - scale) < 0.001):
             result.update(before=before, monitor=after, applied=True, control_reply=reply)
             return result
         if time.monotonic() >= deadline:

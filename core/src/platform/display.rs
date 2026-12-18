@@ -91,6 +91,9 @@ extern "system" {
     fn WaitForSingleObject(handle: Handle, ms: u32) -> u32;
     fn CloseHandle(handle: Handle) -> i32;
 }
+extern "C" {
+    fn wsx_window_monitor_refresh_hz(window: Handle) -> u32;
+}
 struct Dpi(Handle);
 impl Dpi {
     fn enter() -> Result<Self, String> {
@@ -315,6 +318,13 @@ impl Window {
         }
         self.validate()
     }
+    pub fn refresh_hz(&self) -> Option<f64> {
+        let _dpi = Dpi::enter().ok()?;
+        self.validate().ok()?;
+        let hz = unsafe { wsx_window_monitor_refresh_hz(self.window) };
+        (24..=1000).contains(&hz).then_some(f64::from(hz))
+    }
+
     pub fn geometry(&self) -> Result<Geometry, String> {
         let _dpi = Dpi::enter()?;
         self.validate()?;

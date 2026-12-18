@@ -85,6 +85,15 @@ fn retry_initial_display_query<T>(
     }
 }
 
+fn target_refresh(window: &Window) -> f64 {
+    std::env::var("WSX_DISPLAY_REFRESH_HZ")
+        .ok()
+        .and_then(|value| value.trim().parse::<f64>().ok())
+        .filter(|value| (60.0..=1000.0).contains(value))
+        .or_else(|| window.refresh_hz())
+        .unwrap_or(60.0)
+}
+
 pub(super) fn fit(reg: &str, native: &Value, dir: &Path) -> Result<Value, String> {
     retry_stale_query(|| fit_once(reg, native, dir))
 }
@@ -94,6 +103,7 @@ pub(super) fn observe_initial_fit(
     native: &Value,
     width: u32,
     height: u32,
+    dir: &Path,
 ) -> Result<Value, String> {
     let pid = native["pid"]
         .as_u64()
@@ -107,6 +117,9 @@ pub(super) fn observe_initial_fit(
             "Initial Guest frame resized the Host window from {width}x{height} to {}x{}",
             geometry.client_width, geometry.client_height
         ));
+    }
+    if target_refresh(&window) > 60.5 {
+        return fit(reg, native, dir);
     }
     Ok(
         json!({"distro_name":reg,"display_fitted":true,"fitted_before_first_frame":true,"windows":geometry}),
@@ -134,7 +147,8 @@ fn fit_once(reg: &str, native: &Value, dir: &Path) -> Result<Value, String> {
     })?;
     let modes: Vec<Mode> = serde_json::from_value(observed["modes"].clone())
         .map_err(|e| format!("Invalid Guest display modes: {e}"))?;
-    let selected: Fit = crate::display::choose(&before, &modes)?;
+    let target_hz = target_refresh(&window);
+    let selected: Fit = crate::display::choose_refresh(&before, &modes, target_hz)?;
     let request = json!({"action":"apply","instance":instance,"signature":observed["signature"],"protocol_snapshot":observed["protocol_snapshot"],"fit":selected});
     let nonce = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -175,7 +189,7 @@ fn fit_once(reg: &str, native: &Value, dir: &Path) -> Result<Value, String> {
             dir.display()
         ));
     }
-    let result = json!({"distro_name":reg,"display_fitted":true,"selection":selected,"windows_before":before,"windows":final_window,"guest":final_guest,"apply":applied,"native":native,"diagnostics":dir,"user_config_directly_modified":false,"compositor_may_persist_settings":observed["compositor"] == "kwin" || observed["settings_may_persist"] == true});
+    let result = json!({"distro_name":reg,"display_fitted":true,"selection":selected,"target_refresh_hz":target_hz,"windows_before":before,"windows":final_window,"guest":final_guest,"apply":applied,"native":native,"diagnostics":dir,"user_config_directly_modified":false,"compositor_may_persist_settings":observed["compositor"] == "kwin" || observed["settings_may_persist"] == true});
     write_new(
         &dir.join(format!("display-result-{nonce}.json")),
         &serde_json::to_vec_pretty(&result).map_err(|e| e.to_string())?,
