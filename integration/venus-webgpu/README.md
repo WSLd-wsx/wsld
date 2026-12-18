@@ -63,11 +63,37 @@ restart the application to use the original allocation path. For diagnostics,
 when an enabled Vulkan device is destroyed.
 
 The experiment retains up to four existing mappings per single-queue device.
-It admits private 32-byte host-visible, coherent, cached allocations after a
-transfer-source buffer used for a copy has been destroyed and an observed
-renderer fence covers all submissions through the current queue serial.
+It admits private transfer-only buffers backed by plain allocations up to one
+4 KiB SectionFS page. The buffer must use the entire allocation at offset zero
+and must support its memory type without requiring a dedicated allocation.
+The memory must be host-visible, coherent and cached, and may also be
+device-local. Reuse matches the allocation size and memory type. The
+transfer-source buffer must have been destroyed after a copy, and an observed
+renderer fence must cover all submissions through the current queue serial.
 An allocation miss follows the normal Venus path. Device destruction releases
 the retained allocations and mappings.
+
+## Experimental DMA-BUF import retention
+
+Set `WSX_VENUS_DMA_BUF_REUSE=1` before launching an application to enable
+retention of imported GEM handles. The default is off. The virtgpu renderer
+keeps up to four idle, non-mappable imported image blobs of at most 16 MiB
+each. PRIME still resolves the incoming fd and the renderer validates the
+resource and mapping properties on every import. The Vulkan image, its
+memory import and its external synchronization follow their usual lifetime.
+Device shutdown and renderer shutdown close retained handles.
+
+Set `WSX_VENUS_DMA_BUF_REUSE_STATS=1` to report idle-cache hits and
+retentions when the cache is drained.
+
+## Experimental SectionFS submit acknowledgement
+
+Set `WSX_VENUS_MERGE_SUBMIT_ACK=1` before launching the application. The
+combined packet is used only when the SectionFS Host also advertises the
+extension in the Venus capset and the submission uses a native queue fence.
+The Host submits the real Vulkan fence before publishing the virtqueue
+sequence. Old Hosts and unsupported submission paths keep the original
+separate packets. The switch defaults to off.
 
 ## Graphics acceptance
 

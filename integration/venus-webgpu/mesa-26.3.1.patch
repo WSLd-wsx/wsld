@@ -581,14 +581,15 @@ diff --git a/src/vulkan/wsi/wsi_common_wayland.c b/src/vulkan/wsi/wsi_common_way
 diff --git a/src/virtio/vulkan/vn_buffer.c b/src/virtio/vulkan/vn_buffer.c
 --- a/src/virtio/vulkan/vn_buffer.c
 +++ b/src/virtio/vulkan/vn_buffer.c
-@@ -403,6 +403,16 @@
+@@ -403,6 +403,17 @@
     if (result != VK_SUCCESS)
        return vn_error(dev->instance, result);
  
++   const VkBufferUsageFlags transfer_usage =
++      VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
 +   if (dev->wsx_upload.enabled && !pAllocator && !pCreateInfo->flags &&
-+       pCreateInfo->size == 32 &&
-+       pCreateInfo->usage == (VK_BUFFER_USAGE_TRANSFER_SRC_BIT |
-+                              VK_BUFFER_USAGE_TRANSFER_DST_BIT)) {
++       (pCreateInfo->usage & VK_BUFFER_USAGE_TRANSFER_SRC_BIT) &&
++       !(pCreateInfo->usage & ~transfer_usage)) {
 +      const VkBaseInStructure *next = pCreateInfo->pNext;
 +      buf->wsx_private_transfer =
 +         !next || (next == (const void *)external_info && !next->pNext &&
@@ -598,7 +599,7 @@ diff --git a/src/virtio/vulkan/vn_buffer.c b/src/virtio/vulkan/vn_buffer.c
     *pBuffer = vn_buffer_to_handle(buf);
  
     return VK_SUCCESS;
-@@ -422,6 +432,8 @@
+@@ -422,6 +433,8 @@
        return;
  
     vn_async_vkDestroyBuffer(dev->primary_ring, device, buffer, NULL);
@@ -607,7 +608,7 @@ diff --git a/src/virtio/vulkan/vn_buffer.c b/src/virtio/vulkan/vn_buffer.c
  
     vn_object_base_fini(&buf->base);
     vk_free(alloc, buf);
-@@ -467,6 +479,8 @@
+@@ -467,6 +480,8 @@
                                  pBindInfos);
  
     for (uint32_t i = 0; i < bindInfoCount; i++) {
@@ -666,11 +667,13 @@ diff --git a/src/virtio/vulkan/vn_device.c b/src/virtio/vulkan/vn_device.c
  
     return VK_SUCCESS;
  
-@@ -650,6 +651,7 @@
+@@ -650,6 +651,9 @@
  
     vn_device_queue_family_fini(dev);
  
 +   vn_wsx_upload_fini(dev);
++   if (dev->renderer->bo_ops.trim_dma_bufs)
++      dev->renderer->bo_ops.trim_dma_bufs(dev->renderer);
     vn_async_vkDestroyDevice(dev->primary_ring, device, NULL);
  
     /* We must emit vkDestroyDevice before releasing bound ring_idx. Otherwise,
@@ -698,7 +701,7 @@ diff --git a/src/virtio/vulkan/vn_device.h b/src/virtio/vulkan/vn_device.h
 diff --git a/src/virtio/vulkan/vn_device_memory.c b/src/virtio/vulkan/vn_device_memory.c
 --- a/src/virtio/vulkan/vn_device_memory.c
 +++ b/src/virtio/vulkan/vn_device_memory.c
-@@ -365,6 +365,215 @@
+@@ -365,6 +365,226 @@
                                  (uintptr_t)mem, mem_type->heapIndex);
  }
  
@@ -784,7 +787,11 @@ diff --git a/src/virtio/vulkan/vn_device_memory.c b/src/virtio/vulkan/vn_device_
 +   VK_FROM_HANDLE(vn_buffer, buf, info->buffer);
 +   simple_mtx_lock(&dev->wsx_upload.mutex);
 +   if (mem->wsx_candidate) {
++      const VkMemoryRequirements *req = &buf->requirements.memory.memoryRequirements;
 +      if (mem->wsx_bound || !buf->wsx_private_transfer ||
++          buf->requirements.dedicated.requiresDedicatedAllocation ||
++          req->size != mem->base.vk.size ||
++          !(req->memoryTypeBits & (1u << mem->base.vk.memory_type_index)) ||
 +          info->memoryOffset || info->pNext) {
 +         mem->wsx_candidate = false;
 +      } else {
@@ -840,19 +847,25 @@ diff --git a/src/virtio/vulkan/vn_device_memory.c b/src/virtio/vulkan/vn_device_
 +                       const VkMemoryAllocateInfo *info,
 +                       const VkAllocationCallbacks *alloc)
 +{
++   /* SectionFS maps a minimum of one 4 KiB page. Four idle slots keep
++    * this experiment bounded while covering uploads within that granularity. */
++   const VkDeviceSize max_allocation_size = 4096;
 +   if (!dev->wsx_upload.enabled || alloc || info->pNext ||
-+       info->allocationSize != 32)
++       !info->allocationSize || info->allocationSize > max_allocation_size)
 +      return false;
 +
 +   const VkMemoryType *type = &dev->physical_device->memory_properties
 +                                  .memoryTypes[info->memoryTypeIndex];
-+   return type->propertyFlags == (VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
-+                                  VK_MEMORY_PROPERTY_HOST_COHERENT_BIT |
-+                                  VK_MEMORY_PROPERTY_HOST_CACHED_BIT);
++   const VkMemoryPropertyFlags upload_flags = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
++                                             VK_MEMORY_PROPERTY_HOST_COHERENT_BIT |
++                                             VK_MEMORY_PROPERTY_HOST_CACHED_BIT;
++   /* Device locality does not change the host mapping contract. */
++   return (type->propertyFlags & ~VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) == upload_flags;
 +}
 +
 +static struct vn_device_memory *
-+vn_wsx_upload_checkout(struct vn_device *dev, uint32_t type, uint64_t *start)
++vn_wsx_upload_checkout(struct vn_device *dev, const VkMemoryAllocateInfo *info,
++                       uint64_t *start)
 +{
 +   struct vn_device_memory *mem = NULL;
 +   simple_mtx_lock(&dev->wsx_upload.mutex);
@@ -860,7 +873,8 @@ diff --git a/src/virtio/vulkan/vn_device_memory.c b/src/virtio/vulkan/vn_device_
 +   if (!dev->wsx_upload.failed && !vk_device_is_lost_no_report(&dev->base.vk)) {
 +      for (unsigned i = 0; i < ARRAY_SIZE(dev->wsx_upload.idle); i++) {
 +         struct vn_device_memory *slot = dev->wsx_upload.idle[i];
-+         if (slot && slot->base.vk.memory_type_index == type) {
++         if (slot && slot->base.vk.memory_type_index == info->memoryTypeIndex &&
++             slot->base.vk.size == info->allocationSize) {
 +            dev->wsx_upload.idle[i] = NULL;
 +            dev->wsx_upload.hits++;
 +            mem = slot;
@@ -914,7 +928,7 @@ diff --git a/src/virtio/vulkan/vn_device_memory.c b/src/virtio/vulkan/vn_device_
  VKAPI_ATTR VkResult VKAPI_CALL
  vn_AllocateMemory(VkDevice device,
                    const VkMemoryAllocateInfo *pAllocateInfo,
-@@ -372,6 +581,17 @@
+@@ -372,6 +592,17 @@
                    VkDeviceMemory *pMemory)
  {
     struct vn_device *dev = vn_device_from_handle(device);
@@ -923,7 +937,7 @@ diff --git a/src/virtio/vulkan/vn_device_memory.c b/src/virtio/vulkan/vn_device_
 +   uint64_t start = 0;
 +   if (candidate) {
 +      struct vn_device_memory *slot =
-+         vn_wsx_upload_checkout(dev, pAllocateInfo->memoryTypeIndex, &start);
++         vn_wsx_upload_checkout(dev, pAllocateInfo, &start);
 +      if (slot) {
 +         *pMemory = vn_device_memory_to_handle(slot);
 +         return VK_SUCCESS;
@@ -932,7 +946,7 @@ diff --git a/src/virtio/vulkan/vn_device_memory.c b/src/virtio/vulkan/vn_device_
  
     struct vn_device_memory *mem = vk_device_memory_create(
        &dev->base.vk, pAllocateInfo, pAllocator, sizeof(*mem));
-@@ -404,6 +624,8 @@
+@@ -404,6 +635,8 @@
        return vn_error(dev->instance, result);
     }
  
@@ -941,7 +955,7 @@ diff --git a/src/virtio/vulkan/vn_device_memory.c b/src/virtio/vulkan/vn_device_
     *pMemory = vn_device_memory_to_handle(mem);
  
     return VK_SUCCESS;
-@@ -421,14 +643,10 @@
+@@ -421,14 +654,16 @@
  
     vn_device_memory_emit_report(dev, mem, /* is_alloc */ false, VK_SUCCESS);
  
@@ -956,6 +970,12 @@ diff --git a/src/virtio/vulkan/vn_device_memory.c b/src/virtio/vulkan/vn_device_
 +   if (dev->wsx_upload.enabled && vn_wsx_upload_retain(dev, mem, pAllocator))
 +      return;
 +
++   /* Keep only the kernel GEM handle. The Vulkan memory and the image's
++    * acquire/release synchronization still follow the original path. */
++   if (p_atomic_read(&mem->wsx_dma_buf_image) && dev->renderer->bo_ops.keep_dma_buf &&
++       !vk_device_is_lost_no_report(&dev->base.vk))
++      dev->renderer->bo_ops.keep_dma_buf(dev->renderer, mem->base_bo);
++
 +   vn_wsx_upload_destroy_memory(dev, mem, pAllocator);
  }
  
@@ -963,10 +983,11 @@ diff --git a/src/virtio/vulkan/vn_device_memory.c b/src/virtio/vulkan/vn_device_
 diff --git a/src/virtio/vulkan/vn_device_memory.h b/src/virtio/vulkan/vn_device_memory.h
 --- a/src/virtio/vulkan/vn_device_memory.h
 +++ b/src/virtio/vulkan/vn_device_memory.h
-@@ -49,6 +49,12 @@
+@@ -49,6 +49,13 @@
  
     VkDeviceSize map_end;
  
++   bool wsx_dma_buf_image;
 +   struct vn_buffer *wsx_buffer;
 +   uint64_t wsx_lease_start;
 +   bool wsx_candidate;
@@ -976,7 +997,7 @@ diff --git a/src/virtio/vulkan/vn_device_memory.h b/src/virtio/vulkan/vn_device_
     /* only valid when wsi platform is used */
     struct vn_image *dedicated_img;
  };
-@@ -68,4 +74,21 @@
+@@ -68,4 +75,21 @@
                                   int fd,
                                   uint32_t *out_mem_type_bits);
  
@@ -1001,7 +1022,15 @@ diff --git a/src/virtio/vulkan/vn_device_memory.h b/src/virtio/vulkan/vn_device_
 diff --git a/src/virtio/vulkan/vn_image.c b/src/virtio/vulkan/vn_image.c
 --- a/src/virtio/vulkan/vn_image.c
 +++ b/src/virtio/vulkan/vn_image.c
-@@ -847,6 +847,11 @@
+@@ -21,6 +21,7 @@
+ #include "vn_device.h"
+ #include "vn_device_memory.h"
+ #include "vn_physical_device.h"
++#include "vn_renderer.h"
+ #include "vn_wsi.h"
+ 
+ #define IMAGE_REQS_CACHE_MAX_ENTRIES 500
+@@ -847,6 +848,11 @@
  {
     struct vn_device *dev = vn_device_from_handle(device);
  
@@ -1013,10 +1042,50 @@ diff --git a/src/virtio/vulkan/vn_image.c b/src/virtio/vulkan/vn_image.c
     for (uint32_t i = 0; i < bindInfoCount; i++) {
        if (pBindInfos[i].memory == VK_NULL_HANDLE)
           return vn_image_bind_wsi_memory(dev, bindInfoCount, pBindInfos);
+@@ -856,6 +862,24 @@
+                                pBindInfos);
+ 
+    for (uint32_t i = 0; i < bindInfoCount; i++) {
++      if (dev->renderer->bo_ops.keep_dma_buf && !pBindInfos[i].pNext &&
++          !pBindInfos[i].memoryOffset) {
++         VK_FROM_HANDLE(vn_device_memory, mem, pBindInfos[i].memory);
++         VK_FROM_HANDLE(vn_image, img, pBindInfos[i].image);
++         const VkExternalMemoryHandleTypeFlags fd_types =
++            VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT |
++            VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT;
++         const VkImageCreateFlags forbidden =
++            VK_IMAGE_CREATE_DISJOINT_BIT | VK_IMAGE_CREATE_PROTECTED_BIT |
++            VK_IMAGE_CREATE_SPARSE_BINDING_BIT;
++         if (mem->base_bo && (mem->base.vk.import_handle_type & fd_types) &&
++             !mem->base.vk.export_handle_types && !mem->base.vk.alloc_flags &&
++             (img->base.vk.external_handle_types & fd_types) &&
++             !(img->base.vk.create_flags & forbidden) &&
++             img->base.vk.image_type == VK_IMAGE_TYPE_2D &&
++             img->base.vk.samples == VK_SAMPLE_COUNT_1_BIT)
++            p_atomic_set(&mem->wsx_dma_buf_image, true);
++      }
+       const VkBindMemoryStatus *bind_status =
+          vk_find_struct((void *)pBindInfos[i].pNext, BIND_MEMORY_STATUS);
+       if (bind_status)
 diff --git a/src/virtio/vulkan/vn_queue.c b/src/virtio/vulkan/vn_queue.c
 --- a/src/virtio/vulkan/vn_queue.c
 +++ b/src/virtio/vulkan/vn_queue.c
-@@ -1262,9 +1262,19 @@
+@@ -1233,6 +1233,14 @@
+       .ring_idx = queue->ring_idx,
+    };
+ 
++   if (dev->renderer->info.has_sectionfs_submit_ack && queue->ring_idx &&
++       queue->ring_seqno_valid) {
++      const VkResult result = vn_ring_submit_sectionfs_ack(
++         dev->primary_ring, &batch, queue->ring_seqno, &queue->roundtrip_seqno);
++      queue->roundtrip_seqno_valid = result == VK_SUCCESS;
++      return result;
++   }
++
+    uint32_t local_data[8];
+    struct vn_cs_encoder local_enc =
+       VN_CS_ENCODER_INITIALIZER_LOCAL(local_data, sizeof(local_data));
+@@ -1262,9 +1270,19 @@
     struct vn_device *dev = vn_device_from_vk(queue->base.vk.base.device);
     VkResult result;
  
@@ -1037,7 +1106,7 @@ diff --git a/src/virtio/vulkan/vn_queue.c b/src/virtio/vulkan/vn_queue.c
  
     result = vn_queue_submission_do_submit(submit);
     if (result != VK_SUCCESS)
-@@ -1273,6 +1283,8 @@
+@@ -1273,6 +1291,8 @@
     result = vn_queue_submission_signal_syncs(submit);
  
  out_cleanup:
@@ -1133,4 +1202,290 @@ diff --git a/src/virtio/vulkan/vn_sync.h b/src/virtio/vulkan/vn_sync.h
 +   uint64_t wsx_upload_serial;
  
     struct vn_sync_payload *payload;
+ 
+diff --git a/src/virtio/vulkan/vn_renderer.h b/src/virtio/vulkan/vn_renderer.h
+--- a/src/virtio/vulkan/vn_renderer.h
++++ b/src/virtio/vulkan/vn_renderer.h
+@@ -68,6 +68,7 @@
+    bool has_external_sync;
+    bool has_timeline_sync;
+    bool has_implicit_fencing;
++   bool has_sectionfs_submit_ack;
+    bool has_guest_vram;
+ 
+    uint32_t max_timeline_count;
+@@ -152,6 +153,9 @@
+                                    struct vn_renderer_bo **out_bo);
+ 
+    bool (*destroy)(struct vn_renderer *renderer, struct vn_renderer_bo *bo);
++
++   void (*keep_dma_buf)(struct vn_renderer *renderer, struct vn_renderer_bo *bo);
++   void (*trim_dma_bufs)(struct vn_renderer *renderer);
+ 
+    int (*export_dma_buf)(struct vn_renderer *renderer,
+                          struct vn_renderer_bo *bo);
+diff --git a/src/virtio/vulkan/vn_renderer_virtgpu.c b/src/virtio/vulkan/vn_renderer_virtgpu.c
+--- a/src/virtio/vulkan/vn_renderer_virtgpu.c
++++ b/src/virtio/vulkan/vn_renderer_virtgpu.c
+@@ -5,6 +5,7 @@
+ 
+ #include <errno.h>
+ #include <fcntl.h>
++#include <stdio.h>
+ #include <sys/mman.h>
+ #include <sys/stat.h>
+ #include <unistd.h>
+@@ -51,6 +52,9 @@
+    struct vn_renderer_bo base;
+    uint32_t gem_handle;
+    uint32_t blob_flags;
++   bool cacheable_dma_buf;
++   bool dma_buf_idle;
++   uint32_t imported_blob_size;
+ };
+ 
+ struct virtgpu {
+@@ -90,6 +94,12 @@
+    struct util_sparse_array bo_array;
+ 
+    mtx_t dma_buf_import_mutex;
++   struct virtgpu_bo *idle_dma_bufs[4];
++   unsigned idle_dma_buf_count;
++   unsigned dma_buf_cache_hits;
++   unsigned dma_buf_cache_retained;
++   bool dma_buf_cache_enabled;
++   bool dma_buf_cache_stats;
+ 
+    struct vn_renderer_shmem_cache shmem_cache;
+ 
+@@ -486,6 +496,55 @@
+              : -1;
+ }
+ 
++/* The caller holds dma_buf_import_mutex. Clear the name before GEM_CLOSE
++ * so later imports cannot reuse the sparse-array entry with stale metadata. */
++static void
++virtgpu_close_bo_locked(struct virtgpu *gpu, struct virtgpu_bo *bo)
++{
++   assert(!vn_refcount_is_valid(&bo->base.refcount));
++   assert(bo->gem_handle);
++   if (bo->base.mmap_ptr)
++      munmap(bo->base.mmap_ptr, bo->base.mmap_size);
++
++   const uint32_t gem_handle = bo->gem_handle;
++   bo->gem_handle = 0;
++   bo->dma_buf_idle = false;
++   virtgpu_ioctl_gem_close(gpu, gem_handle);
++}
++
++static void
++virtgpu_keep_dma_buf(struct vn_renderer *renderer, struct vn_renderer_bo *_bo)
++{
++   struct virtgpu *gpu = (struct virtgpu *)renderer;
++   struct virtgpu_bo *bo = (struct virtgpu_bo *)_bo;
++
++   mtx_lock(&gpu->dma_buf_import_mutex);
++   /* Four non-mappable imported blobs of at most 16 MiB each. */
++   if (bo->imported_blob_size && bo->imported_blob_size <= (16u << 20) &&
++       !(bo->blob_flags & VIRTGPU_BLOB_FLAG_USE_MAPPABLE))
++      bo->cacheable_dma_buf = true;
++   mtx_unlock(&gpu->dma_buf_import_mutex);
++}
++
++static void
++virtgpu_trim_dma_bufs(struct vn_renderer *renderer)
++{
++   struct virtgpu *gpu = (struct virtgpu *)renderer;
++
++   mtx_lock(&gpu->dma_buf_import_mutex);
++   for (unsigned i = 0; i < gpu->idle_dma_buf_count; i++)
++      virtgpu_close_bo_locked(gpu, gpu->idle_dma_bufs[i]);
++   gpu->idle_dma_buf_count = 0;
++   if (gpu->dma_buf_cache_stats &&
++       (gpu->dma_buf_cache_hits || gpu->dma_buf_cache_retained)) {
++      fprintf(stderr, "WSX Venus DMA-BUF cache hits=%u retained=%u\n",
++              gpu->dma_buf_cache_hits, gpu->dma_buf_cache_retained);
++      gpu->dma_buf_cache_hits = 0;
++      gpu->dma_buf_cache_retained = 0;
++   }
++   mtx_unlock(&gpu->dma_buf_import_mutex);
++}
++
+ static bool
+ virtgpu_bo_destroy(struct vn_renderer *renderer, struct vn_renderer_bo *_bo)
+ {
+@@ -499,22 +558,28 @@
+     * another thread has imported and unref to destroy the bo first before the
+     * bo_destroy wakes up on this thread.
+     */
+-   if (vn_refcount_is_valid(&bo->base.refcount) || !bo->gem_handle) {
++   if (vn_refcount_is_valid(&bo->base.refcount) || !bo->gem_handle ||
++       bo->dma_buf_idle) {
+       mtx_unlock(&gpu->dma_buf_import_mutex);
+       return false;
+    }
+ 
+-   if (bo->base.mmap_ptr)
+-      munmap(bo->base.mmap_ptr, bo->base.mmap_size);
+-
+-   /* Set gem_handle to 0 to indicate that the bo is invalid. Must be set
+-    * before closing gem handle. Otherwise the same gem handle can be reused
+-    * by another newly created bo and unexpectedly gotten zero'ed out the
+-    * tracked gem handle.
+-    */
+-   const uint32_t gem_handle = bo->gem_handle;
+-   bo->gem_handle = 0;
+-   virtgpu_ioctl_gem_close(gpu, gem_handle);
++   if (bo->cacheable_dma_buf && !bo->base.mmap_ptr) {
++      if (gpu->idle_dma_buf_count == ARRAY_SIZE(gpu->idle_dma_bufs)) {
++         virtgpu_close_bo_locked(gpu, gpu->idle_dma_bufs[0]);
++         gpu->idle_dma_buf_count--;
++         memmove(gpu->idle_dma_bufs, gpu->idle_dma_bufs + 1,
++                 gpu->idle_dma_buf_count * sizeof(gpu->idle_dma_bufs[0]));
++      }
++      bo->dma_buf_idle = true;
++      bo->cacheable_dma_buf = false;
++      gpu->idle_dma_bufs[gpu->idle_dma_buf_count++] = bo;
++      gpu->dma_buf_cache_retained++;
++      mtx_unlock(&gpu->dma_buf_import_mutex);
++      return false;
++   }
++
++   virtgpu_close_bo_locked(gpu, bo);
+ 
+    mtx_unlock(&gpu->dma_buf_import_mutex);
+ 
+@@ -603,7 +668,7 @@
+    /* we check bo->gem_handle instead of bo->refcount because bo->refcount
+     * might only be memset to 0 and is not considered initialized in theory
+     */
+-   if (bo->gem_handle == gem_handle) {
++   if (bo->gem_handle == gem_handle && !bo->dma_buf_idle) {
+       if (bo->base.mmap_size < mmap_size) {
+          vn_log(
+             gpu->instance,
+@@ -623,6 +688,18 @@
+        */
+       vn_refcount_fetch_add_relaxed(&bo->base.refcount, 1);
+    } else {
++      if (bo->dma_buf_idle) {
++         /* PRIME returned this live GEM handle and the ioctl above validated
++          * the resource again. Reinitialize mapping permissions for this import. */
++         unsigned i = 0;
++         while (i < gpu->idle_dma_buf_count && gpu->idle_dma_bufs[i] != bo)
++            i++;
++         assert(i < gpu->idle_dma_buf_count);
++         gpu->idle_dma_buf_count--;
++         memmove(gpu->idle_dma_bufs + i, gpu->idle_dma_bufs + i + 1,
++                 (gpu->idle_dma_buf_count - i) * sizeof(gpu->idle_dma_bufs[0]));
++         gpu->dma_buf_cache_hits++;
++      }
+       *bo = (struct virtgpu_bo){
+          .base = {
+             .refcount = VN_REFCOUNT_INIT(1),
+@@ -631,6 +708,7 @@
+          },
+          .gem_handle = gem_handle,
+          .blob_flags = blob_flags,
++         .imported_blob_size = info.blob_mem ? info.size : 0,
+       };
+    }
+ 
+@@ -930,6 +1008,9 @@
+                 const VkAllocationCallbacks *alloc)
+ {
+    struct virtgpu *gpu = (struct virtgpu *)renderer;
++
++   if (gpu->dma_buf_cache_enabled)
++      virtgpu_trim_dma_bufs(renderer);
+ 
+    vn_renderer_shmem_cache_fini(&gpu->shmem_cache);
+ 
+@@ -1014,9 +1095,19 @@
+    gpu->capset.id = VIRTGPU_DRM_CAPSET_VENUS;
+    gpu->capset.version = 0;
+ 
++   struct {
++      struct virgl_renderer_capset_venus standard;
++      char sectionfs_submit_ack[8];
++   } caps = { 0 };
+    const int ret =
+       virtgpu_ioctl_get_caps(gpu, gpu->capset.id, gpu->capset.version,
+-                             &gpu->capset.data, sizeof(gpu->capset.data));
++                            &caps, sizeof(caps));
++   gpu->capset.data = caps.standard;
++
++   const char *merge_ack = getenv("WSX_VENUS_MERGE_SUBMIT_ACK");
++   gpu->base.info.has_sectionfs_submit_ack =
++      merge_ack && !strcmp(merge_ack, "1") &&
++      !memcmp(caps.sectionfs_submit_ack, "WSXQACK1", sizeof(caps.sectionfs_submit_ack));
+    if (ret) {
+       if (VN_DEBUG(INIT)) {
+          vn_log(gpu->instance, "failed to get venus v%d capset: %s",
+@@ -1257,6 +1348,14 @@
+       virtgpu_bo_create_from_device_memory;
+    gpu->base.bo_ops.create_from_dma_buf = virtgpu_bo_create_from_dma_buf;
+    gpu->base.bo_ops.destroy = virtgpu_bo_destroy;
++   const char *dma_buf_reuse = getenv("WSX_VENUS_DMA_BUF_REUSE");
++   gpu->dma_buf_cache_enabled = dma_buf_reuse && !strcmp(dma_buf_reuse, "1");
++   if (gpu->dma_buf_cache_enabled) {
++      const char *stats = getenv("WSX_VENUS_DMA_BUF_REUSE_STATS");
++      gpu->dma_buf_cache_stats = stats && !strcmp(stats, "1");
++      gpu->base.bo_ops.keep_dma_buf = virtgpu_keep_dma_buf;
++      gpu->base.bo_ops.trim_dma_bufs = virtgpu_trim_dma_bufs;
++   }
+    gpu->base.bo_ops.export_dma_buf = virtgpu_bo_export_dma_buf;
+    gpu->base.bo_ops.export_sync_file =
+       vn_renderer_bo_export_sync_file_internal;
+diff --git a/src/virtio/vulkan/vn_ring.c b/src/virtio/vulkan/vn_ring.c
+--- a/src/virtio/vulkan/vn_ring.c
++++ b/src/virtio/vulkan/vn_ring.c
+@@ -786,6 +786,30 @@
+    return result;
+ }
+ 
++VkResult
++vn_ring_submit_sectionfs_ack(struct vn_ring *ring,
++                             struct vn_renderer_submit_batch *batch,
++                             uint32_t ring_seqno,
++                             uint64_t *roundtrip_seqno)
++{
++   const char tag[] = "WSXQACK1";
++   uint32_t data[14];
++   struct vn_cs_encoder enc = VN_CS_ENCODER_INITIALIZER_LOCAL(data, sizeof(data));
++
++   mtx_lock(&ring->roundtrip_mutex);
++   const uint64_t seqno = ring->roundtrip_next++;
++   vn_cs_encoder_write(&enc, sizeof(tag) - 1, tag, sizeof(tag) - 1);
++   vn_encode_vkWaitRingSeqnoMESA(&enc, 0, ring->id, ring_seqno);
++   vn_encode_vkSubmitVirtqueueSeqnoMESA(&enc, 0, ring->id, seqno);
++   batch->cs_data = data;
++   batch->cs_size = vn_cs_encoder_get_len(&enc);
++   const VkResult result = vn_renderer_submit(ring->instance->renderer, batch);
++   mtx_unlock(&ring->roundtrip_mutex);
++
++   *roundtrip_seqno = seqno;
++   return result;
++}
++
+ void
+ vn_ring_wait_roundtrip(struct vn_ring *ring, uint64_t roundtrip_seqno)
+ {
+diff --git a/src/virtio/vulkan/vn_ring.h b/src/virtio/vulkan/vn_ring.h
+--- a/src/virtio/vulkan/vn_ring.h
++++ b/src/virtio/vulkan/vn_ring.h
+@@ -127,6 +127,14 @@
+ VkResult
+ vn_ring_submit_roundtrip(struct vn_ring *ring, uint64_t *roundtrip_seqno);
+ 
++struct vn_renderer_submit_batch;
++
++VkResult
++vn_ring_submit_sectionfs_ack(struct vn_ring *ring,
++                             struct vn_renderer_submit_batch *batch,
++                             uint32_t ring_seqno,
++                             uint64_t *roundtrip_seqno);
++
+ void
+ vn_ring_wait_roundtrip(struct vn_ring *ring, uint64_t roundtrip_seqno);
  
