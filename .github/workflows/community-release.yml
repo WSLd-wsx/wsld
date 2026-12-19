@@ -272,6 +272,13 @@ jobs:
             HostTag = $env:RUNTIME_TAG; KernelTag = $env:KERNEL_TAG
           }
           & ./wsld/scripts/build-community-package.ps1 @build
+      - name: Save verified Community packages
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: wsx-community-windows-x64-release
+          path: ${{ runner.temp }}/wsx-community-package/
+          if-no-files-found: error
+          retention-days: 7
       - name: Save Cargo registry cache
         if: ${{ steps.registry-cache.outputs.cache-hit != 'true' }}
         uses: actions/cache/save@0400d5f644dc74513175e3cd8d07132dd4860809 # v4.2.4

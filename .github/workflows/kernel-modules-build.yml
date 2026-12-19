@@ -56,6 +56,8 @@ jobs:
           path,target=sys.argv[1:]
           items=[item for item in json.load(open(path)) if item['tag']==target]
           if len(items)!=1: raise ValueError('Requested target is not in the kernel publication plan')
+          with open(path, 'w') as selected:
+              json.dump(items, selected)
           PYCODE
           fi
           python3 scripts/plan-kernel-release.py | tee -a "$GITHUB_STEP_SUMMARY"
@@ -88,8 +90,21 @@ jobs:
             echo '::endgroup::'
           done < "$RUNNER_TEMP/wsx-targets.tsv"
           [ "$failures" -eq 0 ] || { echo "$failures kernel target(s) failed" >&2; exit 1; }
-      - name: Publish verified rebuilt module packages
+      - name: Prepare verified kernel delivery
         if: ${{ success() }}
+        run: |
+          if [ -s "$RUNNER_TEMP/wsx-targets.tsv" ]; then
+            python3 scripts/merge-kernel-rebuild-assets.py "$RUNNER_TEMP/wsx-rebuilt-kernels" "$RUNNER_TEMP/wsx-complete.tsv" "$RUNNER_TEMP/wsx-kernel-delivery" "$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+          fi
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: wsx-sectionfs-kernel-delivery
+          path: ${{ runner.temp }}/wsx-kernel-delivery/
+          if-no-files-found: ignore
+          retention-days: 7
+      - name: Publish verified rebuilt module packages
+        env:
+          GH_TOKEN: ${{ secrets.WSXD_TOKEN || github.token }}
         run: |
           if [ -s "$RUNNER_TEMP/wsx-targets.tsv" ]; then
             bash scripts/publish-kernel-rebuild.sh "$RUNNER_TEMP/wsx-rebuilt-kernels" "$RUNNER_TEMP/wsx-complete.tsv"
