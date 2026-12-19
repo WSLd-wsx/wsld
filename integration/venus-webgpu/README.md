@@ -66,15 +66,16 @@ Vulkan WSI present workers and exports without a verified SectionFS identity
 use the synchronous path. Validate the compositor's acquire, presentation and
 release events alongside the visible browser regression output.
 
-## Experimental small upload reuse
+## Small upload reuse
 
-Set `WSX_VENUS_SMALL_UPLOAD_REUSE=1` in the process environment before the
-application loads this ICD. Unset the variable or set it to `0`, then fully
-restart the application to use the original allocation path. For diagnostics,
+WSX enables small upload reuse for Chrome and Chromium launches that use the
+adapted ICD. Set `WSX_VENUS_SMALL_UPLOAD_REUSE=0` before launch to opt out.
+Other applications can opt in by setting it to `1` before loading the ICD.
+Fully restart the application after changing the option. For diagnostics,
 `WSX_VENUS_SMALL_UPLOAD_REUSE_STATS=1` prints the hit and retention counts
 when an enabled Vulkan device is destroyed.
 
-The experiment retains up to four existing mappings per single-queue device.
+The cache retains up to four existing mappings per single-queue device.
 It admits private transfer-only buffers backed by plain allocations up to one
 4 KiB SectionFS page. The buffer must use the entire allocation at offset zero
 and must support its memory type without requiring a dedicated allocation.

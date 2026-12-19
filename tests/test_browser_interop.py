@@ -109,17 +109,22 @@ class BrowserInteropTests(unittest.TestCase):
                 INTEROP.configure_chromium_snap(runtime, home)
                 self.assertEqual(hook.read_bytes(), payload)
                 command = ['/bin/sh', '-c',
-                           '. "$1"; printf "%s\\n" "$CHROMIUM_FLAGS" "${VK_DRIVER_FILES:-}"',
+                           '. "$1"; printf "%s\\n" "$CHROMIUM_FLAGS" "${VK_DRIVER_FILES:-}" '
+                           '"${WSX_VENUS_SMALL_UPLOAD_REUSE:-}" "${WSX_VENUS_MERGE_SUBMIT_ACK:-}"',
                            'test', str(hook)]
                 env = {'CHROMIUM_FLAGS': '--gtk-version=3', 'WAYLAND_DISPLAY': 'wayland-0',
                        'SNAP_VERSION': '159.0', 'WSX_DESKTOP_INSTANCE': 'test-instance'}
                 result = check_output(command, env=env, text=True)
                 self.assertIn('--enable-features=ForceEnableWebGpuInterop', result)
                 self.assertIn(str(home / 'snap/chromium/common/wsx-venus/runtime/virtio_icd.json'), result)
+                self.assertEqual(result.splitlines()[-2:], ['1', '1'])
+                opted_out = check_output(command, env={**env, 'WSX_VENUS_SMALL_UPLOAD_REUSE': '0'},
+                                         text=True)
+                self.assertEqual(opted_out.splitlines()[-2:], ['0', '1'])
                 for overrides in ({'WSX_DESKTOP_INSTANCE': 'another'}, {'SNAP_VERSION': '157.0'},
                                   {'WAYLAND_DISPLAY': ''}):
                     self.assertEqual(check_output(command, env={**env, **overrides}, text=True),
-                                     '--gtk-version=3\n\n')
+                                     '--gtk-version=3\n\n\n\n')
                 hook.write_text('CHROMIUM_FLAGS=--incognito\n')
                 INTEROP.configure_chromium_snap(runtime, home)
                 self.assertEqual(hook.read_text(), 'CHROMIUM_FLAGS=--incognito\n')

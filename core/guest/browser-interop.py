@@ -32,7 +32,10 @@ VENUS_INTEROP = {
     'WSX_VENUS_PROBE_CANVAS_ALIAS': '1',
     'WSX_VENUS_PROBE_ZINK_CANVAS': '1',
 }
-SUBMIT_ACK = 'WSX_VENUS_MERGE_SUBMIT_ACK'
+CHROMIUM_VENUS_DEFAULTS = {
+    'WSX_VENUS_MERGE_SUBMIT_ACK': '1',
+    'WSX_VENUS_SMALL_UPLOAD_REUSE': '1',
+}
 CHROMIUM_INIT_MARKER = '# Managed by WSX Chromium Snap interop\n'
 COMPONENTS = ('libvulkan_virtio.so', 'virtio_icd.json')
 MARKER = 'X-WSX-Browser-Interop=true'
@@ -451,7 +454,8 @@ def configure_chromium_snap(directory, home):
     instance = (directory / 'instance').read_text().strip()
     driver = snap_driver(directory, 'chromium', home) / 'virtio_icd.json'
     exports = ''.join(f'            export {key}={value}\n' for key, value in VENUS_INTEROP.items())
-    exports += f'            export {SUBMIT_ACK}="${{{SUBMIT_ACK}-1}}"\n'
+    exports += ''.join(f'            export {key}="${{{key}-{value}}}"\n'
+                       for key, value in CHROMIUM_VENUS_DEFAULTS.items())
     # Both the menu and the store use the Snap's own launcher and init hook.
     payload = CHROMIUM_INIT_MARKER + f'''if [ "${{WSX_DESKTOP_INSTANCE:-}}" = {shlex.quote(instance)} ] &&
     [ -n "${{WAYLAND_DISPLAY:-}}" ] &&
@@ -589,7 +593,8 @@ def adapted_launch(kind, browser, base, arguments=()):
     if adapted and version and int(version[1]) >= CHROMIUM_INTEROP_MAJOR:
         driver = snap_driver(directory, kind, Path.home()) if chromium_snap else directory
         env = {**base, **VENUS_INTEROP, 'VK_DRIVER_FILES': str(driver / 'virtio_icd.json')}
-        env.setdefault(SUBMIT_ACK, '1')
+        for key, value in CHROMIUM_VENUS_DEFAULTS.items():
+            env.setdefault(key, value)
         # The installed wrapper already supplies its own non-feature flags.
         flags_to_pass = adapted if omarchy_wrapper else adapted[-1:]
         if ozone is None:
