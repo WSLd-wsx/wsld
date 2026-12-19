@@ -41,7 +41,8 @@ def export(workspace, output):
     inputs = result.get('build_inputs')
     symvers_evidence = result.get('kernel_symvers_evidence')
     input_generation = sha(json.dumps({'schema_version': 1, 'inputs': inputs}, sort_keys=True, separators=(',', ':')).encode()) if isinstance(inputs, dict) else None
-    if (result.get('schema_version') != 1 or set(result.get('modules', {})) != finalizer.MODULES
+    finalizer.module_names(result.get('modules', {}))
+    if (result.get('schema_version') != 1
             or input_generation != result.get('build_generation')
             or result.get('kernel_config_sha256') != sha(payloads['kernel-evidence/config'])
             or result.get('kernel_symvers_sha256') != sha(payloads['kernel-evidence/Module.symvers'])

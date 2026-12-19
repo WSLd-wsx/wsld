@@ -89,11 +89,15 @@ def assemble(package, runtime, kernel, source, output, service_image_directory=N
         if venus_prefix + 'build-manifest.json' in product_set:
             material_names.extend(name for name in product_names if name.startswith(venus_prefix)
                                   and name != venus_prefix + 'libvulkan_virtio.so')
-            venus_recipe = ['integration/venus-webgpu/' + name for name in
-                            ('README.md', 'build-arch.sh', 'build.py', 'mesa-26.3.1.patch')]
-            venus_recipe.append('core/guest/browser-interop.py')
             venus = json.loads(product.read(venus_prefix + 'build-manifest.json'))
-            if file_hash(source / 'integration/venus-webgpu/mesa-26.3.1.patch') != venus['patch_sha256']:
+            version = venus['mesa_version']
+            if not re.fullmatch(r'[0-9]+\.[0-9]+\.[0-9]+', version):
+                raise ValueError('Invalid packaged Mesa version')
+            patch = f'integration/venus-webgpu/mesa-{version}.patch'
+            venus_recipe = ['integration/venus-webgpu/' + name for name in
+                            ('README.md', 'build-arch.sh', 'build.py')]
+            venus_recipe.extend((patch, 'core/guest/browser-interop.py'))
+            if file_hash(source / patch) != venus['patch_sha256']:
                 raise ValueError('Packaged Venus patch identity differs from source')
         if 'kernel_source_downloads' in kernel_manifest:
             link_name = 'KERNEL-SOURCE-LINKS.md'

@@ -1,0 +1,156 @@
+--- a/gpu/virtgpu_drv.h
++++ b/gpu/virtgpu_drv.h
+@@ -172,6 +172,7 @@
+ 
+ struct virtio_gpu_fence {
+ 	struct dma_fence f;
++	u32 wsx_submit_ctx;
+ 	uint32_t ring_idx;
+ 	uint64_t fence_id;
+ 	bool emit_fence_info;
+@@ -321,7 +322,7 @@
+ };
+ 
+ /* virtgpu_ioctl.c */
+-#define DRM_VIRTIO_NUM_IOCTLS 15
++#define DRM_VIRTIO_NUM_IOCTLS 16
+ extern struct drm_ioctl_desc virtio_gpu_ioctls[DRM_VIRTIO_NUM_IOCTLS];
+ void virtio_gpu_create_context(struct drm_device *dev, struct drm_file *file);
+ 
+@@ -540,6 +541,10 @@
+ 				   struct sg_table *sgt,
+ 				   enum dma_data_direction dir);
+ 
++/* virtgpu_fence.c */
++int virtio_gpu_wsx_fence_key(struct virtio_gpu_device *vgdev,
++                            struct dma_fence *base, u32 *ctx, u32 *ring, u64 *id);
++
+ /* virtgpu_submit.c */
+ int virtio_gpu_execbuffer_ioctl(struct drm_device *dev, void *data,
+ 				struct drm_file *file);
+--- a/gpu/virtgpu_fence.c
++++ b/gpu/virtgpu_fence.c
+@@ -91,6 +91,8 @@
+ 
+ 	spin_lock_irqsave(&drv->lock, irq_flags);
+ 	fence->fence_id = fence->f.seqno = ++drv->current_fence_id;
++	if (le32_to_cpu(cmd_hdr->type) == VIRTIO_GPU_CMD_SUBMIT_3D)
++		fence->wsx_submit_ctx = le32_to_cpu(cmd_hdr->ctx_id);
+ 	dma_fence_get(&fence->f);
+ 	list_add_tail(&fence->node, &drv->fences);
+ 	spin_unlock_irqrestore(&drv->lock, irq_flags);
+@@ -106,6 +108,38 @@
+ 			cpu_to_le32(VIRTIO_GPU_FLAG_INFO_RING_IDX);
+ 		cmd_hdr->ring_idx = (u8)fence->ring_idx;
+ 	}
++}
++
++/* Only a live, explicitly ring-scoped submit on this virtio device can
++ * participate. The caller holds a ref on base for this entire lookup.
++ */
++int virtio_gpu_wsx_fence_key(struct virtio_gpu_device *vgdev,
++                            struct dma_fence *base, u32 *ctx, u32 *ring, u64 *id)
++{
++	struct virtio_gpu_fence *fence;
++	unsigned long flags;
++	int ret = -EOPNOTSUPP;
++
++	if (base->ops != &virtio_gpu_fence_ops)
++		return ret;
++	fence = to_virtio_gpu_fence(base);
++	if (fence->drv != &vgdev->fence_drv)
++		return ret;
++
++	spin_lock_irqsave(&vgdev->fence_drv.lock, flags);
++	if (fence->emit_fence_info && fence->wsx_submit_ctx &&
++	    fence->ring_idx && fence->ring_idx < 64 && fence->fence_id) {
++		if (dma_fence_is_signaled_locked(base)) {
++			ret = -EALREADY;
++		} else {
++			*ctx = fence->wsx_submit_ctx;
++			*ring = fence->ring_idx;
++			*id = fence->fence_id;
++			ret = 0;
++		}
++	}
++	spin_unlock_irqrestore(&vgdev->fence_drv.lock, flags);
++	return ret;
+ }
+ 
+ void virtio_gpu_fence_event_process(struct virtio_gpu_device *vgdev,
+--- a/gpu/virtgpu_ioctl.c
++++ b/gpu/virtgpu_ioctl.c
+@@ -26,6 +26,7 @@
+  */
+ 
+ #include <linux/delay.h>
++#include <linux/dma-fence-unwrap.h>
+ #include <linux/file.h>
+ #include <linux/sync_file.h>
+ #include <linux/uaccess.h>
+@@ -708,8 +709,65 @@
+ 	return ret;
+ }
+ 
++/* Read-only identity query for a sync_file already held by this process.
++ * A sync_file carrying multiple dependencies cannot be reduced to one key.
++ */
++struct drm_wsx_fence_key {
++	__s32 fd;
++	__u32 flags;
++	__u32 context;
++	__u32 ring;
++	__u64 fence_id;
++};
++
++#define DRM_VIRTGPU_WSX_FENCE_KEY 0x0f
++#define DRM_IOCTL_VIRTGPU_WSX_FENCE_KEY \
++	DRM_IOWR(DRM_COMMAND_BASE + DRM_VIRTGPU_WSX_FENCE_KEY, struct drm_wsx_fence_key)
++
++static int virtio_gpu_wsx_fence_key_ioctl(struct drm_device *dev, void *data,
++					 struct drm_file *file)
++{
++	struct virtio_gpu_device *vgdev = dev->dev_private;
++	struct drm_wsx_fence_key *args = data;
++	struct dma_fence *base, *leaf;
++	struct dma_fence_unwrap iter;
++	unsigned int count = 0;
++	int ret = -EOPNOTSUPP;
++
++	if (args->fd < 0 || args->flags)
++		return -EINVAL;
++	args->context = 0;
++	args->ring = 0;
++	args->fence_id = 0;
++	if (!virtio_has_feature(vgdev->vdev, WSX_OPAQUE_FEATURE))
++		return -EOPNOTSUPP;
++
++	base = sync_file_get_fence(args->fd);
++	if (!base)
++		return -EINVAL;
++	dma_fence_unwrap_for_each(leaf, &iter, base) {
++		if (++count == 1)
++			ret = virtio_gpu_wsx_fence_key(vgdev, leaf, &args->context,
++						       &args->ring, &args->fence_id);
++		else {
++			ret = -EOPNOTSUPP;
++			dma_fence_put(iter.chain);
++			break;
++		}
++	}
++	dma_fence_put(base);
++
++	if (ret) {
++		args->context = 0;
++		args->ring = 0;
++		args->fence_id = 0;
++	}
++	return ret;
++}
++
+ #include "kernel-ioctl.inc"
+ struct drm_ioctl_desc virtio_gpu_ioctls[DRM_VIRTIO_NUM_IOCTLS] = {
++	DRM_IOCTL_DEF_DRV(VIRTGPU_WSX_FENCE_KEY, virtio_gpu_wsx_fence_key_ioctl, DRM_RENDER_ALLOW),
+ 	DRM_IOCTL_DEF_DRV(VIRTGPU_WSX_OPAQUE, wsx_opaque_query_ioctl, DRM_RENDER_ALLOW),
+ 	DRM_IOCTL_DEF_DRV(VIRTGPU_WSX_OPAQUE_LOOKUP, wsx_opaque_lookup_ioctl, DRM_RENDER_ALLOW),
+ 	DRM_IOCTL_DEF_DRV(VIRTGPU_WSX_OPAQUE_FB, wsx_opaque_fb_ioctl, DRM_MASTER),

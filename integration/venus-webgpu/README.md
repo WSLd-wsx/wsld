@@ -21,11 +21,11 @@ different Ozone platform, or an explicit interop disable keeps the original
 launch behavior. Native Firefox uses Zink and Venus with its own WebGPU
 configuration.
 
-Omarchy's browser hotkey and Web App command use the standalone launcher.
-The stock prewarm service skips that launcher, so it does not start Chrome
-before the adapted environment is available. An already running browser must
-fully exit before it can load the new runtime. Chromium and Firefox Snaps
-load the staged ICD from their respective common data directories.
+On Omarchy with the 26.3.2 ICD, Chrome keeps the package's desktop entry and
+launcher. WSX configures the browser's native flags file and publishes the
+validated ICD and GPU defaults in the desktop user's systemd environment.
+Chrome must fully exit before it can load a newly selected driver. Chromium
+and Firefox Snaps use their respective common data directories.
 
 Firefox Snap uses the WSX path when its `gpu-2604` plug is connected to
 `mesa-2604` and that provider is version 26.2.4 or newer. Ubuntu 26.10
@@ -40,7 +40,7 @@ Ubuntu 26.04.1 with Mesa 26.0.8 still reports
 `VK_ERROR_MEMORY_MAP_FAILED` with the same WSX ICD. Validate the guest's
 Zink runtime with the browser checks below when qualifying another image.
 
-The [Mesa release archive](https://archive.mesa3d.org/mesa-26.3.1.tar.xz)
+The [Mesa release archive](https://archive.mesa3d.org/mesa-26.3.2.tar.xz)
 and [Venus protocol sources](https://gitlab.freedesktop.org/virgl/venus-protocol/-/tree/ca19b6358d7cc491bc3e4de76f04c6700876a8fa)
 are fixed build inputs. The package retains the Mesa notices, file hashes,
 patch identity and Arch build package inventory. The ICD keeps the Wayland
@@ -83,13 +83,16 @@ The memory must be host-visible, coherent and cached, and may also be
 device-local. Reuse matches the allocation size and memory type. The
 transfer-source buffer must have been destroyed after a copy, and an observed
 renderer fence must cover all submissions through the current queue serial.
-An allocation miss follows the normal Venus path. Device destruction releases
-the retained allocations and mappings.
+If no matching slot has an observed completion, the driver can query one
+independent sync_file tied to the original submission. Pending fences and
+errors use the normal allocation path. Device destruction releases the
+retained allocations, mappings and completion references.
 
 ## Experimental DMA-BUF import retention
 
 Set `WSX_VENUS_DMA_BUF_REUSE=1` before launching an application to enable
-retention of imported GEM handles. The default is off. The virtgpu renderer
+retention of imported GEM handles. The Omarchy desktop profile enables this together with asynchronous fence
+export and SectionFS dependency admission. The virtgpu renderer
 keeps up to four idle, non-mappable imported image blobs of at most 16 MiB
 each. PRIME still resolves the incoming fd and the renderer validates the
 resource and mapping properties on every import. The Vulkan image, its

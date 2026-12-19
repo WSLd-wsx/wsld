@@ -7,6 +7,10 @@ from pathlib import Path
 import re
 import shutil
 import subprocess
+import sys
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from kernel_module_sets import directory_module_names
 
 MODULES = ('drm_kms_helper.ko', 'virtio_dma_buf.ko', 'virtio-gpu.ko',
            'virtio_msg.ko', 'virtio_msg_vsock.ko', 'wsx_virtio_msg_pci.ko')
@@ -22,7 +26,7 @@ def metadata(program, path, field):
 
 
 def inspect(directory, program):
-    names = {name.removesuffix('.ko').replace('-', '_'): name for name in MODULES}
+    names = {name.removesuffix('.ko').replace('-', '_'): name for name in directory_module_names(directory)}
     records = {}
     for ident, name in names.items():
         path = directory / name

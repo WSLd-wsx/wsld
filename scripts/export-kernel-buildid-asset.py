@@ -29,11 +29,12 @@ def export(snapshot, kernel_exports, output):
     if not matches or len({entry['group'] for entry in matches}) != 1:
         raise ValueError('No unique checked snapshot for the target kernel image')
     target = matches[0]
+    names = package.module_names(index['groups'][target['group']])
     audit = json.loads((snapshot / 'audits' / (target['audit_sha256'] + '.json')).read_text())
     if (audit.get('crc_match') is not True or audit.get('runtime_admitted') is not False
-            or audit.get('kernel_build_id') != identity or set(audit.get('modules', {})) != set(package.MODULES)):
+            or audit.get('kernel_build_id') != identity or set(audit.get('modules', {})) != set(names)):
         raise ValueError('Kernel module CRC evidence is incomplete')
-    for name in package.MODULES:
+    for name in names:
         item = audit['modules'][name]
         if (item.get('sha256') != index['groups'][target['group']][name]['sha256']
                 or item.get('missing') != [] or item.get('mismatches') != []
@@ -43,7 +44,7 @@ def export(snapshot, kernel_exports, output):
     archive = output / ('modules-' + identity + '.tar.gz')
     with archive.open('xb') as raw, gzip.GzipFile(filename='', mode='wb', fileobj=raw, mtime=0) as compressed:
         with tarfile.open(fileobj=compressed, mode='w', format=tarfile.USTAR_FORMAT) as tar:
-            for name in sorted(package.MODULES):
+            for name in sorted(names):
                 path = snapshot / 'groups' / target['group'] / name
                 info = tar.gettarinfo(str(path), arcname=name)
                 info.uid = info.gid = 0

@@ -6,6 +6,10 @@ import json
 from pathlib import Path
 import shutil
 import subprocess
+import sys
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from kernel_module_sets import directory_module_names
 
 MODULES = ('drm_kms_helper.ko', 'virtio_dma_buf.ko', 'virtio-gpu.ko',
            'virtio_msg.ko', 'virtio_msg_vsock.ko', 'wsx_virtio_msg_pci.ko')
@@ -41,7 +45,7 @@ def compare(kernel, directory, program):
             raise ValueError('Invalid kernel symbol CRC')
         available[name] = value
     modules, providers = {}, {}
-    for name in MODULES:
+    for name in directory_module_names(directory):
         path = directory / name
         if path.is_symlink() or not path.is_file():
             raise ValueError(f'Missing or unsafe module: {name}')

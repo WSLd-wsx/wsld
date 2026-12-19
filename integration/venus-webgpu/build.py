@@ -9,11 +9,11 @@ import subprocess
 import sys
 import tarfile
 
-VERSION = "26.3.1"
-ARCHIVE_SHA = "4e4e438eac7b840a9383988cbb7c08dad8041da544b9319fc26d319fa7348961"
+VERSION = "26.3.2"
+ARCHIVE_SHA = "a517285df253e605b5f5cb3ed600c2b2d44540e32ce46aa118d244bec89b103d"
 PROTOCOL_COMMIT = "ca19b6358d7cc491bc3e4de76f04c6700876a8fa"
 PROTOCOL_REMOTE = "https://gitlab.freedesktop.org/virgl/venus-protocol.git"
-PATCH = Path(__file__).with_name("mesa-26.3.1.patch").resolve()
+PATCH = Path(__file__).with_name(f"mesa-{VERSION}.patch").resolve()
 
 
 def sha(path):
@@ -28,7 +28,7 @@ def run(*command, cwd):
 def build(archive, output, jobs):
     archive = archive.resolve(strict=True)
     if sha(archive) != ARCHIVE_SHA:
-        raise ValueError("Mesa 26.3.1 archive SHA-256 mismatch")
+        raise ValueError(f"Mesa {VERSION} archive SHA-256 mismatch")
     output = output.resolve()
     output.mkdir(parents=True, exist_ok=False)
     source = output / f"mesa-{VERSION}"

@@ -17,6 +17,8 @@ class CrcIndexTests(unittest.TestCase):
                 return {'internal': 9} if file.name == module.crc.MODULES[0] else {}
             return {'module_layout': 1, 'kernel_symbol': 2, 'internal': 9}
         with tempfile.TemporaryDirectory() as temporary, patch.object(module.crc, 'entries', side_effect=inspect):
+            for name in module.crc.MODULES:
+                (Path(temporary) / name).touch()
             values = module.requirements(Path(temporary), 'modprobe')
         self.assertEqual(values, {'kernel_symbol': 2, 'module_layout': 1})
         self.assertEqual(module.fingerprint(values), module.fingerprint(dict(reversed(list(values.items())))))
@@ -28,6 +30,8 @@ class CrcIndexTests(unittest.TestCase):
                 return {'internal': 9} if file.name == module.crc.MODULES[0] else {}
             return {'module_layout': 1, 'internal': 8}
         with tempfile.TemporaryDirectory() as temporary, patch.object(module.crc, 'entries', side_effect=inspect):
+            for name in module.crc.MODULES:
+                (Path(temporary) / name).touch()
             with self.assertRaisesRegex(ValueError, 'Module export CRC mismatch'):
                 module.requirements(Path(temporary), 'modprobe')
 

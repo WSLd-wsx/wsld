@@ -32,6 +32,7 @@ def assemble(build_dir, audit_path, tag, destination):
     if len(audit_bytes) > 8 * 1024 * 1024:
         raise ValueError('Kernel audit exceeds limit')
     audit = json.loads(audit_bytes)
+    names = package.module_names(result.get('modules', {}))
     current, _ = generation_module.generation(ROOT)
     release = tag.removeprefix('linux-msft-wsl-') + '-microsoft-standard-WSL2'
     if (result.get('schema_version') != 1 or result.get('build_generation') != current
@@ -49,11 +50,11 @@ def assemble(build_dir, audit_path, tag, destination):
             or audit.get('kernel_build_id') != evidence.get('kernel_build_id')
             or not package.BUILD_ID.fullmatch(evidence.get('kernel_build_id', ''))
             or not package.SHA.fullmatch(evidence.get('kernel_image_sha256', ''))
-            or set(audit.get('modules', {})) != set(package.MODULES)
-            or set(result.get('modules', {})) != set(package.MODULES)):
+            or set(audit.get('modules', {})) != set(names)
+            or set(result.get('modules', {})) != set(names)):
         raise ValueError('Kernel CRC evidence is incomplete or targets a different kernel')
     files = {}
-    for name in package.MODULES:
+    for name in names:
         file = build_dir / 'modules' / name
         entry, proof = result['modules'][name], audit['modules'][name]
         if (file.is_symlink() or not file.is_file() or file.stat().st_size != entry['bytes']
@@ -70,7 +71,7 @@ def assemble(build_dir, audit_path, tag, destination):
     destination.mkdir(parents=True)
     group = destination / 'groups' / ident
     group.mkdir(parents=True)
-    for name in package.MODULES:
+    for name in names:
         shutil.copy2(build_dir / 'modules' / name, group / name)
     (destination / 'audits').mkdir()
     (destination / 'audits' / (audit_sha + '.json')).write_bytes(audit_bytes)

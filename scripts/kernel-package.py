@@ -9,6 +9,10 @@ import re
 import shutil
 import tarfile
 import tempfile
+import sys
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from kernel_module_sets import module_names
 
 MODULES = ('drm_kms_helper.ko', 'virtio_dma_buf.ko', 'virtio-gpu.ko',
            'virtio_msg.ko', 'virtio_msg_vsock.ko', 'wsx_virtio_msg_pci.ko')
@@ -72,8 +76,9 @@ def validate(root):
     expected = {'index.json'}
     total = index_file.stat().st_size
     for ident, files in groups.items():
-        if not SHA.fullmatch(ident) or not isinstance(files, dict) or set(files) != set(MODULES) or group_id(files) != ident:
+        if not SHA.fullmatch(ident) or not isinstance(files, dict) or group_id(files) != ident:
             raise ValueError('Invalid module group identity')
+        module_names(files)
         for name, item in files.items():
             if not isinstance(item, dict) or set(item) != {'sha256', 'bytes'}:
                 raise ValueError('Invalid module metadata')

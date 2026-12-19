@@ -4,6 +4,10 @@ import argparse
 import hashlib
 import json
 from pathlib import Path
+import sys
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from kernel_module_sets import module_names
 import shutil
 
 MODULES = {'drm_kms_helper.ko', 'virtio_dma_buf.ko', 'virtio-gpu.ko',
@@ -21,7 +25,7 @@ def verify_static_crc(workspace, result):
         raise ValueError('Static CRC evidence is missing or unsafe; intermediates retained')
     audit = json.loads(audit_file.read_text())
     if (audit.get('schema_version') != 1 or audit.get('crc_match') is not True
-            or set(audit.get('modules', {})) != MODULES):
+            or set(audit.get('modules', {})) != set(module_names(result.get('modules', {})))):
         raise ValueError('Static CRC evidence is incomplete or failed; intermediates retained')
     exports = json.loads((workspace / 'target-inspection/kernel-exports.json').read_text())
     if audit.get('kernel_build_id') != exports.get('kernel_build_id') or not audit.get('kernel_build_id'):
@@ -54,7 +58,8 @@ def finalize(workspace):
     if build.is_symlink() or kernel.is_symlink() or not build.is_dir() or not kernel.is_dir():
         raise ValueError('Unsafe build or kernel directory')
     result = json.loads((build / 'build-result.json').read_text())
-    if result.get('schema_version') != 1 or set(result.get('modules', {})) != MODULES:
+    module_names(result.get('modules', {}))
+    if result.get('schema_version') != 1:
         raise ValueError('Incomplete module build result')
     if result.get('module_loaded') is not False or result.get('release_ready') is not False:
         raise ValueError('Unexpected build result scope')

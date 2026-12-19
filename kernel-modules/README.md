@@ -98,3 +98,11 @@ the retained kernel build preparation experiment and
 been copied into this repository so a future build does not need the prototype
 checkout. The input rootfs may contain third-party build tools with their own
 licenses; this lock is not a complete distribution notice inventory.
+
+## SectionFS Guest module group
+
+The release workflow builds the five-module SectionFS group using the
+reference module tree, the target kernel's DRM helpers, and the checked
+patches under `sectionfs/`. The public build-input and source archives
+record this entire recipe. The SectionFS patch and provider inputs match
+the kernel side of Host source revision `9faeaa4f0c0d5a0cc1bb669214822266c1c8d685`.

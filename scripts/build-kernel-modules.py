@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Build the pinned WSX six-module source set against a prepared kernel tree."""
+"""Build the pinned WSX module sources against a prepared kernel tree."""
 import argparse
 import hashlib
 import json
@@ -16,6 +16,7 @@ ROOT = Path(__file__).resolve().parents[1]
 SOURCES = ROOT / 'kernel-modules/reference-6.18'
 COMPAT_SOURCES = ROOT / 'kernel-modules/compat-drm-client-lock'
 COMPAT_FILES = ('drm_file.c', 'drm_client_event.c', 'drm_modeset_helper.c', 'drm_fb_helper.c')
+SECTIONFS = ROOT / 'kernel-modules/sectionfs'
 COMMIT = 'a989171929bed4ea681be8d77333845ce1c1732a'
 RELEASE = '6.18.58.1-microsoft-standard-WSL2'
 CONFIG = '3b40bc0f4c90a824a133d72f7960be923ce5c43c01a52476ac74848c4e8ad5d5'
@@ -65,7 +66,7 @@ def target_drm_sources(kernel):
     return result
 
 
-def adapt_target_kbuild(kernel, output):
+def adapt_target_kbuild(kernel, output, group='graphics-module'):
     """Use the target kernel's vblank-helper availability for the KMS build."""
     source = kernel / 'drivers/gpu/drm/drm_vblank_helper.c'
     header = kernel / 'include/drm/drm_vblank_helper.h'
@@ -75,7 +76,7 @@ def adapt_target_kbuild(kernel, output):
         return False
     if source.exists() or header.exists():
         raise ValueError('Incomplete target DRM vblank helper')
-    kbuild = output / 'graphics-module/Kbuild'
+    kbuild = output / group / 'Kbuild'
     contents = kbuild.read_text()
     token = ' kms/drm_vblank_helper.o'
     if contents.count(token) != 1:
@@ -85,6 +86,7 @@ def adapt_target_kbuild(kernel, output):
 
 
 def build(kernel, output, compiler_prefix, jobs, kernel_image=None, kernel_notes=None, allow_runner_config=False, target_inspection=None):
+    sectionfs = os.environ.get('WSX_BUILD_SECTIONFS') == '1'
     build_generation, _ = generation(ROOT)
     if output.exists():
         raise ValueError('Output directory already exists')
@@ -161,13 +163,21 @@ def build(kernel, output, compiler_prefix, jobs, kernel_image=None, kernel_notes
         shutil.copyfile(source, dest)
         if digest(dest) != expected:
             raise ValueError('Copied DRM compatibility source differs from lock: ' + name)
-    target_vblank_omitted = adapt_target_kbuild(kernel, output) if target else False
+    groups = MODULES
+    if sectionfs:
+        prepared = output / 'sectionfs'
+        subprocess.run(['python3', str(SECTIONFS / 'prepare.py'), str(SOURCES),
+                        str(prepared)], check=True)
+        for name in compatible_sources:
+            shutil.copyfile(output / 'graphics-module/kms' / name, prepared / 'kms' / name)
+        groups = {'sectionfs': (*MODULES['graphics-module'], 'virtio_msg.ko', 'wsx_sectionfs.ko')}
+    target_vblank_omitted = adapt_target_kbuild(kernel, output, 'sectionfs' if sectionfs else 'graphics-module') if target else False
     commands = []
     overrides = [f'{key}={compiler_prefix}{tool}' for key, tool in
                  [('CC', 'gcc'), ('LD', 'ld'), ('AR', 'ar'), ('NM', 'nm'),
                   ('OBJCOPY', 'objcopy'), ('OBJDUMP', 'objdump'), ('STRIP', 'strip')]]
     with (output / 'build.log').open('w') as log:
-        for group in MODULES:
+        for group in groups:
             command = ['make', '-C', str(kernel), f'-j{jobs}', 'LOCALVERSION=', *overrides,
                        'KCFLAGS=-Werror', 'M=' + str(output / group), 'modules']
             commands.append(command)
@@ -175,7 +185,7 @@ def build(kernel, output, compiler_prefix, jobs, kernel_image=None, kernel_notes
     modules = {}
     result_dir = output / 'modules'
     result_dir.mkdir()
-    for group, names in MODULES.items():
+    for group, names in groups.items():
         for name in names:
             source = output / group / name
             if not source.is_file() or source.is_symlink():

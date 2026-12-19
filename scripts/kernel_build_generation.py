@@ -10,7 +10,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from kernel_runner_dependencies import PACKAGES
 
 ROOT = Path(__file__).resolve().parents[1]
-FILES = ('LICENSE', 'LICENSING.md', 'scripts/build-kernel-modules.py', 'scripts/build-wsl-stock-kernel.py',
+FILES = ('scripts/kernel_module_sets.py', 'LICENSE', 'LICENSING.md', 'scripts/build-kernel-modules.py', 'scripts/build-wsl-stock-kernel.py',
          'scripts/kernel_build_generation.py',
          'scripts/kernel_symvers.py', 'scripts/prepare-wsl-module-tree.py',
          'scripts/extract-kernel-notes.py', 'scripts/extract-reference-kernel-package.py',

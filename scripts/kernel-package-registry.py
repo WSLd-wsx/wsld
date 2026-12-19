@@ -115,14 +115,15 @@ def verify_group_archive(archive, group):
     files = {}
     with tarfile.open(archive, 'r:gz') as tar:
         for item in tar:
-            if (item.name not in package.MODULES or item.name in files or not item.isfile()
+            if (item.name not in (*package.MODULES, 'wsx_sectionfs.ko') or item.name in files or not item.isfile()
                     or not 0 < item.size <= package.MAX_FILE):
                 raise ValueError('Invalid module group archive member')
             stream = tar.extractfile(item)
             if stream is None:
                 raise ValueError('Cannot read module group archive member')
             files[item.name] = {'bytes': item.size, 'sha256': hashlib.file_digest(stream, 'sha256').hexdigest()}
-    if set(files) != set(package.MODULES) or package.group_id(files) != group:
+    package.module_names(files)
+    if package.group_id(files) != group:
         raise ValueError('Module group content identity mismatch')
     return files
 
@@ -462,7 +463,7 @@ def verify_snapshot_against_gate(index, coverage, gate_result):
                 or record['build_sha256'] != entry['build_sha256']):
             raise ValueError('Snapshot evidence differs from the checked coverage receipt')
         receipt = json.loads(receipt_path.read_text())
-        expected = {name: receipt['guest/' + name] for name in package.MODULES}
+        expected = {name: receipt['guest/' + name] for name in index['groups'][entry['group']]}
         if index['groups'][entry['group']] != expected:
             raise ValueError('Snapshot modules differ from the checked coverage receipt')
 

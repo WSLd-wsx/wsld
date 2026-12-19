@@ -26,7 +26,7 @@ HEX = re.compile(r'[0-9a-f]{64}\Z')
 
 def requirements(directory, modprobe):
     imports, providers = {}, {}
-    for name in crc.MODULES:
+    for name in crc.directory_module_names(directory):
         path = directory / name
         imports[name] = crc.entries(modprobe, '--show-modversions', path)
         if not imports[name] or 'module_layout' not in imports[name]:

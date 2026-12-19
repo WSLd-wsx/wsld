@@ -361,6 +361,20 @@ fn spawn_owned(
             })
             .collect();
         variables.extend(overrides.map(|(name, value)| (name.into(), value.into())));
+        if args.first() == Some(&"--sectionfs-v1") && opaque_modifier == 2 {
+            for name in [
+                "WSX_SECTIONFS_PRODUCER_SIGNAL",
+                "WSX_SECTIONFS_DEFER_DETACH",
+                "WSX_SECTIONFS_EARLY_PRIVATE_UNMAP",
+            ] {
+                if !variables
+                    .iter()
+                    .any(|(key, _)| key.to_string_lossy().eq_ignore_ascii_case(name))
+                {
+                    variables.push((name.into(), "1".into()));
+                }
+            }
+        }
         variables.sort_by_cached_key(|(key, _)| key.to_string_lossy().to_uppercase());
         for (key, value) in variables {
             environment.extend(key.encode_wide());

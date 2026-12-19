@@ -1,0 +1,29 @@
+--- a/gpu/virtgpu_display.c
++++ b/gpu/virtgpu_display.c
+@@ -183,6 +183,26 @@
+ 		mode->type |= DRM_MODE_TYPE_PREFERRED;
+ 		drm_mode_probed_add(connector, mode);
+ 		count++;
++
++		/* Keep 60 Hz preferred and expose a high-refresh virtual mode. */
++		mode = drm_cvt_mode(connector->dev, width, height, 100,
++				    true, false, false);
++		if (mode) {
++			drm_mode_probed_add(connector, mode);
++			count++;
++		}
++	}
++
++
++	/* The standard WSX desktop can use a fallback size independent of
++	 * the scanout dimensions reported during the initial probe. */
++	if (width != 2048 || height != 1152) {
++		mode = drm_cvt_mode(connector->dev, 2048, 1152, 100,
++				    true, false, false);
++		if (mode) {
++			drm_mode_probed_add(connector, mode);
++			count++;
++		}
+ 	}
+ 
+ 	return count;

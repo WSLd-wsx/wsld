@@ -90,7 +90,7 @@ def verify_export(snapshot, output):
             raise ValueError('Group manifest does not match archive: ' + group)
         with tarfile.open(archive, 'r:gz') as tar:
             members = tar.getmembers()
-            if len(members) != len(package.MODULES) or {m.name for m in members} != set(package.MODULES):
+            if len(members) != len(source['groups'][group]) or {m.name for m in members} != set(source['groups'][group]):
                 raise ValueError('Invalid group archive members: ' + group)
             for member in members:
                 expected = source['groups'][group][member.name]
@@ -133,7 +133,7 @@ def export(snapshot, output, build_inputs=None):
         archive = output / (ident + '.tar.gz')
         with archive.open('xb') as raw, gzip.GzipFile(filename='', mode='wb', fileobj=raw, mtime=0) as compressed:
             with tarfile.open(fileobj=compressed, mode='w', format=tarfile.USTAR_FORMAT) as tar:
-                for name in sorted(package.MODULES):
+                for name in sorted(index['groups'][ident]):
                     path = snapshot / 'groups' / ident / name
                     info = tar.gettarinfo(str(path), arcname=name)
                     info.uid = info.gid = 0
@@ -144,7 +144,7 @@ def export(snapshot, output, build_inputs=None):
                         tar.addfile(info, source)
         with tarfile.open(archive, 'r:gz') as tar:
             members = tar.getmembers()
-            if len(members) != len(package.MODULES) or {m.name for m in members} != set(package.MODULES):
+            if len(members) != len(index['groups'][ident]) or {m.name for m in members} != set(index['groups'][ident]):
                 raise ValueError('Module group archive contents differ from the snapshot')
             for member in members:
                 expected = index['groups'][ident][member.name]

@@ -15,6 +15,9 @@ import tempfile
 import zipfile
 from urllib.request import Request, urlopen
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from kernel_module_sets import module_names
+
 UPSTREAM = 'https://github.com/microsoft/WSL2-Linux-Kernel.git'
 TAG = re.compile(r'linux-msft-wsl-([0-9]+(?:\.[0-9]+){2,3})(?:-rc([1-9][0-9]*))?\Z')
 HEX = re.compile(r'[0-9a-f]{64}\Z')
@@ -193,9 +196,7 @@ def covered(root, tag, commit, generation=None):
         if build.get('runner_config_unreviewed') is True:
             raise ValueError('runner-generated configuration has not been admitted for release')
         module_dir = relative_file(root, record['module_anchor']).parent
-        if set(audit['modules']) != set(MODULES):
-            raise ValueError('audit does not cover the complete six-module set')
-        for name in MODULES:
+        for name in module_names(audit['modules']):
             entry = receipt['guest/' + name]
             if build.get('modules', {}).get(name) != entry:
                 raise ValueError('build evidence module mismatch: ' + name)
@@ -274,10 +275,10 @@ def diagnostic_built(root, tag, commit, generation, cache=None):
                 or audit.get('kernel_build_id') != target['kernel_build_id']
                 or evidence.get('kernel_build_id') != target['kernel_build_id']
                 or evidence.get('kernel_image_sha256') != target['kernel_image_sha256']
-                or set(audit.get('modules', {})) != set(MODULES)):
+                or set(audit.get('modules', {})) != set(module_names(build.get('modules', {})))):
             return False
         group = index['groups'][target['group']]
-        for name in MODULES:
+        for name in module_names(audit['modules']):
             item = audit['modules'][name]
             if (item.get('sha256') != group[name]['sha256'] or item.get('missing') != []
                     or item.get('mismatches') != [] or item.get('has_module_layout') is not True

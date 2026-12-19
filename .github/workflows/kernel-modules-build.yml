@@ -2,6 +2,10 @@ name: Build WSL kernel modules
 on:
   workflow_dispatch:
     inputs:
+      target:
+        description: Build only this upstream WSL kernel tag when provided
+        type: string
+        default: ''
       rebuild_existing:
         description: 'Rebuild all discovered versions and publish a separate release'
         type: boolean
@@ -70,7 +74,7 @@ jobs:
             if [[ ! "$commit" =~ ^[0-9a-f]{40}$ ]]; then echo "Invalid upstream source tag: $target" >&2; failures=$((failures+1)); echo '::endgroup::'; continue; fi
             work="$RUNNER_TEMP/wsx-kernel-$version"
             mkdir "$work"
-            if RUNNER_TEMP="$work" WSX_KERNEL_SHARED_CACHE="$shared" WSX_KERNEL_ARTIFACT_ROOT="$artifact_root" TARGET_TAG="$target" TARGET_VERSION="$version" TARGET_COMMIT="$commit" bash scripts/publish-kernel-target.sh; then
+            if RUNNER_TEMP="$work" WSX_BUILD_SECTIONFS=1 WSX_KERNEL_SHARED_CACHE="$shared" WSX_KERNEL_ARTIFACT_ROOT="$artifact_root" TARGET_TAG="$target" TARGET_VERSION="$version" TARGET_COMMIT="$commit" bash scripts/publish-kernel-target.sh; then
               echo "Prepared rebuilt $version for release" >> "$GITHUB_STEP_SUMMARY"
             else
               echo "Failed $target ($version); inspect workflow logs" | tee -a "$GITHUB_STEP_SUMMARY"

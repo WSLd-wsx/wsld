@@ -1,0 +1,2053 @@
+diff --git a/meson.build b/meson.build
+--- a/meson.build
++++ b/meson.build
+@@ -2261,18 +2261,8 @@
+     dep_wayland_egl_headers = dep_wayland_egl.partial_dependency(compile_args : true)
+   endif
+   pre_args += '-DWL_HIDE_DEPRECATED'
+-  if cc.has_function(
+-      'wl_display_dispatch_queue_timeout',
+-      prefix : '#include <wayland-client.h>',
+-      dependencies: dep_wayland_client)
+-    pre_args += ['-DHAVE_WL_DISPATCH_QUEUE_TIMEOUT']
+-  endif
+-  if cc.has_function(
+-      'wl_display_create_queue_with_name',
+-      prefix : '#include <wayland-client.h>',
+-      dependencies: dep_wayland_client)
+-    pre_args += ['-DHAVE_WL_CREATE_QUEUE_WITH_NAME']
+-  endif
++  # Use the Mesa fallbacks so the WSX ICD can also run with
++  # Wayland 1.22 in a confined browser runtime.
+   # This can be renamed just `wayland` when we require at least 1.8
+   mod_wl = import('unstable-wayland')
+ endif
+diff --git a/src/virtio/vulkan/vn_buffer.c b/src/virtio/vulkan/vn_buffer.c
+--- a/src/virtio/vulkan/vn_buffer.c
++++ b/src/virtio/vulkan/vn_buffer.c
+@@ -403,6 +403,17 @@
+    if (result != VK_SUCCESS)
+       return vn_error(dev->instance, result);
+ 
++   const VkBufferUsageFlags transfer_usage =
++      VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
++   if (dev->wsx_upload.enabled && !pAllocator && !pCreateInfo->flags &&
++       (pCreateInfo->usage & VK_BUFFER_USAGE_TRANSFER_SRC_BIT) &&
++       !(pCreateInfo->usage & ~transfer_usage)) {
++      const VkBaseInStructure *next = pCreateInfo->pNext;
++      buf->wsx_private_transfer =
++         !next || (next == (const void *)external_info && !next->pNext &&
++                   !external_info->handleTypes);
++   }
++
+    *pBuffer = vn_buffer_to_handle(buf);
+ 
+    return VK_SUCCESS;
+@@ -422,6 +433,8 @@
+       return;
+ 
+    vn_async_vkDestroyBuffer(dev->primary_ring, device, buffer, NULL);
++   if (dev->wsx_upload.enabled)
++      vn_wsx_upload_destroy_buffer(dev, buf);
+ 
+    vn_object_base_fini(&buf->base);
+    vk_free(alloc, buf);
+@@ -467,6 +480,8 @@
+                                 pBindInfos);
+ 
+    for (uint32_t i = 0; i < bindInfoCount; i++) {
++      if (dev->wsx_upload.enabled)
++         vn_wsx_upload_bind(dev, &pBindInfos[i]);
+       const VkBindMemoryStatus *bind_status =
+          vk_find_struct((void *)pBindInfos[i].pNext, BIND_MEMORY_STATUS);
+       if (bind_status)
+diff --git a/src/virtio/vulkan/vn_buffer.h b/src/virtio/vulkan/vn_buffer.h
+--- a/src/virtio/vulkan/vn_buffer.h
++++ b/src/virtio/vulkan/vn_buffer.h
+@@ -44,6 +44,8 @@
+    struct vn_object_base base;
+ 
+    struct vn_buffer_memory_requirements requirements;
++   struct vn_device_memory *wsx_upload_mem;
++   bool wsx_private_transfer;
+ 
+    struct {
+       /* buffer is prime blit dst */
+diff --git a/src/virtio/vulkan/vn_command_buffer.c b/src/virtio/vulkan/vn_command_buffer.c
+--- a/src/virtio/vulkan/vn_command_buffer.c
++++ b/src/virtio/vulkan/vn_command_buffer.c
+@@ -1407,6 +1407,11 @@
+                  uint32_t regionCount,
+                  const VkBufferCopy *pRegions)
+ {
++   struct vn_command_buffer *cmd = vn_command_buffer_from_handle(commandBuffer);
++   struct vn_device *dev = vn_device_from_vk(cmd->base.vk.base.device);
++   if (dev->wsx_upload.enabled && regionCount)
++      vn_wsx_upload_copy_source(dev, srcBuffer);
++
+    VN_CMD_ENQUEUE(vkCmdCopyBuffer, commandBuffer, srcBuffer, dstBuffer,
+                   regionCount, pRegions);
+ }
+@@ -1415,6 +1420,11 @@
+ vn_CmdCopyBuffer2(VkCommandBuffer commandBuffer,
+                   const VkCopyBufferInfo2 *pCopyBufferInfo)
+ {
++   struct vn_command_buffer *cmd = vn_command_buffer_from_handle(commandBuffer);
++   struct vn_device *dev = vn_device_from_vk(cmd->base.vk.base.device);
++   if (dev->wsx_upload.enabled && pCopyBufferInfo->regionCount)
++      vn_wsx_upload_copy_source(dev, pCopyBufferInfo->srcBuffer);
++
+    VN_CMD_ENQUEUE(vkCmdCopyBuffer2, commandBuffer, pCopyBufferInfo);
+ }
+ 
+diff --git a/src/virtio/vulkan/vn_device.c b/src/virtio/vulkan/vn_device.c
+--- a/src/virtio/vulkan/vn_device.c
++++ b/src/virtio/vulkan/vn_device.c
+@@ -548,6 +548,7 @@
+ 
+    simple_mtx_init(&dev->mutex, mtx_plain);
+    list_inithead(&dev->chains);
++   vn_wsx_upload_init(dev);
+ 
+    return VK_SUCCESS;
+ 
+@@ -650,6 +651,9 @@
+ 
+    vn_device_queue_family_fini(dev);
+ 
++   vn_wsx_upload_fini(dev);
++   if (dev->renderer->bo_ops.trim_dma_bufs)
++      dev->renderer->bo_ops.trim_dma_bufs(dev->renderer);
+    vn_async_vkDestroyDevice(dev->primary_ring, device, NULL);
+ 
+    /* We must emit vkDestroyDevice before releasing bound ring_idx. Otherwise,
+diff --git a/src/virtio/vulkan/vn_device.h b/src/virtio/vulkan/vn_device.h
+--- a/src/virtio/vulkan/vn_device.h
++++ b/src/virtio/vulkan/vn_device.h
+@@ -42,6 +42,32 @@
+    struct vn_queue *queues;
+    uint32_t queue_count;
+ 
++   struct {
++      bool enabled;
++      bool failed;
++      simple_mtx_t mutex;
++      uint64_t issued;
++      uint64_t completed;
++      uint64_t hits;
++      uint64_t retained;
++      uint64_t deferred;
++      uint64_t deferred_hits;
++      uint64_t evicted;
++      uint64_t full_pending_misses;
++      uint64_t proof_exports;
++      uint64_t proof_checks;
++      uint64_t proof_hits;
++      bool needs_proofs;
++      uint64_t proof_serial;
++      int proof_fd;
++      struct {
++         struct vn_device_memory *memory;
++         uint64_t serial;
++         bool deferred;
++         int proof_fd;
++      } slots[4];
++   } wsx_upload;
++
+    struct vn_buffer_reqs_cache buffer_reqs_cache;
+    struct vn_image_reqs_cache image_reqs_cache;
+ 
+diff --git a/src/virtio/vulkan/vn_device_memory.c b/src/virtio/vulkan/vn_device_memory.c
+--- a/src/virtio/vulkan/vn_device_memory.c
++++ b/src/virtio/vulkan/vn_device_memory.c
+@@ -8,6 +8,12 @@
+  * Copyright © 2016 Bas Nieuwenhuizen
+  */
+ 
++#include <stdio.h>
++#include <stdlib.h>
++#include <unistd.h>
++
++#include "util/libsync.h"
++#include "util/os_file.h"
+ #include "vn_device_memory.h"
+ 
+ #include "vk_debug_utils.h"
+@@ -134,8 +140,13 @@
+    VkResult result = vn_renderer_bo_create_from_dma_buf(
+       dev->renderer, alloc_info->allocationSize, fd, mem_type->propertyFlags,
+       &bo);
+-   if (result != VK_SUCCESS)
++   if (result != VK_SUCCESS) {
++      if (getenv("WSX_VENUS_TRACE_EXTERNAL_IMAGES"))
++         fprintf(stderr, "WSX Venus PRIME import failed: result=%d bytes=%llu memory_type=%u flags=0x%x\n",
++                 result, (unsigned long long)alloc_info->allocationSize,
++                 alloc_info->memoryTypeIndex, mem_type->propertyFlags);
+       return result;
++   }
+ 
+    vn_ring_roundtrip(dev->primary_ring);
+ 
+@@ -152,6 +163,10 @@
+    };
+    result = vn_device_memory_alloc_simple(dev, mem, &memory_allocate_info);
+    if (result != VK_SUCCESS) {
++      if (getenv("WSX_VENUS_TRACE_EXTERNAL_IMAGES"))
++         fprintf(stderr, "WSX Venus host memory import failed: result=%d resource=%u bytes=%llu memory_type=%u flags=0x%x\n",
++                 result, bo->res_id, (unsigned long long)alloc_info->allocationSize,
++                 alloc_info->memoryTypeIndex, mem_type->propertyFlags);
+       vn_renderer_bo_unref(dev->renderer, bo);
+       return result;
+    }
+@@ -354,6 +369,343 @@
+                                 (uintptr_t)mem, mem_type->heapIndex);
+ }
+ 
++void
++vn_wsx_upload_init(struct vn_device *dev)
++{
++   const char *opt = getenv("WSX_VENUS_SMALL_UPLOAD_REUSE");
++   if (opt && !strcmp(opt, "1") && dev->queue_count == 1 &&
++       dev->device_mask == 1 && !dev->base.vk.enabled_features.sparseBinding &&
++       !dev->base.vk.enabled_extensions.EXT_device_memory_report &&
++       !dev->base.vk.enabled_extensions.EXT_map_memory_placed) {
++      simple_mtx_init(&dev->wsx_upload.mutex, mtx_plain);
++      dev->wsx_upload.enabled = true;
++      dev->wsx_upload.proof_fd = -1;
++      for (unsigned i = 0; i < ARRAY_SIZE(dev->wsx_upload.slots); i++)
++         dev->wsx_upload.slots[i].proof_fd = -1;
++   }
++}
++
++static void
++vn_wsx_upload_destroy_memory(struct vn_device *dev, struct vn_device_memory *mem,
++                             const VkAllocationCallbacks *alloc)
++{
++   vn_device_memory_bo_fini(dev, mem);
++
++   if (mem->bo_roundtrip_seqno_valid)
++      vn_ring_wait_roundtrip(dev->primary_ring, mem->bo_roundtrip_seqno);
++
++   vn_device_memory_free_simple(dev, mem);
++   vk_device_memory_destroy(&dev->base.vk, alloc, &mem->base.vk);
++}
++
++void
++vn_wsx_upload_fini(struct vn_device *dev)
++{
++   if (!dev->wsx_upload.enabled)
++      return;
++
++   if (dev->wsx_upload.proof_fd >= 0)
++      close(dev->wsx_upload.proof_fd);
++
++   unsigned destroyed = 0;
++   for (unsigned i = 0; i < ARRAY_SIZE(dev->wsx_upload.slots); i++) {
++      if (dev->wsx_upload.slots[i].proof_fd >= 0)
++         close(dev->wsx_upload.slots[i].proof_fd);
++      struct vn_device_memory *mem = dev->wsx_upload.slots[i].memory;
++      if (mem) {
++         vn_wsx_upload_destroy_memory(dev, mem, NULL);
++         destroyed++;
++      }
++   }
++
++   const char *stats = getenv("WSX_VENUS_SMALL_UPLOAD_REUSE_STATS");
++   if (stats && !strcmp(stats, "1")) {
++      fprintf(stderr, "WSX Venus small upload hits=%llu retained=%llu deferred=%llu deferred_hits=%llu evicted=%llu full_pending_misses=%llu proof_exports=%llu proof_checks=%llu proof_hits=%llu destroyed=%u\n",
++              (unsigned long long)dev->wsx_upload.hits,
++              (unsigned long long)dev->wsx_upload.retained,
++              (unsigned long long)dev->wsx_upload.deferred,
++              (unsigned long long)dev->wsx_upload.deferred_hits,
++              (unsigned long long)dev->wsx_upload.evicted,
++              (unsigned long long)dev->wsx_upload.full_pending_misses,
++              (unsigned long long)dev->wsx_upload.proof_exports,
++              (unsigned long long)dev->wsx_upload.proof_checks,
++              (unsigned long long)dev->wsx_upload.proof_hits,
++              destroyed);
++   }
++
++   simple_mtx_destroy(&dev->wsx_upload.mutex);
++}
++
++uint64_t
++vn_wsx_upload_begin_submit(struct vn_device *dev)
++{
++   simple_mtx_lock(&dev->wsx_upload.mutex);
++   if (dev->wsx_upload.issued == UINT64_MAX)
++      dev->wsx_upload.failed = true;
++   const uint64_t serial =
++      dev->wsx_upload.failed ? 0 : ++dev->wsx_upload.issued;
++   simple_mtx_unlock(&dev->wsx_upload.mutex);
++   return serial;
++}
++
++void
++vn_wsx_upload_capture_proof(struct vn_device *dev, uint64_t serial,
++                            struct vn_renderer_sync *sync)
++{
++   simple_mtx_lock(&dev->wsx_upload.mutex);
++   if (dev->wsx_upload.needs_proofs && !dev->wsx_upload.failed &&
++       serial == dev->wsx_upload.issued && serial > dev->wsx_upload.completed) {
++      /* Export a sync_file, not a shared syncobj handle. Resetting the
++       * application's syncobj cannot change the fence held by this fd. */
++      const int fd = vn_renderer_sync_export_syncobj(dev->renderer, sync, true);
++      if (dev->wsx_upload.proof_fd >= 0)
++         close(dev->wsx_upload.proof_fd);
++      dev->wsx_upload.proof_fd = fd;
++      dev->wsx_upload.proof_serial = serial;
++      dev->wsx_upload.proof_exports += fd >= 0;
++   }
++   simple_mtx_unlock(&dev->wsx_upload.mutex);
++}
++
++void
++vn_wsx_upload_complete(struct vn_device *dev, uint64_t serial, VkResult result)
++{
++   if (!dev->wsx_upload.enabled ||
++       (result >= 0 && (result != VK_SUCCESS || !serial)))
++      return;
++
++   simple_mtx_lock(&dev->wsx_upload.mutex);
++   if (result < 0)
++      dev->wsx_upload.failed = true;
++   else
++      dev->wsx_upload.completed = MAX2(dev->wsx_upload.completed, serial);
++   simple_mtx_unlock(&dev->wsx_upload.mutex);
++}
++
++void
++vn_wsx_upload_bind(struct vn_device *dev, const VkBindBufferMemoryInfo *info)
++{
++   VK_FROM_HANDLE(vn_device_memory, mem, info->memory);
++   VK_FROM_HANDLE(vn_buffer, buf, info->buffer);
++   simple_mtx_lock(&dev->wsx_upload.mutex);
++   if (mem->wsx_candidate) {
++      const VkMemoryRequirements *req = &buf->requirements.memory.memoryRequirements;
++      if (mem->wsx_bound || !buf->wsx_private_transfer ||
++          buf->requirements.dedicated.requiresDedicatedAllocation ||
++          req->size != mem->base.vk.size ||
++          !(req->memoryTypeBits & (1u << mem->base.vk.memory_type_index)) ||
++          info->memoryOffset || info->pNext) {
++         mem->wsx_candidate = false;
++      } else {
++         mem->wsx_bound = true;
++         mem->wsx_buffer = buf;
++         buf->wsx_upload_mem = mem;
++      }
++   }
++   simple_mtx_unlock(&dev->wsx_upload.mutex);
++}
++
++static void
++vn_wsx_upload_unlink_buffer(struct vn_buffer *buf)
++{
++   struct vn_device_memory *mem = buf->wsx_upload_mem;
++   if (mem) {
++      mem->wsx_buffer = NULL;
++      buf->wsx_upload_mem = NULL;
++   }
++}
++
++void
++vn_wsx_upload_destroy_buffer(struct vn_device *dev, struct vn_buffer *buf)
++{
++   simple_mtx_lock(&dev->wsx_upload.mutex);
++   vn_wsx_upload_unlink_buffer(buf);
++   simple_mtx_unlock(&dev->wsx_upload.mutex);
++}
++
++void
++vn_wsx_upload_bind_image(struct vn_device *dev, VkDeviceMemory memory)
++{
++   VK_FROM_HANDLE(vn_device_memory, mem, memory);
++   if (mem) {
++      simple_mtx_lock(&dev->wsx_upload.mutex);
++      mem->wsx_candidate = false;
++      simple_mtx_unlock(&dev->wsx_upload.mutex);
++   }
++}
++
++void
++vn_wsx_upload_copy_source(struct vn_device *dev, VkBuffer buffer)
++{
++   VK_FROM_HANDLE(vn_buffer, buf, buffer);
++   simple_mtx_lock(&dev->wsx_upload.mutex);
++   if (buf->wsx_upload_mem)
++      buf->wsx_upload_mem->wsx_copy_source = true;
++   simple_mtx_unlock(&dev->wsx_upload.mutex);
++}
++
++static bool
++vn_wsx_upload_eligible(struct vn_device *dev,
++                       const VkMemoryAllocateInfo *info,
++                       const VkAllocationCallbacks *alloc)
++{
++   /* SectionFS maps a minimum of one 4 KiB page. Four slots bound
++    * the number of cached mappings, including in-flight allocations. */
++   const VkDeviceSize max_allocation_size = 4096;
++   if (!dev->wsx_upload.enabled || alloc || info->pNext ||
++       !info->allocationSize || info->allocationSize > max_allocation_size)
++      return false;
++
++   const VkMemoryType *type = &dev->physical_device->memory_properties
++                                  .memoryTypes[info->memoryTypeIndex];
++   const VkMemoryPropertyFlags upload_flags = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
++                                             VK_MEMORY_PROPERTY_HOST_COHERENT_BIT |
++                                             VK_MEMORY_PROPERTY_HOST_CACHED_BIT;
++   /* Device locality does not change the host mapping contract. */
++   return (type->propertyFlags & ~VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) == upload_flags;
++}
++
++static struct vn_device_memory *
++vn_wsx_upload_checkout(struct vn_device *dev, const VkMemoryAllocateInfo *info,
++                       uint64_t *start)
++{
++   struct vn_device_memory *mem = NULL;
++   simple_mtx_lock(&dev->wsx_upload.mutex);
++   *start = dev->wsx_upload.issued;
++   dev->wsx_upload.needs_proofs = true;
++
++   const unsigned count = ARRAY_SIZE(dev->wsx_upload.slots);
++   unsigned selected = count;
++   unsigned proof = count;
++   unsigned pending_matches = 0;
++   if (!dev->wsx_upload.failed && !vk_device_is_lost_no_report(&dev->base.vk)) {
++      for (unsigned i = 0; i < count; i++) {
++         const struct vn_device_memory *slot = dev->wsx_upload.slots[i].memory;
++         if (!slot || slot->base.vk.memory_type_index != info->memoryTypeIndex ||
++             slot->base.vk.size != info->allocationSize)
++            continue;
++
++         if (dev->wsx_upload.slots[i].serial <= dev->wsx_upload.completed) {
++            selected = i;
++            break;
++         }
++         pending_matches++;
++         if (dev->wsx_upload.slots[i].proof_fd >= 0 &&
++             (proof == count || dev->wsx_upload.slots[i].serial <
++                                dev->wsx_upload.slots[proof].serial))
++            proof = i;
++      }
++
++      if (selected == count && proof < count) {
++         /* FILE_INFO snapshots status without waiting. A signaled error
++          * fence does not certify that the queue completed successfully. */
++         struct sync_file_info info = { 0 };
++         dev->wsx_upload.proof_checks++;
++         if (ioctl(dev->wsx_upload.slots[proof].proof_fd,
++                   SYNC_IOC_FILE_INFO, &info) == 0 && info.status == 1) {
++            dev->wsx_upload.completed = dev->wsx_upload.slots[proof].serial;
++            dev->wsx_upload.proof_hits++;
++            selected = proof;
++         }
++      }
++   }
++
++   if (selected < count) {
++      mem = dev->wsx_upload.slots[selected].memory;
++      dev->wsx_upload.slots[selected].memory = NULL;
++      dev->wsx_upload.hits++;
++      dev->wsx_upload.deferred_hits += dev->wsx_upload.slots[selected].deferred;
++      if (dev->wsx_upload.slots[selected].proof_fd >= 0) {
++         close(dev->wsx_upload.slots[selected].proof_fd);
++         dev->wsx_upload.slots[selected].proof_fd = -1;
++      }
++   } else if (pending_matches == count) {
++      dev->wsx_upload.full_pending_misses++;
++   }
++   simple_mtx_unlock(&dev->wsx_upload.mutex);
++
++   if (mem) {
++      mem->wsx_lease_start = *start;
++      mem->wsx_bound = false;
++      mem->wsx_copy_source = false;
++      mem->map_end = 0;
++   }
++   return mem;
++}
++
++static bool
++vn_wsx_upload_retain(struct vn_device *dev, struct vn_device_memory *mem,
++                     const VkAllocationCallbacks *alloc)
++{
++   struct vn_device_memory *evicted = NULL;
++   int evicted_fd = -1;
++   bool retained = false;
++   simple_mtx_lock(&dev->wsx_upload.mutex);
++
++   /* The single queue's current serial covers all submissions that could
++    * reference this freed memory. Keep the mapping until that serial is
++    * covered by an observed permanent renderer fence. */
++   if (!alloc && mem->wsx_candidate && mem->wsx_bound && mem->wsx_copy_source &&
++       !mem->wsx_buffer && mem->base_bo && mem->base_bo->mmap_ptr &&
++       !mem->base.vk.base.object_name &&
++       !mem->bo_ring_seqno_valid && !mem->bo_roundtrip_seqno_valid &&
++       !dev->wsx_upload.failed && !vk_device_is_lost_no_report(&dev->base.vk) &&
++       dev->wsx_upload.issued > mem->wsx_lease_start) {
++      const unsigned count = ARRAY_SIZE(dev->wsx_upload.slots);
++      const uint64_t completed = dev->wsx_upload.completed;
++      const uint64_t eviction_age = 8;
++      unsigned selected = count;
++      uint64_t oldest = UINT64_MAX;
++
++      for (unsigned i = 0; i < count; i++) {
++         const struct vn_device_memory *cached = dev->wsx_upload.slots[i].memory;
++         if (!cached) {
++            selected = i;
++            break;
++         }
++
++         /* Keep pending entries and protect the active allocation class.
++          * Reclaim only cold, completed mappings from a different class. */
++         const uint64_t serial = dev->wsx_upload.slots[i].serial;
++         if (serial < oldest && serial <= completed &&
++             completed - serial >= eviction_age &&
++             (cached->base.vk.size != mem->base.vk.size ||
++              cached->base.vk.memory_type_index != mem->base.vk.memory_type_index)) {
++            selected = i;
++            oldest = serial;
++         }
++      }
++
++      if (selected < count) {
++         const uint64_t serial = dev->wsx_upload.issued;
++         const bool deferred = serial > completed;
++         evicted = dev->wsx_upload.slots[selected].memory;
++         evicted_fd = dev->wsx_upload.slots[selected].proof_fd;
++         dev->wsx_upload.slots[selected].proof_fd =
++            deferred && dev->wsx_upload.proof_serial == serial &&
++            dev->wsx_upload.proof_fd >= 0
++               ? os_dupfd_cloexec(dev->wsx_upload.proof_fd) : -1;
++         dev->wsx_upload.slots[selected].memory = mem;
++         dev->wsx_upload.slots[selected].serial = serial;
++         dev->wsx_upload.slots[selected].deferred = deferred;
++         dev->wsx_upload.retained++;
++         dev->wsx_upload.deferred += deferred;
++         dev->wsx_upload.evicted += evicted != NULL;
++         retained = true;
++      }
++   }
++
++   if (mem->wsx_buffer)
++      vn_wsx_upload_unlink_buffer(mem->wsx_buffer);
++   simple_mtx_unlock(&dev->wsx_upload.mutex);
++
++   if (evicted_fd >= 0)
++      close(evicted_fd);
++   if (evicted)
++      vn_wsx_upload_destroy_memory(dev, evicted, NULL);
++   return retained;
++}
++
+ VKAPI_ATTR VkResult VKAPI_CALL
+ vn_AllocateMemory(VkDevice device,
+                   const VkMemoryAllocateInfo *pAllocateInfo,
+@@ -362,6 +714,17 @@
+ {
+    struct vn_device *dev = vn_device_from_handle(device);
+ 
++   const bool candidate = vn_wsx_upload_eligible(dev, pAllocateInfo, pAllocator);
++   uint64_t start = 0;
++   if (candidate) {
++      struct vn_device_memory *slot =
++         vn_wsx_upload_checkout(dev, pAllocateInfo, &start);
++      if (slot) {
++         *pMemory = vn_device_memory_to_handle(slot);
++         return VK_SUCCESS;
++      }
++   }
++
+    struct vn_device_memory *mem = vk_device_memory_create(
+       &dev->base.vk, pAllocateInfo, pAllocator, sizeof(*mem));
+    if (!mem)
+@@ -393,6 +756,8 @@
+       return vn_error(dev->instance, result);
+    }
+ 
++   mem->wsx_candidate = candidate;
++   mem->wsx_lease_start = start;
+    *pMemory = vn_device_memory_to_handle(mem);
+ 
+    return VK_SUCCESS;
+@@ -410,14 +775,16 @@
+ 
+    vn_device_memory_emit_report(dev, mem, /* is_alloc */ false, VK_SUCCESS);
+ 
+-   /* ensure renderer side import still sees the resource */
+-   vn_device_memory_bo_fini(dev, mem);
++   if (dev->wsx_upload.enabled && vn_wsx_upload_retain(dev, mem, pAllocator))
++      return;
+ 
+-   if (mem->bo_roundtrip_seqno_valid)
+-      vn_ring_wait_roundtrip(dev->primary_ring, mem->bo_roundtrip_seqno);
++   /* Keep only the kernel GEM handle. The Vulkan memory and the image's
++    * acquire/release synchronization still follow the original path. */
++   if (p_atomic_read(&mem->wsx_dma_buf_image) && dev->renderer->bo_ops.keep_dma_buf &&
++       !vk_device_is_lost_no_report(&dev->base.vk))
++      dev->renderer->bo_ops.keep_dma_buf(dev->renderer, mem->base_bo);
+ 
+-   vn_device_memory_free_simple(dev, mem);
+-   vk_device_memory_destroy(&dev->base.vk, pAllocator, &mem->base.vk);
++   vn_wsx_upload_destroy_memory(dev, mem, pAllocator);
+ }
+ 
+ VKAPI_ATTR uint64_t VKAPI_CALL
+diff --git a/src/virtio/vulkan/vn_device_memory.h b/src/virtio/vulkan/vn_device_memory.h
+--- a/src/virtio/vulkan/vn_device_memory.h
++++ b/src/virtio/vulkan/vn_device_memory.h
+@@ -49,6 +49,13 @@
+ 
+    VkDeviceSize map_end;
+ 
++   bool wsx_dma_buf_image;
++   struct vn_buffer *wsx_buffer;
++   uint64_t wsx_lease_start;
++   bool wsx_candidate;
++   bool wsx_bound;
++   bool wsx_copy_source;
++
+    /* only valid when wsi platform is used */
+    struct vn_image *dedicated_img;
+ };
+@@ -68,4 +75,25 @@
+                                  int fd,
+                                  uint32_t *out_mem_type_bits);
+ 
++void
++vn_wsx_upload_init(struct vn_device *dev);
++void
++vn_wsx_upload_fini(struct vn_device *dev);
++void
++vn_wsx_upload_bind(struct vn_device *dev, const VkBindBufferMemoryInfo *info);
++void
++vn_wsx_upload_destroy_buffer(struct vn_device *dev, struct vn_buffer *buf);
++void
++vn_wsx_upload_bind_image(struct vn_device *dev, VkDeviceMemory memory);
++void
++vn_wsx_upload_copy_source(struct vn_device *dev, VkBuffer buffer);
++uint64_t
++vn_wsx_upload_begin_submit(struct vn_device *dev);
++void
++vn_wsx_upload_capture_proof(struct vn_device *dev, uint64_t serial,
++                            struct vn_renderer_sync *sync);
++
++void
++vn_wsx_upload_complete(struct vn_device *dev, uint64_t serial, VkResult result);
++
+ #endif /* VN_DEVICE_MEMORY_H */
+diff --git a/src/virtio/vulkan/vn_image.c b/src/virtio/vulkan/vn_image.c
+--- a/src/virtio/vulkan/vn_image.c
++++ b/src/virtio/vulkan/vn_image.c
+@@ -9,6 +9,7 @@
+  */
+ 
+ #include "vn_image.h"
++#include "util/os_misc.h"
+ 
+ #include "vk_format.h"
+ #include "vn_protocol_driver_image.h"
+@@ -20,6 +21,7 @@
+ #include "vn_device.h"
+ #include "vn_device_memory.h"
+ #include "vn_physical_device.h"
++#include "vn_renderer.h"
+ #include "vn_wsi.h"
+ 
+ #define IMAGE_REQS_CACHE_MAX_ENTRIES 500
+@@ -527,6 +529,99 @@
+    return &local_info->create;
+ }
+ 
++/* Normalize only the observed Chrome/ANGLE Zink canvas descriptors.
++ * Keep the renderer's exact dedicated image comparison in force.
++ */
++static bool
++vn_wsx_zink_canvas_info(const VkImageCreateInfo *info,
++                        VkExternalMemoryHandleTypeFlagBits renderer_handle_type,
++                        struct vn_image_create_info *local)
++{
++   static const VkFormat view_formats[] = {
++      VK_FORMAT_R8G8B8A8_UNORM,
++      VK_FORMAT_A8B8G8R8_SRGB_PACK32,
++      VK_FORMAT_R8G8B8A8_SRGB,
++   };
++   const VkImageUsageFlags canvas_usage =
++      VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT |
++      VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
++      VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT;
++   const VkImageUsageFlags feedback = VK_IMAGE_USAGE_ATTACHMENT_FEEDBACK_LOOP_BIT_EXT;
++   if (info->tiling != VK_IMAGE_TILING_OPTIMAL ||
++       info->imageType != VK_IMAGE_TYPE_2D ||
++       info->format != VK_FORMAT_R8G8B8A8_UNORM ||
++       info->samples != VK_SAMPLE_COUNT_1_BIT || info->mipLevels != 1 ||
++       info->arrayLayers != 1 || info->extent.depth != 1 ||
++       info->sharingMode != VK_SHARING_MODE_EXCLUSIVE ||
++       info->initialLayout != VK_IMAGE_LAYOUT_UNDEFINED)
++      return false;
++
++   const VkExternalMemoryImageCreateInfo *external = NULL;
++   const VkImageFormatListCreateInfo *formats = NULL;
++   vk_foreach_struct_const(sType, entry, info->pNext) {
++      switch (sType) {
++      case VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_IMAGE_CREATE_INFO:
++         if (external)
++            return false;
++         external = (const void *)entry;
++         break;
++      case VK_STRUCTURE_TYPE_IMAGE_FORMAT_LIST_CREATE_INFO:
++         if (formats)
++            return false;
++         formats = (const void *)entry;
++         break;
++      default:
++         return false;
++      }
++   }
++   if (!external)
++      return false;
++   const bool exporter = !formats && info->flags == 0 &&
++      info->usage == (canvas_usage | VK_IMAGE_USAGE_STORAGE_BIT);
++   const VkExternalMemoryHandleTypeFlags expected_handles =
++      VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT |
++      (exporter ? VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT : 0);
++   if (external->handleTypes != expected_handles)
++      return false;
++
++   if (formats) {
++      const bool zink = info->flags == VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT &&
++         info->usage == (canvas_usage | feedback) &&
++         formats->viewFormatCount == 2 &&
++         !memcmp(formats->pViewFormats, view_formats, 2 * sizeof(VkFormat));
++      const bool dawn_srgb =
++         info->flags == (VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT | VK_IMAGE_CREATE_ALIAS_BIT) &&
++         (info->usage | VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT) == canvas_usage &&
++         formats->viewFormatCount == 1 &&
++         formats->pViewFormats[0] == VK_FORMAT_R8G8B8A8_SRGB;
++      if (!zink && !dawn_srgb)
++         return false;
++   } else if (!exporter &&
++              !(info->flags == VK_IMAGE_CREATE_ALIAS_BIT &&
++                (info->usage == canvas_usage ||
++                 (info->usage | VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT) ==
++                    (canvas_usage | VK_IMAGE_USAGE_STORAGE_BIT) ||
++                 (info->usage & ~VK_IMAGE_USAGE_TRANSFER_SRC_BIT) ==
++                    (VK_IMAGE_USAGE_TRANSFER_DST_BIT |
++                     VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT)))) {
++      return false;
++   }
++
++   local->create = *info;
++   local->create.flags = VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT | VK_IMAGE_CREATE_ALIAS_BIT;
++   local->create.usage = canvas_usage | VK_IMAGE_USAGE_STORAGE_BIT | feedback;
++   local->create.pNext = &local->external;
++   local->external = *external;
++   local->external.handleTypes = renderer_handle_type;
++   local->external.pNext = &local->format_list;
++   local->format_list = (VkImageFormatListCreateInfo) {
++      .sType = VK_STRUCTURE_TYPE_IMAGE_FORMAT_LIST_CREATE_INFO,
++      .viewFormatCount = ARRAY_SIZE(view_formats),
++      .pViewFormats = view_formats,
++   };
++   return true;
++}
++
+ VKAPI_ATTR VkResult VKAPI_CALL
+ vn_CreateImage(VkDevice device,
+                const VkImageCreateInfo *pCreateInfo,
+@@ -600,14 +695,45 @@
+          (VkImage *)&img);
+ #endif
+    } else {
+-      struct vn_image_create_info local_info;
++      VkImageCreateInfo alias_info;
++      const VkImageUsageFlags canvas_usage =
++         VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT |
++         VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
+       if (external_info &&
+-          external_info->handleTypes != renderer_handle_type) {
++          (external_info->handleTypes & VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT) &&
++          pCreateInfo->tiling == VK_IMAGE_TILING_OPTIMAL &&
++          pCreateInfo->imageType == VK_IMAGE_TYPE_2D &&
++          pCreateInfo->format == VK_FORMAT_R8G8B8A8_UNORM &&
++          pCreateInfo->samples == VK_SAMPLE_COUNT_1_BIT &&
++          pCreateInfo->mipLevels == 1 && pCreateInfo->arrayLayers == 1 &&
++          (pCreateInfo->flags & ~VK_IMAGE_CREATE_ALIAS_BIT) == 0 &&
++          (pCreateInfo->usage & ~VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT) ==
++             canvas_usage &&
++          os_get_option("WSX_VENUS_PROBE_CANVAS_ALIAS")) {
++         alias_info = *pCreateInfo;
++         alias_info.flags |= VK_IMAGE_CREATE_ALIAS_BIT;
++         alias_info.usage |= VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT;
++         pCreateInfo = &alias_info;
++      }
++      struct vn_image_create_info local_info;
++      const bool wsx_shared_canvas = os_get_option("WSX_VENUS_PROBE_ZINK_CANVAS") &&
++         vn_wsx_zink_canvas_info(pCreateInfo, renderer_handle_type, &local_info);
++      if (wsx_shared_canvas) {
++         pCreateInfo = &local_info.create;
++      } else if (external_info &&
++                 external_info->handleTypes != renderer_handle_type) {
+          pCreateInfo = vn_image_fix_create_info(
+             pCreateInfo, renderer_handle_type, &local_info);
+       }
+ 
+       result = vn_image_create(dev, pCreateInfo, alloc, &img);
++      if (result == VK_SUCCESS && wsx_shared_canvas) {
++         /* The physical driver may stop preferring dedicated allocations for
++          * smaller images. Chromium's Opaque FD import consults this preference
++          * and WSX requires the imported allocation to name the matching image.
++          */
++         img->requirements[0].dedicated.prefersDedicatedAllocation = VK_TRUE;
++      }
+    }
+ 
+    if (result != VK_SUCCESS)
+@@ -722,6 +848,11 @@
+ {
+    struct vn_device *dev = vn_device_from_handle(device);
+ 
++   if (dev->wsx_upload.enabled) {
++      for (uint32_t i = 0; i < bindInfoCount; i++)
++         vn_wsx_upload_bind_image(dev, pBindInfos[i].memory);
++   }
++
+    for (uint32_t i = 0; i < bindInfoCount; i++) {
+       if (pBindInfos[i].memory == VK_NULL_HANDLE)
+          return vn_image_bind_wsi_memory(dev, bindInfoCount, pBindInfos);
+@@ -731,6 +862,24 @@
+                                pBindInfos);
+ 
+    for (uint32_t i = 0; i < bindInfoCount; i++) {
++      if (dev->renderer->bo_ops.keep_dma_buf && !pBindInfos[i].pNext &&
++          !pBindInfos[i].memoryOffset) {
++         VK_FROM_HANDLE(vn_device_memory, mem, pBindInfos[i].memory);
++         VK_FROM_HANDLE(vn_image, img, pBindInfos[i].image);
++         const VkExternalMemoryHandleTypeFlags fd_types =
++            VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT |
++            VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT;
++         const VkImageCreateFlags forbidden =
++            VK_IMAGE_CREATE_DISJOINT_BIT | VK_IMAGE_CREATE_PROTECTED_BIT |
++            VK_IMAGE_CREATE_SPARSE_BINDING_BIT;
++         if (mem->base_bo && (mem->base.vk.import_handle_type & fd_types) &&
++             !mem->base.vk.export_handle_types && !mem->base.vk.alloc_flags &&
++             (img->base.vk.external_handle_types & fd_types) &&
++             !(img->base.vk.create_flags & forbidden) &&
++             img->base.vk.image_type == VK_IMAGE_TYPE_2D &&
++             img->base.vk.samples == VK_SAMPLE_COUNT_1_BIT)
++            p_atomic_set(&mem->wsx_dma_buf_image, true);
++      }
+       const VkBindMemoryStatus *bind_status =
+          vk_find_struct((void *)pBindInfos[i].pNext, BIND_MEMORY_STATUS);
+       if (bind_status)
+diff --git a/src/virtio/vulkan/vn_physical_device.c b/src/virtio/vulkan/vn_physical_device.c
+--- a/src/virtio/vulkan/vn_physical_device.c
++++ b/src/virtio/vulkan/vn_physical_device.c
+@@ -17,6 +17,7 @@
+ #include "util/os_misc.h"
+ #include "vk_android.h"
+ #include "vk_common_entrypoints.h"
++#include "vk_format.h"
+ #include "vn_protocol_driver_device.h"
+ 
+ #include "vn_android.h"
+@@ -1147,6 +1148,10 @@
+ #if !DETECT_OS_WINDOWS
+       physical_dev->external_binary_semaphore_handles =
+          VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_SYNC_FD_BIT;
++      const char *opaque_sync = os_get_option("WSX_VENUS_OPAQUE_SEMAPHORE");
++      if (opaque_sync && !strcmp(opaque_sync, "1"))
++         physical_dev->external_binary_semaphore_handles |=
++            VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_OPAQUE_FD_BIT;
+ #endif
+    }
+ }
+@@ -1165,7 +1170,7 @@
+        VK_EXTERNAL_FENCE_HANDLE_TYPE_SYNC_FD_BIT)
+       exts->KHR_external_fence_fd = true;
+ 
+-   if (physical_dev->external_binary_semaphore_handles ==
++   if (physical_dev->external_binary_semaphore_handles &
+        VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_SYNC_FD_BIT)
+       exts->KHR_external_semaphore_fd = true;
+ 
+@@ -2197,10 +2202,66 @@
+ }
+ 
+ static inline void
+-vn_sanitize_format_properties(VkFormat format,
++vn_sanitize_format_properties(const struct vn_physical_device *physical_dev,
++                              VkFormat format,
+                               VkFormatProperties *props,
+-                              VkFormatProperties3 *props3)
++                              VkFormatProperties3 *props3,
++                              void *pnext)
+ {
++   const struct vk_device_extension_table *extensions =
++      &physical_dev->base.vk.supported_extensions;
++   VkFormatFeatureFlags hidden_video_features = 0;
++
++   /* The renderer can expose codecs that the Venus guest cannot use. */
++   if (!extensions->KHR_video_decode_queue) {
++      hidden_video_features |= VK_FORMAT_FEATURE_VIDEO_DECODE_OUTPUT_BIT_KHR |
++                               VK_FORMAT_FEATURE_VIDEO_DECODE_DPB_BIT_KHR;
++   }
++   if (!extensions->KHR_video_encode_queue) {
++      hidden_video_features |= VK_FORMAT_FEATURE_VIDEO_ENCODE_INPUT_BIT_KHR |
++                               VK_FORMAT_FEATURE_VIDEO_ENCODE_DPB_BIT_KHR;
++   }
++
++   props->linearTilingFeatures &= ~hidden_video_features;
++   props->optimalTilingFeatures &= ~hidden_video_features;
++   if (props3) {
++      const VkFormatFeatureFlags2 hidden_video_features2 = hidden_video_features;
++      props3->linearTilingFeatures &= ~hidden_video_features2;
++      props3->optimalTilingFeatures &= ~hidden_video_features2;
++   }
++
++   /* Vector atomics require an extension exposed by the guest, not just
++    * atomic format bits reported by the renderer. */
++   const bool vector_atomics = extensions->NV_shader_atomic_float16_vector &&
++      physical_dev->base.vk.supported_features.shaderFloat16VectorAtomics &&
++      (format == VK_FORMAT_R16G16_SFLOAT ||
++       format == VK_FORMAT_R16G16B16A16_SFLOAT);
++   if (!vector_atomics && vk_format_get_nr_components(format) > 1) {
++      props->linearTilingFeatures &= ~VK_FORMAT_FEATURE_STORAGE_IMAGE_ATOMIC_BIT;
++      props->optimalTilingFeatures &= ~VK_FORMAT_FEATURE_STORAGE_IMAGE_ATOMIC_BIT;
++      props->bufferFeatures &= ~VK_FORMAT_FEATURE_STORAGE_TEXEL_BUFFER_ATOMIC_BIT;
++      if (props3) {
++         props3->linearTilingFeatures &= ~VK_FORMAT_FEATURE_2_STORAGE_IMAGE_ATOMIC_BIT;
++         props3->optimalTilingFeatures &= ~VK_FORMAT_FEATURE_2_STORAGE_IMAGE_ATOMIC_BIT;
++         props3->bufferFeatures &= ~VK_FORMAT_FEATURE_2_STORAGE_TEXEL_BUFFER_ATOMIC_BIT;
++      }
++
++      VkDrmFormatModifierPropertiesListEXT *modifiers =
++         vk_find_struct(pnext, DRM_FORMAT_MODIFIER_PROPERTIES_LIST_EXT);
++      if (modifiers && modifiers->pDrmFormatModifierProperties) {
++         for (uint32_t i = 0; i < modifiers->drmFormatModifierCount; i++)
++            modifiers->pDrmFormatModifierProperties[i].drmFormatModifierTilingFeatures &=
++               ~VK_FORMAT_FEATURE_STORAGE_IMAGE_ATOMIC_BIT;
++      }
++      VkDrmFormatModifierPropertiesList2EXT *modifiers2 =
++         vk_find_struct(pnext, DRM_FORMAT_MODIFIER_PROPERTIES_LIST_2_EXT);
++      if (modifiers2 && modifiers2->pDrmFormatModifierProperties) {
++         for (uint32_t i = 0; i < modifiers2->drmFormatModifierCount; i++)
++            modifiers2->pDrmFormatModifierProperties[i].drmFormatModifierTilingFeatures &=
++               ~VK_FORMAT_FEATURE_2_STORAGE_IMAGE_ATOMIC_BIT;
++      }
++   }
++
+    // YCbCr formats only support a subset of format feature flags
+    static const VkFormatFeatureFlags allowed_ycbcr_feats =
+       VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT |
+@@ -2278,7 +2339,8 @@
+ 
+    vn_call_vkGetPhysicalDeviceFormatProperties2(ring, physicalDevice, format,
+                                                 pFormatProperties);
+-   vn_sanitize_format_properties(format, props, props3);
++   vn_sanitize_format_properties(physical_dev, format, props, props3,
++                                 pFormatProperties->pNext);
+ 
+    simple_mtx_lock(&physical_dev->mutex);
+    if (entry && !entry->valid) {
+@@ -2777,6 +2839,26 @@
+    const VkExternalMemoryHandleTypeFlags supported_handle_types =
+       physical_dev->external_memory.supported_handle_types;
+ 
++   /* A renderer can accept linear color attachments through a private
++    * extension that Venus does not expose. Use the guest's format features
++    * for linear queries and keep DRM modifier queries on the renderer path.
++    */
++   if (pImageFormatInfo->tiling == VK_IMAGE_TILING_LINEAR &&
++       (pImageFormatInfo->usage & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT)) {
++      VkFormatProperties2 format_props = {
++         .sType = VK_STRUCTURE_TYPE_FORMAT_PROPERTIES_2,
++      };
++      vn_GetPhysicalDeviceFormatProperties2(physicalDevice,
++                                            pImageFormatInfo->format,
++                                            &format_props);
++      if (!(format_props.formatProperties.linearTilingFeatures &
++            VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT)) {
++         pImageFormatProperties->imageFormatProperties =
++            (VkImageFormatProperties){0};
++         return vn_error(physical_dev->instance, VK_ERROR_FORMAT_NOT_SUPPORTED);
++      }
++   }
++
+    const struct wsi_image_create_info *wsi_info = vk_find_struct_const(
+       pImageFormatInfo->pNext, WSI_IMAGE_CREATE_INFO_MESA);
+    if (wsi_info &&
+@@ -2815,7 +2897,20 @@
+       if (renderer_handle_type ==
+              VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT &&
+           pImageFormatInfo->tiling !=
+-             VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT) {
++             VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT &&
++          !(external_info->handleType == VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT &&
++            pImageFormatInfo->tiling == VK_IMAGE_TILING_OPTIMAL &&
++            os_get_option("WSX_VENUS_PROBE_OPTIMAL_OPAQUE_IMAGE"))) {
++         if (os_get_option("WSX_VENUS_TRACE_EXTERNAL_IMAGES")) {
++            fprintf(stderr,
++                    "WSX Venus rejected external image: format=%u tiling=%u usage=0x%x flags=0x%x requested=0x%x transport=0x%x\n",
++                    (unsigned)pImageFormatInfo->format,
++                    (unsigned)pImageFormatInfo->tiling,
++                    (unsigned)pImageFormatInfo->usage,
++                    (unsigned)pImageFormatInfo->flags,
++                    (unsigned)external_info->handleType,
++                    (unsigned)renderer_handle_type);
++         }
+          return vn_error(physical_dev->instance,
+                          VK_ERROR_FORMAT_NOT_SUPPORTED);
+       }
+@@ -2999,9 +3094,10 @@
+          ? physical_dev->external_binary_semaphore_handles
+          : physical_dev->external_timeline_semaphore_handles;
+    if (pExternalSemaphoreInfo->handleType & valid_handles) {
+-      pExternalSemaphoreProperties->compatibleHandleTypes = valid_handles;
++      pExternalSemaphoreProperties->compatibleHandleTypes =
++         pExternalSemaphoreInfo->handleType;
+       pExternalSemaphoreProperties->exportFromImportedHandleTypes =
+-         valid_handles;
++         pExternalSemaphoreInfo->handleType;
+       pExternalSemaphoreProperties->externalSemaphoreFeatures =
+          VK_EXTERNAL_SEMAPHORE_FEATURE_EXPORTABLE_BIT |
+          VK_EXTERNAL_SEMAPHORE_FEATURE_IMPORTABLE_BIT;
+diff --git a/src/virtio/vulkan/vn_queue.c b/src/virtio/vulkan/vn_queue.c
+--- a/src/virtio/vulkan/vn_queue.c
++++ b/src/virtio/vulkan/vn_queue.c
+@@ -42,6 +42,8 @@
+    };
+    VkFence fence_handle;
+    bool can_feedback;
++   struct vn_wsx_fence_key traced_dependency;
++   VkSemaphore sectionfs_dependency_semaphore;
+ 
+    union {
+       /* Bitmask exists for testing if any field is set. */
+@@ -945,13 +947,27 @@
+ 
+    struct vk_queue *queue_vk = vk_queue_from_handle(submit->queue_handle);
+    VkDevice dev_handle = vk_device_to_handle(queue_vk->base.device);
++   struct vn_device *dev = vn_device_from_handle(dev_handle);
++   submit->traced_dependency = (struct vn_wsx_fence_key){ 0 };
+ 
+    uint32_t j = 0;
+    const uint32_t wait_count = vn_get_wait_semaphore_count(submit);
+    for (uint32_t i = 0; i < wait_count; i++) {
+       VkSemaphore sem_handle = vn_get_wait_semaphore(submit, i);
+       if (vn_wait_semaphore_is_sync_fd(sem_handle)) {
+-         if (!vn_semaphore_wait_sync_fd(dev_handle, sem_handle))
++         const bool admit = dev->renderer->info.has_sectionfs_dependency_admission &&
++                            !VN_PERF(NO_ASYNC_QUEUE_SUBMIT) &&
++                            (submit->batch_type == VK_STRUCTURE_TYPE_SUBMIT_INFO ||
++                             submit->batch_type == VK_STRUCTURE_TYPE_SUBMIT_INFO_2) &&
++                            vn_get_cmd_count(submit) > 0;
++         if (wait_count == 1 && (admit || dev->renderer->info.trace_sectionfs_fence_key) &&
++             (submit->batch_type == VK_STRUCTURE_TYPE_SUBMIT_INFO ||
++              submit->batch_type == VK_STRUCTURE_TYPE_SUBMIT_INFO_2))
++            vn_semaphore_query_wsx_fence_key(dev_handle, sem_handle,
++                                            &submit->traced_dependency);
++         if (admit && submit->traced_dependency.id)
++            submit->sectionfs_dependency_semaphore = sem_handle;
++         else if (!vn_semaphore_wait_sync_fd(dev_handle, sem_handle))
+             return VK_ERROR_DEVICE_LOST;
+ 
+          /* drop the sync fd semaphore */
+@@ -1194,6 +1210,44 @@
+       }
+    }
+ 
++   if (submit->sectionfs_dependency_semaphore) {
++      VkDevice device = vn_device_to_handle(dev);
++      /* A guest fence needs to remain attached to the native submit. */
++      if (submit->fence_handle) {
++         if (!vn_semaphore_wait_sync_fd(device, submit->sectionfs_dependency_semaphore))
++            return VK_ERROR_DEVICE_LOST;
++      } else {
++         const bool submit2 = submit->batch_type == VK_STRUCTURE_TYPE_SUBMIT_INFO_2;
++         const size_t size = submit2 ?
++            vn_sizeof_vkQueueSubmit2(submit->queue_handle, batch_count,
++                                    submit->submit2_batch, VK_NULL_HANDLE) :
++            vn_sizeof_vkQueueSubmit(submit->queue_handle, batch_count,
++                                   submit->submit_batch, VK_NULL_HANDLE);
++         void *data = malloc(size);
++         if (!data)
++            return VK_ERROR_OUT_OF_HOST_MEMORY;
++
++         struct vn_cs_encoder enc = VN_CS_ENCODER_INITIALIZER_LOCAL(data, size);
++         if (submit2)
++            vn_encode_vkQueueSubmit2(&enc, 0, submit->queue_handle, batch_count,
++                                    submit->submit2_batch, VK_NULL_HANDLE);
++         else
++            vn_encode_vkQueueSubmit(&enc, 0, submit->queue_handle, batch_count,
++                                   submit->submit_batch, VK_NULL_HANDLE);
++         vn_cs_encoder_commit(&enc);
++         const uint64_t queue_id = vn_cs_handle_load_id(
++            (const void **)&submit->queue_handle, VK_OBJECT_TYPE_QUEUE);
++         const uint32_t opcode = submit2 ? VK_COMMAND_TYPE_vkQueueSubmit2_EXT
++                                         : VK_COMMAND_TYPE_vkQueueSubmit_EXT;
++         VkResult result = vn_ring_submit_sectionfs_dependency(
++            dev->primary_ring, &enc, &submit->traced_dependency, queue_id, opcode,
++            device, submit->sectionfs_dependency_semaphore, &queue->ring_seqno);
++         free(data);
++         queue->ring_seqno_valid = result == VK_SUCCESS;
++         return result;
++      }
++   }
++
+    struct vn_ring_submit_command ring_submit;
+    if (submit->batch_type == VK_STRUCTURE_TYPE_SUBMIT_INFO_2) {
+       vn_submit_vkQueueSubmit2(dev->primary_ring, 0, submit->queue_handle,
+@@ -1233,6 +1287,15 @@
+       .ring_idx = queue->ring_idx,
+    };
+ 
++   if (dev->renderer->info.has_sectionfs_submit_ack && queue->ring_idx &&
++       queue->ring_seqno_valid) {
++      const VkResult result = vn_ring_submit_sectionfs_ack(
++         dev->primary_ring, &batch, queue->ring_seqno, &queue->roundtrip_seqno,
++         submit->traced_dependency.id ? &submit->traced_dependency : NULL);
++      queue->roundtrip_seqno_valid = result == VK_SUCCESS;
++      return result;
++   }
++
+    uint32_t local_data[8];
+    struct vn_cs_encoder local_enc =
+       VN_CS_ENCODER_INITIALIZER_LOCAL(local_data, sizeof(local_data));
+@@ -1262,17 +1325,43 @@
+    struct vn_device *dev = vn_device_from_vk(queue->base.vk.base.device);
+    VkResult result;
+ 
++   /* Preparation consumes fence_handle when it extracts the renderer sync. */
++   struct vn_fence *fence = vn_fence_from_handle(submit->fence_handle);
+    result = vn_queue_submission_prepare_submit(submit);
+-   if (result != VK_SUCCESS)
++   if (result != VK_SUCCESS) {
++      vn_wsx_upload_complete(dev, 0, result);
+       return vn_error(dev->instance, result);
++   }
++
++   const uint64_t serial =
++      dev->wsx_upload.enabled ? vn_wsx_upload_begin_submit(dev) : 0;
++   if (serial && fence && fence->payload == &fence->permanent &&
++       fence->payload->type == VN_SYNC_TYPE_SYNC)
++      p_atomic_set(&fence->wsx_upload_serial, serial);
+ 
+    result = vn_queue_submission_do_submit(submit);
+    if (result != VK_SUCCESS)
+       goto out_cleanup;
+ 
+    result = vn_queue_submission_signal_syncs(submit);
++   if (result == VK_SUCCESS && serial && fence &&
++       fence->payload == &fence->permanent &&
++       fence->payload->type == VN_SYNC_TYPE_SYNC &&
++       dev->renderer->info.has_sectionfs_submit_ack &&
++       dev->renderer->info.has_timeline_sync && queue->ring_idx) {
++      /* The fd must name the sync attached to this successful submission. */
++      for (uint32_t i = 0; i < submit->sync_count; i++) {
++         if (submit->temp.syncs[i] == fence->payload->sync &&
++             submit->temp.sync_vals[i] == 1) {
++            vn_wsx_upload_capture_proof(dev, serial, fence->payload->sync);
++            break;
++         }
++      }
++   }
+ 
+ out_cleanup:
++   if (result != VK_SUCCESS)
++      vn_wsx_upload_complete(dev, 0, result);
+    vn_queue_submission_cleanup(submit);
+    return vn_result(dev->instance, result);
+ }
+diff --git a/src/virtio/vulkan/vn_renderer.h b/src/virtio/vulkan/vn_renderer.h
+--- a/src/virtio/vulkan/vn_renderer.h
++++ b/src/virtio/vulkan/vn_renderer.h
+@@ -68,6 +68,10 @@
+    bool has_external_sync;
+    bool has_timeline_sync;
+    bool has_implicit_fencing;
++   bool has_sectionfs_submit_ack;
++   bool trace_sectionfs_fence_key;
++   bool has_sectionfs_dependency_admission;
++   bool has_sectionfs_async_sync_file_export;
+    bool has_guest_vram;
+ 
+    uint32_t max_timeline_count;
+@@ -153,6 +157,9 @@
+ 
+    bool (*destroy)(struct vn_renderer *renderer, struct vn_renderer_bo *bo);
+ 
++   void (*keep_dma_buf)(struct vn_renderer *renderer, struct vn_renderer_bo *bo);
++   void (*trim_dma_bufs)(struct vn_renderer *renderer);
++
+    int (*export_dma_buf)(struct vn_renderer *renderer,
+                          struct vn_renderer_bo *bo);
+ 
+@@ -174,7 +181,16 @@
+                       VkDeviceSize size);
+ };
+ 
++struct vn_wsx_fence_key {
++   uint32_t context;
++   uint32_t ring;
++   uint64_t id;
++};
++
+ struct vn_renderer_sync_ops {
++   bool (*query_wsx_fence_key)(struct vn_renderer *renderer, int fd,
++                              struct vn_wsx_fence_key *key);
++
+    VkResult (*create)(struct vn_renderer *renderer,
+                       uint64_t initial_val,
+                       struct vn_renderer_sync **out_sync);
+diff --git a/src/virtio/vulkan/vn_renderer_virtgpu.c b/src/virtio/vulkan/vn_renderer_virtgpu.c
+--- a/src/virtio/vulkan/vn_renderer_virtgpu.c
++++ b/src/virtio/vulkan/vn_renderer_virtgpu.c
+@@ -5,6 +5,7 @@
+ 
+ #include <errno.h>
+ #include <fcntl.h>
++#include <stdio.h>
+ #include <sys/mman.h>
+ #include <sys/stat.h>
+ #include <unistd.h>
+@@ -51,6 +52,9 @@
+    struct vn_renderer_bo base;
+    uint32_t gem_handle;
+    uint32_t blob_flags;
++   bool cacheable_dma_buf;
++   bool dma_buf_idle;
++   uint32_t imported_blob_size;
+ };
+ 
+ struct virtgpu {
+@@ -90,6 +94,12 @@
+    struct util_sparse_array bo_array;
+ 
+    mtx_t dma_buf_import_mutex;
++   struct virtgpu_bo *idle_dma_bufs[4];
++   unsigned idle_dma_buf_count;
++   unsigned dma_buf_cache_hits;
++   unsigned dma_buf_cache_retained;
++   bool dma_buf_cache_enabled;
++   bool dma_buf_cache_stats;
+ 
+    struct vn_renderer_shmem_cache shmem_cache;
+ 
+@@ -355,6 +365,30 @@
+    return ret ? -1 : fd;
+ }
+ 
++struct vn_wsx_fence_key_ioctl {
++   int32_t fd;
++   uint32_t flags;
++   struct vn_wsx_fence_key key;
++};
++
++#define VN_DRM_IOCTL_WSX_FENCE_KEY \
++   DRM_IOWR(DRM_COMMAND_BASE + 0x0f, struct vn_wsx_fence_key_ioctl)
++
++static bool
++virtgpu_query_wsx_fence_key(struct vn_renderer *renderer, int fd,
++                          struct vn_wsx_fence_key *key)
++{
++   struct virtgpu *gpu = (struct virtgpu *)renderer;
++   struct vn_wsx_fence_key_ioctl args = { .fd = fd };
++   if (fd < 0 || virtgpu_ioctl(gpu, VN_DRM_IOCTL_WSX_FENCE_KEY, &args))
++      return false;
++   if (!args.key.context || !args.key.ring || args.key.ring >= 64 ||
++       !args.key.id)
++      return false;
++   *key = args.key;
++   return true;
++}
++
+ static void
+ virtgpu_sync_destroy(struct vn_renderer *renderer,
+                      struct vn_renderer_sync *sync)
+@@ -486,6 +520,55 @@
+              : -1;
+ }
+ 
++/* The caller holds dma_buf_import_mutex. Clear the name before GEM_CLOSE
++ * so later imports cannot reuse the sparse-array entry with stale metadata. */
++static void
++virtgpu_close_bo_locked(struct virtgpu *gpu, struct virtgpu_bo *bo)
++{
++   assert(!vn_refcount_is_valid(&bo->base.refcount));
++   assert(bo->gem_handle);
++   if (bo->base.mmap_ptr)
++      munmap(bo->base.mmap_ptr, bo->base.mmap_size);
++
++   const uint32_t gem_handle = bo->gem_handle;
++   bo->gem_handle = 0;
++   bo->dma_buf_idle = false;
++   virtgpu_ioctl_gem_close(gpu, gem_handle);
++}
++
++static void
++virtgpu_keep_dma_buf(struct vn_renderer *renderer, struct vn_renderer_bo *_bo)
++{
++   struct virtgpu *gpu = (struct virtgpu *)renderer;
++   struct virtgpu_bo *bo = (struct virtgpu_bo *)_bo;
++
++   mtx_lock(&gpu->dma_buf_import_mutex);
++   /* Four non-mappable imported blobs of at most 16 MiB each. */
++   if (bo->imported_blob_size && bo->imported_blob_size <= (16u << 20) &&
++       !(bo->blob_flags & VIRTGPU_BLOB_FLAG_USE_MAPPABLE))
++      bo->cacheable_dma_buf = true;
++   mtx_unlock(&gpu->dma_buf_import_mutex);
++}
++
++static void
++virtgpu_trim_dma_bufs(struct vn_renderer *renderer)
++{
++   struct virtgpu *gpu = (struct virtgpu *)renderer;
++
++   mtx_lock(&gpu->dma_buf_import_mutex);
++   for (unsigned i = 0; i < gpu->idle_dma_buf_count; i++)
++      virtgpu_close_bo_locked(gpu, gpu->idle_dma_bufs[i]);
++   gpu->idle_dma_buf_count = 0;
++   if (gpu->dma_buf_cache_stats &&
++       (gpu->dma_buf_cache_hits || gpu->dma_buf_cache_retained)) {
++      fprintf(stderr, "WSX Venus DMA-BUF cache hits=%u retained=%u\n",
++              gpu->dma_buf_cache_hits, gpu->dma_buf_cache_retained);
++      gpu->dma_buf_cache_hits = 0;
++      gpu->dma_buf_cache_retained = 0;
++   }
++   mtx_unlock(&gpu->dma_buf_import_mutex);
++}
++
+ static bool
+ virtgpu_bo_destroy(struct vn_renderer *renderer, struct vn_renderer_bo *_bo)
+ {
+@@ -499,22 +582,28 @@
+     * another thread has imported and unref to destroy the bo first before the
+     * bo_destroy wakes up on this thread.
+     */
+-   if (vn_refcount_is_valid(&bo->base.refcount) || !bo->gem_handle) {
++   if (vn_refcount_is_valid(&bo->base.refcount) || !bo->gem_handle ||
++       bo->dma_buf_idle) {
+       mtx_unlock(&gpu->dma_buf_import_mutex);
+       return false;
+    }
+ 
+-   if (bo->base.mmap_ptr)
+-      munmap(bo->base.mmap_ptr, bo->base.mmap_size);
++   if (bo->cacheable_dma_buf && !bo->base.mmap_ptr) {
++      if (gpu->idle_dma_buf_count == ARRAY_SIZE(gpu->idle_dma_bufs)) {
++         virtgpu_close_bo_locked(gpu, gpu->idle_dma_bufs[0]);
++         gpu->idle_dma_buf_count--;
++         memmove(gpu->idle_dma_bufs, gpu->idle_dma_bufs + 1,
++                 gpu->idle_dma_buf_count * sizeof(gpu->idle_dma_bufs[0]));
++      }
++      bo->dma_buf_idle = true;
++      bo->cacheable_dma_buf = false;
++      gpu->idle_dma_bufs[gpu->idle_dma_buf_count++] = bo;
++      gpu->dma_buf_cache_retained++;
++      mtx_unlock(&gpu->dma_buf_import_mutex);
++      return false;
++   }
+ 
+-   /* Set gem_handle to 0 to indicate that the bo is invalid. Must be set
+-    * before closing gem handle. Otherwise the same gem handle can be reused
+-    * by another newly created bo and unexpectedly gotten zero'ed out the
+-    * tracked gem handle.
+-    */
+-   const uint32_t gem_handle = bo->gem_handle;
+-   bo->gem_handle = 0;
+-   virtgpu_ioctl_gem_close(gpu, gem_handle);
++   virtgpu_close_bo_locked(gpu, bo);
+ 
+    mtx_unlock(&gpu->dma_buf_import_mutex);
+ 
+@@ -603,7 +692,7 @@
+    /* we check bo->gem_handle instead of bo->refcount because bo->refcount
+     * might only be memset to 0 and is not considered initialized in theory
+     */
+-   if (bo->gem_handle == gem_handle) {
++   if (bo->gem_handle == gem_handle && !bo->dma_buf_idle) {
+       if (bo->base.mmap_size < mmap_size) {
+          vn_log(
+             gpu->instance,
+@@ -623,6 +712,18 @@
+        */
+       vn_refcount_fetch_add_relaxed(&bo->base.refcount, 1);
+    } else {
++      if (bo->dma_buf_idle) {
++         /* PRIME returned this live GEM handle and the ioctl above validated
++          * the resource again. Reinitialize mapping permissions for this import. */
++         unsigned i = 0;
++         while (i < gpu->idle_dma_buf_count && gpu->idle_dma_bufs[i] != bo)
++            i++;
++         assert(i < gpu->idle_dma_buf_count);
++         gpu->idle_dma_buf_count--;
++         memmove(gpu->idle_dma_bufs + i, gpu->idle_dma_bufs + i + 1,
++                 (gpu->idle_dma_buf_count - i) * sizeof(gpu->idle_dma_bufs[0]));
++         gpu->dma_buf_cache_hits++;
++      }
+       *bo = (struct virtgpu_bo){
+          .base = {
+             .refcount = VN_REFCOUNT_INIT(1),
+@@ -631,6 +732,7 @@
+          },
+          .gem_handle = gem_handle,
+          .blob_flags = blob_flags,
++         .imported_blob_size = info.blob_mem ? info.size : 0,
+       };
+    }
+ 
+@@ -931,6 +1033,9 @@
+ {
+    struct virtgpu *gpu = (struct virtgpu *)renderer;
+ 
++   if (gpu->dma_buf_cache_enabled)
++      virtgpu_trim_dma_bufs(renderer);
++
+    vn_renderer_shmem_cache_fini(&gpu->shmem_cache);
+ 
+    if (gpu->sync)
+@@ -1014,9 +1119,38 @@
+    gpu->capset.id = VIRTGPU_DRM_CAPSET_VENUS;
+    gpu->capset.version = 0;
+ 
++   struct {
++      struct virgl_renderer_capset_venus standard;
++      char sectionfs_submit_ack[8];
++      char sectionfs_fence_key[8];
++      char sectionfs_dependency_admission[8];
++   } caps = { 0 };
+    const int ret =
+       virtgpu_ioctl_get_caps(gpu, gpu->capset.id, gpu->capset.version,
+-                             &gpu->capset.data, sizeof(gpu->capset.data));
++                            &caps, sizeof(caps));
++   gpu->capset.data = caps.standard;
++
++   const char *merge_ack = getenv("WSX_VENUS_MERGE_SUBMIT_ACK");
++   gpu->base.info.has_sectionfs_submit_ack =
++      merge_ack && !strcmp(merge_ack, "1") &&
++      !memcmp(caps.sectionfs_submit_ack, "WSXQACK1", sizeof(caps.sectionfs_submit_ack));
++   const char *admit = getenv("WSX_VENUS_DEPENDENCY_ADMISSION");
++   gpu->base.info.has_sectionfs_dependency_admission =
++      (!admit || strcmp(admit, "0")) &&
++      gpu->base.info.has_sectionfs_submit_ack &&
++      !memcmp(caps.sectionfs_dependency_admission, "WSXADMT1",
++              sizeof(caps.sectionfs_dependency_admission));
++   /* Explicit-sync consumers can accept a pending sync_file. Keep the
++    * synchronous export for callers that depend on implicit synchronization. */
++   const char *async_export = getenv("WSX_VENUS_ASYNC_SYNC_FILE_EXPORT");
++   gpu->base.info.has_sectionfs_async_sync_file_export =
++      async_export && !strcmp(async_export, "1") &&
++      !memcmp(caps.sectionfs_fence_key, "WSXFDID1", sizeof(caps.sectionfs_fence_key));
++   const char *trace_key = getenv("WSX_VENUS_TRACE_FENCE_KEY");
++   gpu->base.info.trace_sectionfs_fence_key =
++      gpu->base.info.has_sectionfs_submit_ack &&
++      trace_key && !strcmp(trace_key, "1") &&
++      !memcmp(caps.sectionfs_fence_key, "WSXFDID1", sizeof(caps.sectionfs_fence_key));
+    if (ret) {
+       if (VN_DEBUG(INIT)) {
+          vn_log(gpu->instance, "failed to get venus v%d capset: %s",
+@@ -1257,6 +1391,14 @@
+       virtgpu_bo_create_from_device_memory;
+    gpu->base.bo_ops.create_from_dma_buf = virtgpu_bo_create_from_dma_buf;
+    gpu->base.bo_ops.destroy = virtgpu_bo_destroy;
++   const char *dma_buf_reuse = getenv("WSX_VENUS_DMA_BUF_REUSE");
++   gpu->dma_buf_cache_enabled = dma_buf_reuse && !strcmp(dma_buf_reuse, "1");
++   if (gpu->dma_buf_cache_enabled) {
++      const char *stats = getenv("WSX_VENUS_DMA_BUF_REUSE_STATS");
++      gpu->dma_buf_cache_stats = stats && !strcmp(stats, "1");
++      gpu->base.bo_ops.keep_dma_buf = virtgpu_keep_dma_buf;
++      gpu->base.bo_ops.trim_dma_bufs = virtgpu_trim_dma_bufs;
++   }
+    gpu->base.bo_ops.export_dma_buf = virtgpu_bo_export_dma_buf;
+    gpu->base.bo_ops.export_sync_file =
+       vn_renderer_bo_export_sync_file_internal;
+@@ -1264,6 +1406,7 @@
+    gpu->base.bo_ops.flush = virtgpu_bo_flush;
+    gpu->base.bo_ops.invalidate = virtgpu_bo_invalidate;
+ 
++   gpu->base.sync_ops.query_wsx_fence_key = virtgpu_query_wsx_fence_key;
+    gpu->base.sync_ops.create = virtgpu_sync_create;
+    gpu->base.sync_ops.create_from_syncobj = virtgpu_sync_create_from_syncobj;
+    gpu->base.sync_ops.destroy = virtgpu_sync_destroy;
+diff --git a/src/virtio/vulkan/vn_ring.c b/src/virtio/vulkan/vn_ring.c
+--- a/src/virtio/vulkan/vn_ring.c
++++ b/src/virtio/vulkan/vn_ring.c
+@@ -12,8 +12,10 @@
+ #include "vn_protocol_driver_transport.h"
+ 
+ #include "vn_cs.h"
+-#include "vn_instance.h"
+ #include "vn_renderer.h"
++#include "vn_renderer_util.h"
++#include "vn_instance.h"
++#include "vn_sync.h"
+ 
+ #define VN_RING_IDLE_TIMEOUT_NS (1ull * 1000 * 1000)
+ 
+@@ -42,6 +44,7 @@
+ 
+    struct vn_ring_shared shared;
+    uint32_t cur;
++   uint64_t submit_offset;
+ 
+    /* This mutex ensures below:
+     * - atomic of ring submission
+@@ -142,6 +145,7 @@
+    }
+ 
+    ring->cur += size;
++   ring->submit_offset += size;
+ }
+ 
+ static bool
+@@ -627,6 +631,26 @@
+    return upload;
+ }
+ 
++static void
++vn_ring_publish_prepared(struct vn_ring *ring, struct vn_ring_submission *submit,
++                         uint32_t *ring_seqno)
++{
++   uint32_t seqno;
++   const bool notify =
++      vn_ring_submit_internal(ring, submit->submit, submit->cs, &seqno);
++   if (notify) {
++      uint32_t notify_ring_data[8];
++      struct vn_cs_encoder local_enc = VN_CS_ENCODER_INITIALIZER_LOCAL(
++         notify_ring_data, sizeof(notify_ring_data));
++      vn_encode_vkNotifyRingMESA(&local_enc, 0, ring->id, seqno, 0);
++      vn_renderer_submit_simple(ring->instance->renderer, notify_ring_data,
++                                vn_cs_encoder_get_len(&local_enc));
++   }
++
++   if (ring_seqno)
++      *ring_seqno = seqno;
++}
++
+ static VkResult
+ vn_ring_submit_locked(struct vn_ring *ring,
+                       const struct vn_cs_encoder *cs,
+@@ -647,24 +671,68 @@
+    if (result != VK_SUCCESS)
+       return result;
+ 
+-   uint32_t seqno;
+-   const bool notify =
+-      vn_ring_submit_internal(ring, submit.submit, submit.cs, &seqno);
+-   if (notify) {
+-      uint32_t notify_ring_data[8];
+-      struct vn_cs_encoder local_enc = VN_CS_ENCODER_INITIALIZER_LOCAL(
+-         notify_ring_data, sizeof(notify_ring_data));
+-      vn_encode_vkNotifyRingMESA(&local_enc, 0, ring->id, seqno, 0);
+-      vn_renderer_submit_simple(ring->instance->renderer, notify_ring_data,
+-                                vn_cs_encoder_get_len(&local_enc));
+-   }
++   vn_ring_publish_prepared(ring, &submit, ring_seqno);
++   vn_ring_submission_cleanup(&submit);
+ 
++   return VK_SUCCESS;
++}
++
++VkResult
++vn_ring_submit_sectionfs_dependency(struct vn_ring *ring,
++                                    const struct vn_cs_encoder *cs,
++                                    const struct vn_wsx_fence_key *producer,
++                                    uint64_t queue, uint32_t opcode,
++                                    VkDevice device, VkSemaphore semaphore,
++                                    uint32_t *ring_seqno)
++{
++   mtx_lock(&ring->mutex);
++   if (!vn_ring_submission_can_direct(ring, cs))
++      goto fallback;
++
++   struct vn_ring_submission submit;
++   VkResult result = vn_ring_submission_prepare(ring, &submit, cs, NULL, true);
++   if (result != VK_SUCCESS)
++      goto unlock;
++
++   const struct {
++      char tag[8];
++      uint64_t ring, offset, queue;
++      struct vn_wsx_fence_key producer;
++      uint32_t opcode, reserved;
++   } request = {"WSXADMT1", ring->id, ring->submit_offset, queue, *producer, opcode, 0};
++   static_assert(sizeof(request) == 56, "SectionFS admission packet layout");
++   volatile atomic_uint *reply = ring->shared.extra;
++   atomic_store_explicit(reply, 0, memory_order_release);
++   result = vn_renderer_submit_simple_sync(ring->instance->renderer, &request, sizeof(request));
++   if (result == VK_SUCCESS) {
++      const uint32_t status = atomic_load_explicit(reply, memory_order_acquire);
++      if (status == 1) {
++         list_addtail(&submit.submit->head, &ring->free_submits);
++         vn_ring_submission_cleanup(&submit);
++         goto fallback;
++      }
++      if (status == 2 && vn_semaphore_finish_wsx_dependency(device, semaphore, true))
++         vn_ring_publish_prepared(ring, &submit, ring_seqno);
++      else
++         result = VK_ERROR_DEVICE_LOST;
++   }
++   if (result != VK_SUCCESS)
++      list_addtail(&submit.submit->head, &ring->free_submits);
+    vn_ring_submission_cleanup(&submit);
+ 
+-   if (ring_seqno)
+-      *ring_seqno = seqno;
++unlock:
++   mtx_unlock(&ring->mutex);
++   return result;
+ 
+-   return VK_SUCCESS;
++fallback:
++   /* Rejection leaves no Host binding. Let other ring callers proceed
++    * while the legacy wait waits for the producer. */
++   mtx_unlock(&ring->mutex);
++   if (!vn_semaphore_wait_sync_fd(device, semaphore))
++      return VK_ERROR_DEVICE_LOST;
++   mtx_lock(&ring->mutex);
++   result = vn_ring_submit_locked(ring, cs, NULL, ring_seqno);
++   goto unlock;
+ }
+ 
+ static void
+@@ -783,6 +851,41 @@
+    mtx_unlock(&ring->roundtrip_mutex);
+ 
+    *roundtrip_seqno = seqno;
++   return result;
++}
++
++VkResult
++vn_ring_submit_sectionfs_ack(struct vn_ring *ring,
++                             struct vn_renderer_submit_batch *batch,
++                             uint32_t ring_seqno,
++                             uint64_t *roundtrip_seqno,
++                             const struct vn_wsx_fence_key *traced_dependency)
++{
++   const char tag[] = "WSXQACK1";
++   const char fence_key_tag[] = "WSXFDID1";
++   uint32_t data[20];
++   struct vn_cs_encoder enc = VN_CS_ENCODER_INITIALIZER_LOCAL(data, sizeof(data));
++
++   mtx_lock(&ring->roundtrip_mutex);
++   const uint64_t seqno = ring->roundtrip_next++;
++   /* Record the producer and consumer endpoint for diagnostics.
++    * Admission, when available, uses a separate pre-publication request.
++    */
++   if (traced_dependency) {
++      vn_cs_encoder_write(&enc, sizeof(fence_key_tag) - 1, fence_key_tag,
++                          sizeof(fence_key_tag) - 1);
++      vn_cs_encoder_write(&enc, sizeof(*traced_dependency), traced_dependency,
++                          sizeof(*traced_dependency));
++   }
++   vn_cs_encoder_write(&enc, sizeof(tag) - 1, tag, sizeof(tag) - 1);
++   vn_encode_vkWaitRingSeqnoMESA(&enc, 0, ring->id, ring_seqno);
++   vn_encode_vkSubmitVirtqueueSeqnoMESA(&enc, 0, ring->id, seqno);
++   batch->cs_data = data;
++   batch->cs_size = vn_cs_encoder_get_len(&enc);
++   const VkResult result = vn_renderer_submit(ring->instance->renderer, batch);
++   mtx_unlock(&ring->roundtrip_mutex);
++
++   *roundtrip_seqno = seqno;
+    return result;
+ }
+ 
+diff --git a/src/virtio/vulkan/vn_ring.h b/src/virtio/vulkan/vn_ring.h
+--- a/src/virtio/vulkan/vn_ring.h
++++ b/src/virtio/vulkan/vn_ring.h
+@@ -127,6 +127,24 @@
+ VkResult
+ vn_ring_submit_roundtrip(struct vn_ring *ring, uint64_t *roundtrip_seqno);
+ 
++struct vn_renderer_submit_batch;
++struct vn_wsx_fence_key;
++
++VkResult
++vn_ring_submit_sectionfs_dependency(struct vn_ring *ring,
++                                    const struct vn_cs_encoder *cs,
++                                    const struct vn_wsx_fence_key *producer,
++                                    uint64_t queue, uint32_t opcode,
++                                    VkDevice device, VkSemaphore semaphore,
++                                    uint32_t *ring_seqno);
++
++VkResult
++vn_ring_submit_sectionfs_ack(struct vn_ring *ring,
++                             struct vn_renderer_submit_batch *batch,
++                             uint32_t ring_seqno,
++                             uint64_t *roundtrip_seqno,
++                             const struct vn_wsx_fence_key *traced_dependency);
++
+ void
+ vn_ring_wait_roundtrip(struct vn_ring *ring, uint64_t roundtrip_seqno);
+ 
+diff --git a/src/virtio/vulkan/vn_sync.c b/src/virtio/vulkan/vn_sync.c
+--- a/src/virtio/vulkan/vn_sync.c
++++ b/src/virtio/vulkan/vn_sync.c
+@@ -126,6 +126,8 @@
+    for (uint32_t i = 0; i < fenceCount; i++) {
+       struct vn_fence *fence = vn_fence_from_handle(pFences[i]);
+ 
++      if (dev->wsx_upload.enabled)
++         p_atomic_set(&fence->wsx_upload_serial, 0);
+       assert(fence->payload == &fence->permanent ||
+              fence->payload->type == VN_SYNC_TYPE_IMPORTED_SYNC_FD);
+ 
+@@ -150,6 +152,10 @@
+    struct vn_sync_payload *payload = fence->payload;
+    VkResult result;
+ 
++   const uint64_t serial = dev->wsx_upload.enabled &&
++                           payload == &fence->permanent
++                              ? p_atomic_read(&fence->wsx_upload_serial)
++                              : 0;
+    if (payload->type == VN_SYNC_TYPE_SYNC) {
+       uint64_t val;
+       result = vn_renderer_sync_read(dev->renderer, payload->sync, &val);
+@@ -164,6 +170,7 @@
+          result = errno == ETIME ? VK_NOT_READY : VK_ERROR_DEVICE_LOST;
+    }
+ 
++   vn_wsx_upload_complete(dev, serial, result);
+    return vn_result(dev->instance, result);
+ }
+ 
+@@ -207,6 +214,7 @@
+    STACK_ARRAY(uint64_t, sync_vals, fenceCount);
+ 
+    uint32_t sync_count = 0;
++   uint64_t serial = 0;
+    for (uint32_t i = 0; i < fenceCount; i++) {
+       VK_FROM_HANDLE(vn_fence, fence, pFences[i]);
+       struct vn_sync_payload *payload = fence->payload;
+@@ -225,6 +233,11 @@
+ 
+       assert(payload->type == VN_SYNC_TYPE_SYNC);
+ 
++      if (dev->wsx_upload.enabled && (waitAll || fenceCount == 1) &&
++          payload == &fence->permanent) {
++         const uint64_t fence_serial = p_atomic_read(&fence->wsx_upload_serial);
++         serial = MAX2(serial, fence_serial);
++      }
+       syncs[sync_count] = payload->sync;
+       sync_vals[sync_count] = 1;
+       sync_count++;
+@@ -241,6 +254,7 @@
+       .sync_count = sync_count,
+    };
+    result = vn_renderer_wait(dev->renderer, &wait);
++   vn_wsx_upload_complete(dev, serial, result);
+ 
+ out_stack_arr_fini:
+    STACK_ARRAY_FINISH(sync_vals);
+@@ -274,6 +288,8 @@
+    if (!vn_sync_valid_fd(fd))
+       return vn_error(dev->instance, VK_ERROR_INVALID_EXTERNAL_HANDLE);
+ 
++   if (dev->wsx_upload.enabled)
++      p_atomic_set(&fence->wsx_upload_serial, 0);
+    struct vn_sync_payload *temp = &fence->temporary;
+    vn_sync_payload_release(dev, temp);
+    temp->type = VN_SYNC_TYPE_IMPORTED_SYNC_FD;
+@@ -297,6 +313,8 @@
+ 
+    assert(sync_file);
+ 
++   if (dev->wsx_upload.enabled)
++      p_atomic_set(&fence->wsx_upload_serial, 0);
+    int fd = -1;
+    if (payload->type == VN_SYNC_TYPE_SYNC) {
+       fd = vn_renderer_sync_export_syncobj(dev->renderer,
+@@ -320,15 +338,38 @@
+ /* semaphore commands */
+ 
+ bool
+-vn_semaphore_wait_sync_fd(VkDevice dev_handle, VkSemaphore sem_handle)
++vn_semaphore_query_wsx_fence_key(VkDevice dev_handle, VkSemaphore sem_handle,
++                                struct vn_wsx_fence_key *key)
+ {
+    struct vn_device *dev = vn_device_from_handle(dev_handle);
+    struct vn_semaphore *sem = vn_semaphore_from_handle(sem_handle);
++   struct vn_renderer *renderer = dev->renderer;
+    const struct vn_sync_payload *payload = sem->payload;
+ 
+-   if (payload->type == VN_SYNC_TYPE_SYNC) {
+-      assert(sem->sync_fd_export && payload == &sem->permanent);
++   if (!renderer->sync_ops.query_wsx_fence_key)
++      return false;
++   if (payload->type == VN_SYNC_TYPE_IMPORTED_SYNC_FD)
++      return renderer->sync_ops.query_wsx_fence_key(renderer, payload->fd, key);
++   if (payload->type != VN_SYNC_TYPE_SYNC)
++      return false;
++
++   const int fd = vn_renderer_sync_export_syncobj(renderer, payload->sync, true);
++   if (fd < 0)
++      return false;
++   const bool found = renderer->sync_ops.query_wsx_fence_key(renderer, fd, key);
++   close(fd);
++   return found;
++}
+ 
++bool
++vn_semaphore_finish_wsx_dependency(VkDevice dev_handle, VkSemaphore sem_handle,
++                                  bool admitted)
++{
++   struct vn_device *dev = vn_device_from_handle(dev_handle);
++   struct vn_semaphore *sem = vn_semaphore_from_handle(sem_handle);
++   const struct vn_sync_payload *payload = sem->payload;
++
++   if (payload->type == VN_SYNC_TYPE_SYNC) {
+       const uint64_t sync_val = 1;
+       const struct vn_renderer_wait wait = {
+          .timeout = UINT64_MAX,
+@@ -336,21 +377,24 @@
+          .sync_values = &sync_val,
+          .sync_count = 1,
+       };
+-      VkResult result = vn_renderer_wait(dev->renderer, &wait);
+-      if (result != VK_SUCCESS)
++      if (!admitted && vn_renderer_wait(dev->renderer, &wait) != VK_SUCCESS)
+          return false;
+ 
+-      result = vn_renderer_sync_reset(dev->renderer, payload->sync);
+-      return result == VK_SUCCESS;
++      VkResult result = vn_renderer_sync_reset(dev->renderer, payload->sync);
++      if (result != VK_SUCCESS)
++         return false;
++      if (payload == &sem->temporary) {
++         vn_sync_payload_release(dev, &sem->temporary);
++         sem->payload = &sem->permanent;
++      }
++      return true;
+    }
+ 
+    assert(payload->type == VN_SYNC_TYPE_IMPORTED_SYNC_FD &&
+           payload == &sem->temporary);
+ 
+-   if (payload->fd >= 0) {
+-      if (sync_wait(payload->fd, -1))
+-         return false;
+-   }
++   if (!admitted && payload->fd >= 0 && sync_wait(payload->fd, -1))
++      return false;
+ 
+    vn_sync_payload_release(dev, &sem->temporary);
+    sem->payload = &sem->permanent;
+@@ -358,6 +402,12 @@
+    return true;
+ }
+ 
++bool
++vn_semaphore_wait_sync_fd(VkDevice dev_handle, VkSemaphore sem_handle)
++{
++   return vn_semaphore_finish_wsx_dependency(dev_handle, sem_handle, false);
++}
++
+ static VkResult
+ vn_semaphore_init_payloads(struct vn_device *dev,
+                            struct vn_semaphore *sem,
+@@ -368,7 +418,7 @@
+    sem->temporary.type = VN_SYNC_TYPE_INVALID;
+    sem->payload = &sem->permanent;
+ 
+-   if (sem->sync_fd_export) {
++   if (sem->local_external_sync) {
+       sem->permanent.type = VN_SYNC_TYPE_SYNC;
+       return vn_renderer_sync_create(dev->renderer, initial_val,
+                                      &sem->payload->sync);
+@@ -432,9 +482,10 @@
+ 
+    const struct VkExportSemaphoreCreateInfo *export_info =
+       vk_find_struct_const(pCreateInfo->pNext, EXPORT_SEMAPHORE_CREATE_INFO);
+-   sem->sync_fd_export =
++   sem->local_external_sync =
+       export_info && (export_info->handleTypes &
+-                      VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_SYNC_FD_BIT);
++                      (VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_SYNC_FD_BIT |
++                       VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_OPAQUE_FD_BIT));
+ 
+    VkResult result = vn_semaphore_init_payloads(dev, sem, initial_val, alloc);
+    if (result != VK_SUCCESS)
+@@ -443,7 +494,7 @@
+    if (sem->type == VK_SEMAPHORE_TYPE_TIMELINE &&
+        sem->payload->type == VN_SYNC_TYPE_DEVICE_ONLY &&
+        !VN_PERF(NO_SEMAPHORE_FEEDBACK)) {
+-      assert(!sem->sync_fd_export);
++      assert(!sem->local_external_sync);
+ 
+       result = vn_sync_feedback_init(dev, &sem->feedback, initial_val);
+       if (result != VK_SUCCESS)
+@@ -451,7 +502,7 @@
+    }
+ 
+    VkSemaphore sem_handle = vn_semaphore_to_handle(sem);
+-   if (!sem->sync_fd_export) {
++   if (!sem->local_external_sync) {
+       vn_async_vkCreateSemaphore(dev->primary_ring, device, pCreateInfo, NULL,
+                                  &sem_handle);
+    }
+@@ -484,7 +535,7 @@
+    if (!sem)
+       return;
+ 
+-   if (!sem->sync_fd_export) {
++   if (!sem->local_external_sync) {
+       vn_async_vkDestroySemaphore(dev->primary_ring, device, semaphore, NULL);
+    }
+ 
+@@ -805,12 +856,35 @@
+    struct vn_device *dev = vn_device_from_handle(device);
+    struct vn_semaphore *sem =
+       vn_semaphore_from_handle(pImportSemaphoreFdInfo->semaphore);
+-   ASSERTED const bool sync_file =
++   const bool sync_file =
+       pImportSemaphoreFdInfo->handleType ==
+       VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_SYNC_FD_BIT;
+    const int fd = pImportSemaphoreFdInfo->fd;
+ 
+-   assert(sync_file);
++   if (!sync_file) {
++      if (pImportSemaphoreFdInfo->handleType !=
++             VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_OPAQUE_FD_BIT ||
++          sem->type != VK_SEMAPHORE_TYPE_BINARY || fd < 0)
++         return vn_error(dev->instance, VK_ERROR_INVALID_EXTERNAL_HANDLE);
++
++      struct vn_renderer_sync *sync;
++      VkResult result =
++         vn_renderer_sync_create_from_syncobj(dev->renderer, fd, false, &sync);
++      if (result != VK_SUCCESS)
++         return vn_error(dev->instance, result);
++
++      close(fd);
++      vn_sync_payload_release(dev, &sem->temporary);
++      struct vn_sync_payload *target = &sem->temporary;
++      if (!(pImportSemaphoreFdInfo->flags & VK_SEMAPHORE_IMPORT_TEMPORARY_BIT)) {
++         target = &sem->permanent;
++         vn_sync_payload_release(dev, target);
++      }
++      target->type = VN_SYNC_TYPE_SYNC;
++      target->sync = sync;
++      sem->payload = target;
++      return VK_SUCCESS;
++   }
+ 
+    if (!vn_sync_valid_fd(fd))
+       return vn_error(dev->instance, VK_ERROR_INVALID_EXTERNAL_HANDLE);
+@@ -836,11 +910,22 @@
+       pGetFdInfo->handleType == VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_SYNC_FD_BIT;
+    struct vn_sync_payload *payload = sem->payload;
+ 
+-   assert(sync_file);
++   if (!sync_file) {
++      if (pGetFdInfo->handleType !=
++             VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_OPAQUE_FD_BIT ||
++          payload->type != VN_SYNC_TYPE_SYNC)
++         return vn_error(dev->instance, VK_ERROR_INVALID_EXTERNAL_HANDLE);
++
++      const int fd =
++         vn_renderer_sync_export_syncobj(dev->renderer, payload->sync, false);
++      if (fd < 0)
++         return vn_error(dev->instance, VK_ERROR_INVALID_EXTERNAL_HANDLE);
++      *pFd = fd;
++      return VK_SUCCESS;
++   }
+ 
+    int fd = -1;
+    if (payload->type == VN_SYNC_TYPE_SYNC) {
+-      assert(sem->sync_fd_export);
+       fd = vn_renderer_sync_export_syncobj(dev->renderer, payload->sync,
+                                            sync_file);
+       vn_renderer_sync_reset(dev->renderer, payload->sync);
+diff --git a/src/virtio/vulkan/vn_sync.h b/src/virtio/vulkan/vn_sync.h
+--- a/src/virtio/vulkan/vn_sync.h
++++ b/src/virtio/vulkan/vn_sync.h
+@@ -47,6 +47,7 @@
+ 
+ struct vn_fence {
+    struct vn_object_base base;
++   uint64_t wsx_upload_serial;
+ 
+    struct vn_sync_payload *payload;
+ 
+@@ -62,7 +63,7 @@
+    struct vn_object_base base;
+ 
+    VkSemaphoreType type;
+-   bool sync_fd_export;
++   bool local_external_sync;
+ 
+    struct vn_sync_payload *payload;
+ 
+@@ -102,16 +103,26 @@
+ {
+    struct vn_semaphore *sem = vn_semaphore_from_handle(sem_handle);
+    return sem->payload->type == VN_SYNC_TYPE_IMPORTED_SYNC_FD ||
+-          (sem->payload->type == VN_SYNC_TYPE_SYNC && sem->sync_fd_export);
++          sem->payload->type == VN_SYNC_TYPE_SYNC;
+ }
+ 
+ static inline bool
+ vn_signal_semaphore_is_sync_fd(VkSemaphore sem_handle)
+ {
+    struct vn_semaphore *sem = vn_semaphore_from_handle(sem_handle);
+-   return sem->permanent.type == VN_SYNC_TYPE_SYNC && sem->sync_fd_export;
++   return sem->payload->type == VN_SYNC_TYPE_SYNC;
+ }
+ 
++struct vn_wsx_fence_key;
++
++bool
++vn_semaphore_query_wsx_fence_key(VkDevice dev_handle, VkSemaphore sem_handle,
++                                struct vn_wsx_fence_key *key);
++
++bool
++vn_semaphore_finish_wsx_dependency(VkDevice dev_handle, VkSemaphore sem_handle,
++                                  bool admitted);
++
+ bool
+ vn_semaphore_wait_sync_fd(VkDevice dev_handle, VkSemaphore sem_handle);
+ 
+diff --git a/src/virtio/vulkan/vn_wsi.c b/src/virtio/vulkan/vn_wsi.c
+--- a/src/virtio/vulkan/vn_wsi.c
++++ b/src/virtio/vulkan/vn_wsi.c
+@@ -461,6 +461,15 @@
+       }
+    }
+ 
++   /* An opt-in explicit-sync consumer owns the pending FD and passes it
++    * to its compositor. Limit this to verifiable SectionFS fences and
++    * preserve the Vulkan WSI present worker's existing wait contract. */
++   struct vn_wsx_fence_key fence_key;
++   if (!queue && dev->renderer->info.has_sectionfs_async_sync_file_export &&
++       dev->renderer->sync_ops.query_wsx_fence_key &&
++       dev->renderer->sync_ops.query_wsx_fence_key(dev->renderer, fd, &fence_key))
++      return;
++
+    if (queue) {
+       simple_mtx_unlock(&queue->async_present.queue_mutex);
+       vn_wsi_chains_unlock(dev, queue->async_present.info, /*all=*/false);
+diff --git a/src/vulkan/wsi/wsi_common_wayland.c b/src/vulkan/wsi/wsi_common_wayland.c
+--- a/src/vulkan/wsi/wsi_common_wayland.c
++++ b/src/vulkan/wsi/wsi_common_wayland.c
+@@ -1497,6 +1497,11 @@
+ #define MESA_WL_FIXES_VERSION 1
+ #endif
+ 
++#ifdef MESA_WL_FIXES_VERSION
++/* The browser may supply an older libwayland-client at runtime. */
++#pragma weak wl_fixes_interface
++#endif
++
+ static void
+ registry_handle_global(void *data, struct wl_registry *registry,
+                        uint32_t name, const char *interface, uint32_t version)
+@@ -1519,7 +1524,8 @@
+          display->wl_syncobj =
+             wl_registry_bind(registry, name, &wp_linux_drm_syncobj_manager_v1_interface, 1);
+ #ifdef MESA_WL_FIXES_VERSION
+-      } else if (strcmp(interface, wl_fixes_interface.name) == 0) {
++      } else if (&wl_fixes_interface &&
++                 strcmp(interface, wl_fixes_interface.name) == 0) {
+          display->wl_fixes =
+             wl_registry_bind(registry, name, &wl_fixes_interface, MIN2(version, MESA_WL_FIXES_VERSION));
+ #endif

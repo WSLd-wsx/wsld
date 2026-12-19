@@ -24,6 +24,8 @@ SNAP_STORE = Path('/snap/snap-store/current')
 SNAP_MESA_2604 = Path('/snap/mesa-2604/current/meta/snap.yaml')
 OMARCHY_BROWSER = Path('/usr/bin/omarchy-cmd-default-browser')
 OMARCHY_CHROME_LAUNCHER = 'wsx-omarchy-chrome'
+OMARCHY_CHROME_ENTRY = Path('/usr/share/applications/google-chrome.desktop')
+OMARCHY_CHROME_WRAPPER = Path('/usr/bin/google-chrome-stable')
 FEATURE = 'ForceEnableWebGpuInterop'
 CHROMIUM_INTEROP_MAJOR = 158
 VENUS_INTEROP = {
@@ -35,6 +37,13 @@ VENUS_INTEROP = {
 CHROMIUM_VENUS_DEFAULTS = {
     'WSX_VENUS_MERGE_SUBMIT_ACK': '1',
     'WSX_VENUS_SMALL_UPLOAD_REUSE': '1',
+}
+OMARCHY_VENUS_DEFAULTS = {
+    **VENUS_INTEROP,
+    **CHROMIUM_VENUS_DEFAULTS,
+    'WSX_VENUS_DMA_BUF_REUSE': '1',
+    'WSX_VENUS_DEPENDENCY_ADMISSION': '1',
+    'WSX_VENUS_ASYNC_SYNC_FILE_EXPORT': '1',
 }
 CHROMIUM_INIT_MARKER = '# Managed by WSX Chromium Snap interop\n'
 COMPONENTS = ('libvulkan_virtio.so', 'virtio_icd.json')
@@ -256,16 +265,81 @@ def loadable(path):
         return False
 
 
+def configure_stock_omarchy_chrome(directory, home):
+    if not OMARCHY_BROWSER.is_file() or not OMARCHY_CHROME_ENTRY.is_file():
+        return
+    entry = home / '.local/share/applications' / OMARCHY_CHROME_ENTRY.name
+    flags = home / '.config/chrome-flags.conf'
+    settings = home / '.config/environment.d/95-wsx-venus.conf'
+    if (flags.is_symlink() or settings.is_symlink()
+            or entry.is_symlink() and entry.resolve() != OMARCHY_CHROME_ENTRY
+            or not entry.is_symlink() and entry.exists() and MARKER not in entry.read_text().splitlines()):
+        return
+    stock = configparser.ConfigParser(interpolation=None, strict=False)
+    stock.read(OMARCHY_CHROME_ENTRY)
+    command = desktop_exec(stock.get('Desktop Entry', 'Exec', fallback=''))
+    if (not OMARCHY_CHROME_WRAPPER.is_file()
+            or b'chrome-flags.conf' not in OMARCHY_CHROME_WRAPPER.read_bytes()
+            or not command or command[1][0] != str(OMARCHY_CHROME_WRAPPER)):
+        return
+    rows = flags.read_text().splitlines() if flags.exists() else []
+    arguments = ' '.join(row for row in rows if not row.startswith('#')).split()
+    chromium_flags = browser_options(arguments)
+    if (not chromium_flags
+            or any(flag.split('=', 1)[0] in ('--use-webgpu-adapter', '--force-webgpu-compat')
+                   for flag in arguments)
+            or any(flag.startswith('--ozone-platform=') and flag != '--ozone-platform=wayland'
+                   for flag in arguments)):
+        return
+    feature_rows = [index for index, row in enumerate(rows) if row.startswith('--enable-features=')]
+    if feature_rows:
+        rows[feature_rows[-1]] = chromium_flags[-1]
+    else:
+        rows.append(chromium_flags[-1])
+    if not any(flag.startswith('--ozone-platform=') for flag in arguments):
+        rows.append('--ozone-platform=wayland')
+    icd = directory / 'virtio_icd.json'
+    if not re.fullmatch(r'/[a-zA-Z0-9_./-]+', str(icd)):
+        return
+    defaults = dict(OMARCHY_VENUS_DEFAULTS)
+    if settings.exists():
+        for row in settings.read_text().splitlines():
+            name, _, value = row.partition('=')
+            if name in defaults and value in ('0', '1'):
+                defaults[name] = value
+            elif name != 'VK_DRIVER_FILES' and row and not row.startswith('#'):
+                return
+    assignments = [f'VK_DRIVER_FILES={icd}', *(f'{name}={value}' for name, value in defaults.items())]
+    settings.parent.mkdir(parents=True, exist_ok=True)
+    flags.parent.mkdir(parents=True, exist_ok=True)
+    replace(settings, ('\n'.join(assignments) + '\n').encode())
+    replace(flags, ('\n'.join(rows) + '\n').encode())
+    if not entry.is_symlink():
+        # The symlink always resolves to the package's current desktop entry.
+        pending = entry.with_name('.wsx-stock-google-chrome.desktop')
+        if not pending.exists() and not pending.is_symlink():
+            pending.symlink_to(OMARCHY_CHROME_ENTRY)
+            pending.replace(entry)
+    runtime = Path(f'/run/user/{os.getuid()}')
+    bus = runtime / 'bus'
+    if bus.is_socket():
+        env = dict(os.environ, HOME=str(home), XDG_RUNTIME_DIR=str(runtime),
+                   DBUS_SESSION_BUS_ADDRESS=f'unix:path={bus}')
+        subprocess.run(['/usr/bin/systemctl', '--user', 'set-environment', *assignments],
+                       env=env, capture_output=True, check=True, timeout=4)
+
+
 def stage(uid, package, instance):
     if os.getuid() != 0 or uid < 1000:
         raise ValueError('Expected an unprivileged desktop account')
     account = pwd.getpwuid(uid)
     launcher_source = launcher_bytes(Path(__file__).read_bytes())
     files = {}
+    mesa_version = None
     if package is not None and os.uname().machine == 'x86_64':
         manifest = json.loads((package / 'build-manifest.json').read_bytes())
-        version = manifest.get('mesa_version')
-        if (not isinstance(version, str) or not re.fullmatch(r'[0-9]+\.[0-9]+\.[0-9]+', version)
+        mesa_version = manifest.get('mesa_version')
+        if (not isinstance(mesa_version, str) or not re.fullmatch(r'[0-9]+\.[0-9]+\.[0-9]+', mesa_version)
                 or set(manifest.get('files', [])) != set(COMPONENTS)):
             raise ValueError('Invalid Venus ICD manifest')
         for name in COMPONENTS:
@@ -306,6 +380,11 @@ def stage(uid, package, instance):
     replace(version / 'instance', instance.encode())
     if not loadable(version / 'libvulkan_virtio.so'):
         return 'incompatible-guest-abi'
+    if mesa_version == '26.3.2':
+        try:
+            configure_stock_omarchy_chrome(version, home)
+        except (OSError, ValueError, subprocess.SubprocessError) as error:
+            print(f'Cannot configure stock Omarchy Chrome: {error}', file=sys.stderr)
     refresh_browser_entries(script, home)
     watch_browser_entries(script, home)
     return 'ready'

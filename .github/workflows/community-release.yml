@@ -2,6 +2,14 @@ name: Build WSX Community package
 on:
   workflow_dispatch:
     inputs:
+      runtime_tag:
+        description: Exact paired Native Host release tag
+        type: string
+        required: true
+      kernel_tag:
+        description: Exact paired SectionFS kernel release tag
+        type: string
+        required: true
       release:
         description: Publish a pre-release (leave unchecked to create a draft)
         type: boolean
@@ -113,27 +121,31 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.WSXD_TOKEN }}
           RUNTIME_REPOSITORY: ${{ secrets.WSX_RUNTIME_REPOSITORY }}
+          PINNED_RUNTIME_TAG: ${{ inputs.runtime_tag }}
         run: |
           $ErrorActionPreference = 'Stop'
           if ($env:RUNTIME_REPOSITORY -notmatch '^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$') {
             throw 'Configure the runtime repository secret as OWNER/REPOSITORY.'
+          }
+          if ($env:PINNED_RUNTIME_TAG -cnotmatch '^host-[A-Za-z0-9._-]+$') {
+            throw 'Invalid pinned Host release tag'
           }
           $previous = $ErrorActionPreference
           $ErrorActionPreference = 'Continue'
           try {
             $repository = gh api "repos/$env:RUNTIME_REPOSITORY" --jq 'select(.private == true) | .full_name' 2>$null
             $repositoryStatus = $LASTEXITCODE
-            $release = gh release view --repo $env:RUNTIME_REPOSITORY --json isDraft,isPrerelease,tagName,assets 2>$null
+            $release = gh release view $env:PINNED_RUNTIME_TAG --repo $env:RUNTIME_REPOSITORY --json isDraft,isPrerelease,tagName,assets 2>$null
             $releaseStatus = $LASTEXITCODE
           } finally { $ErrorActionPreference = $previous }
           if ($repositoryStatus -ne 0 -or $repository -cne $env:RUNTIME_REPOSITORY) {
             throw 'WSXD_TOKEN cannot read the configured private runtime repository; check repository access and Contents permission.'
           }
           if ($releaseStatus -ne 0) {
-            throw 'WSXD_TOKEN can read the runtime repository but cannot access its latest release.'
+            throw 'WSXD_TOKEN can read the runtime repository but cannot access the pinned release.'
           }
           $metadata = $release | ConvertFrom-Json
-          if ($metadata.isDraft -or $metadata.isPrerelease -or $metadata.tagName -cnotmatch '^host-[A-Za-z0-9._-]+$') { throw 'Latest Host release is not a valid stable runtime release' }
+          if ($metadata.isDraft -or $metadata.isPrerelease -or $metadata.tagName -cne $env:PINNED_RUNTIME_TAG) { throw 'Pinned Host release is not a valid stable runtime release' }
           $assets = @($metadata.assets | Where-Object { $_.name -ceq 'wsx-runtime.zip' })
           if ($assets.Count -ne 1 -or $assets[0].digest -cnotmatch '^sha256:([0-9a-f]{64})$') { throw 'Latest Host release lacks a uniquely identified runtime ZIP and SHA-256' }
           $runtimeTag = $metadata.tagName
@@ -157,16 +169,19 @@ jobs:
         shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
+          PINNED_KERNEL_TAG: ${{ inputs.kernel_tag }}
         run: |
           $ErrorActionPreference = 'Stop'
           $download = "$env:RUNNER_TEMP/wsx-kernel-assets"
           New-Item -ItemType Directory -Path $download | Out-Null
-          $kernelTag = python wsld/scripts/select-kernel-release.py
-          if ($LASTEXITCODE -ne 0 -or $kernelTag -cnotmatch '^wsx-kernel-(rebuild-)?[0-9]+-[0-9]+$') { throw 'Cannot select kernel release' }
+          $kernelTag = $env:PINNED_KERNEL_TAG
+          if ($kernelTag -cnotmatch '^wsx-kernel-(rebuild-)?[0-9]+-[0-9]+$') { throw 'Invalid pinned kernel release tag' }
+          $kernelRelease = gh release view $kernelTag --repo WSLd-wsx/wsld --json isDraft,isPrerelease,tagName | ConvertFrom-Json
+          if ($LASTEXITCODE -ne 0 -or $kernelRelease.isDraft -or $kernelRelease.isPrerelease -or $kernelRelease.tagName -cne $kernelTag) { throw 'Pinned kernel release is unavailable' }
           gh release download $kernelTag --repo WSLd-wsx/wsld --pattern 'modules_*.tar.gz' --pattern 'modules_*.json' --pattern 'source-materials-*.json' --pattern 'source-review-*.json' --pattern 'module-sources-*.tar.gz' --pattern 'kernel-config-*.txt' --pattern 'kernel-source-*.tar.gz' --pattern 'build-inputs-*.tar.gz' --pattern 'evidence-*.tar.gz' --pattern 'build-evidence-*.tar.gz' --dir $download
           if ($LASTEXITCODE -ne 0) { throw 'Cannot download kernel module release assets' }
           "Kernel module release: $kernelTag" >> $env:GITHUB_STEP_SUMMARY
-          python wsld/scripts/stage-kernel-assets.py $download "$env:RUNNER_TEMP/wsx-product-runtime/runtime/kernel-modules" --wsl-stable
+          python wsld/scripts/stage-kernel-assets.py $download "$env:RUNNER_TEMP/wsx-product-runtime/runtime/kernel-modules" --wsl-stable --sectionfs
           if ($LASTEXITCODE -ne 0) { throw 'Kernel module assets failed staging verification' }
           python wsld/scripts/collect-community-kernel-evidence.py "$env:RUNNER_TEMP/wsx-product-runtime/runtime/kernel-modules/index.json" $download "$env:RUNNER_TEMP/wsx-kernel-source-evidence.zip" --release-tag $kernelTag --links-output "$env:RUNNER_TEMP/KERNEL-SOURCE-LINKS.md"
           if ($LASTEXITCODE -ne 0) { throw 'Kernel source evidence verification failed' }

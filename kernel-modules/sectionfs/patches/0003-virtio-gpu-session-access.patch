@@ -1,0 +1,162 @@
+--- a/gpu/virtgpu_kms.c
++++ b/gpu/virtgpu_kms.c
+@@ -333,9 +333,17 @@
+ 	struct virtio_gpu_fpriv *vfpriv;
+ 	s64 previous_ctx_id;
+ 
+-	if (!vgdev->wsx_window || (task_tgid(current) != vgdev->wsx_window->client &&
+-        task_tgid(current) != (drm_is_render_client(file) ? vgdev->wsx_window->render_pid : vgdev->wsx_window->seat)))
+-        return -EACCES;
++	if (!vgdev->wsx_window)
++		return -EACCES;
++	if (vgdev->wsx_window->admit) {
++		if (!vgdev->wsx_window->admit(drm_is_render_client(file)))
++			return -EACCES;
++	} else if (task_tgid(current) != READ_ONCE(vgdev->wsx_window->client) &&
++		   task_tgid(current) != (drm_is_render_client(file) ?
++			READ_ONCE(vgdev->wsx_window->render_pid) :
++			READ_ONCE(vgdev->wsx_window->seat))) {
++		return -EACCES;
++	}
+     /* The cancellation proof excludes all userspace resource submissions. */
+ 	if (vgdev->wsx_query_only)
+ 		return -EOPNOTSUPP;
+--- a/gpu/virtgpu_kms.c
++++ b/gpu/virtgpu_kms.c
+@@ -304,6 +304,15 @@
+ {
+ 	struct virtio_gpu_device *vgdev = dev->dev_private;
+ 
++	/* Removal has unplugged DRM. Drain the private transport before
++	 * deleting its ring. Its error completions own the buffer and GEM
++	 * references even when the Host has disappeared.
++	 */
++	if (vgdev->wsx_window) {
++		virtio_gpu_notify(vgdev);
++		virtio_synchronize_cbs(vgdev->vdev);
++		flush_work(&vgdev->ctrlq.dequeue_work);
++	}
+ 	flush_work(&vgdev->obj_free_work);
+ 	flush_work(&vgdev->ctrlq.dequeue_work);
+ 	flush_work(&vgdev->cursorq.dequeue_work);
+--- a/gpu/virtgpu_vq.c
++++ b/gpu/virtgpu_vq.c
+@@ -467,6 +467,42 @@
+ 	wake_up_all(&vgdev->ctrlq.ack_queue);
+ }
+ 
++/* The device is unplugged and the private transport worker is joined.
++ * Cancel remaining driver cookies before deleting the queues.
++ */
++void virtio_gpu_wsx_cancel_buffers(struct virtio_gpu_device *vgdev)
++{
++	struct virtio_gpu_vbuffer *vbuf;
++	struct virtqueue *vq = vgdev->ctrlq.vq;
++	unsigned int cancelled = 0;
++
++	while ((vbuf = virtqueue_detach_unused_buf(vq))) {
++		struct virtio_gpu_ctrl_hdr *cmd = virtio_gpu_vbuf_ctrl_hdr(vbuf);
++		u32 type = le32_to_cpu(cmd->type);
++
++		if (le32_to_cpu(cmd->flags) & VIRTIO_GPU_FLAG_FENCE)
++			d1_cancel_fence(vgdev, le64_to_cpu(cmd->fence_id));
++		if (type == VIRTIO_GPU_CMD_RESOURCE_MAP_BLOB && vbuf->resp_cb) {
++			/* Local error for the driver's MAP waiter. No used entry. */
++			struct virtio_gpu_ctrl_hdr *resp = (void *)vbuf->resp_buf;
++
++			resp->type = cpu_to_le32(VIRTIO_GPU_RESP_ERR_UNSPEC);
++			vbuf->resp_cb(vgdev, vbuf);
++		} else if (type == VIRTIO_GPU_CMD_RESOURCE_UNREF && vbuf->resp_cb) {
++			/* Release the Guest object without a Host retirement ACK. */
++			vbuf->resp_cb(vgdev, vbuf);
++		}
++		if (vbuf->objs)
++			virtio_gpu_array_put_free(vbuf->objs);
++		free_vbuf(vgdev, vbuf);
++		cancelled++;
++	}
++	while ((vbuf = virtqueue_detach_unused_buf(vgdev->cursorq.vq)))
++		free_vbuf(vgdev, vbuf);
++	if (cancelled)
++		drm_dbg(vgdev->ddev, "SectionFS cancelled %u control buffers\n", cancelled);
++}
++
+ static int virtio_gpu_queue_ctrl_sgs(struct virtio_gpu_device *vgdev,
+ 				     struct virtio_gpu_vbuffer *vbuf,
+ 				     struct virtio_gpu_fence *fence,
+--- a/gpu/virtgpu_drv.h
++++ b/gpu/virtgpu_drv.h
+@@ -547,6 +547,7 @@
+ /* WSX query-only cancellation contract. */
+ extern bool virtio_gpu_wsx_query_only;
+ void virtio_gpu_wsx_cancel_queries(struct virtio_gpu_device *vgdev);
++void virtio_gpu_wsx_cancel_buffers(struct virtio_gpu_device *vgdev);
+ int virtio_gpu_wsx_cancel(struct virtio_device *vdev);
+ int virtio_gpu_wsx_query(struct virtio_device *vdev, bool submit);
+ #endif
+--- a/gpu/virtgpu_kms.c
++++ b/gpu/virtgpu_kms.c
+@@ -318,6 +318,8 @@
+ 	flush_work(&vgdev->cursorq.dequeue_work);
+ 	flush_work(&vgdev->config_changed_work);
+ 	virtio_reset_device(vgdev->vdev);
++	if (vgdev->wsx_window)
++		virtio_gpu_wsx_cancel_buffers(vgdev);
+ 	vgdev->vdev->config->del_vqs(vgdev->vdev);
+ }
+ 
+--- a/gpu/virtgpu_vq.c
++++ b/gpu/virtgpu_vq.c
+@@ -503,6 +503,23 @@
+ 		drm_dbg(vgdev->ddev, "SectionFS cancelled %u control buffers\n", cancelled);
+ }
+ 
++static void wsx_reject_ctrl_buffer(struct virtio_gpu_device *vgdev,
++				   struct virtio_gpu_vbuffer *vbuf)
++{
++	struct virtio_gpu_ctrl_hdr *cmd = virtio_gpu_vbuf_ctrl_hdr(vbuf);
++
++	if (le32_to_cpu(cmd->type) == VIRTIO_GPU_CMD_RESOURCE_MAP_BLOB &&
++	    vbuf->resp_cb) {
++		struct virtio_gpu_ctrl_hdr *resp = (void *)vbuf->resp_buf;
++
++		resp->type = cpu_to_le32(VIRTIO_GPU_RESP_ERR_UNSPEC);
++		vbuf->resp_cb(vgdev, vbuf);
++	}
++	if (vbuf->objs)
++		virtio_gpu_array_put_free(vbuf->objs);
++	free_vbuf(vgdev, vbuf);
++}
++
+ static int virtio_gpu_queue_ctrl_sgs(struct virtio_gpu_device *vgdev,
+ 				     struct virtio_gpu_vbuffer *vbuf,
+ 				     struct virtio_gpu_fence *fence,
+@@ -520,7 +537,10 @@
+ 	if (!drm_dev_enter(vgdev->ddev, &idx)) {
+ 		if (fence && vbuf->objs)
+ 			virtio_gpu_array_unlock_resv(vbuf->objs);
+-		free_vbuf(vgdev, vbuf);
++		if (vgdev->wsx_window)
++			wsx_reject_ctrl_buffer(vgdev, vbuf);
++		else
++			free_vbuf(vgdev, vbuf);
+ 		return -ENODEV;
+ 	}
+ 
+@@ -550,6 +570,16 @@
+ 	}
+ 
+ 	ret = virtqueue_add_sgs(vq, sgs, outcnt, incnt, vbuf, GFP_ATOMIC);
++	if (ret && vgdev->wsx_window) {
++		u64 id = le64_to_cpu(virtio_gpu_vbuf_ctrl_hdr(vbuf)->fence_id);
++
++		spin_unlock(&vgdev->ctrlq.qlock);
++		drm_dev_exit(idx);
++		if (fence)
++			d1_cancel_fence(vgdev, id);
++		wsx_reject_ctrl_buffer(vgdev, vbuf);
++		return ret;
++	}
+ 	WARN_ON(ret);
+ 
+ 	vbuf->seqno = ++vgdev->ctrlq.seqno;

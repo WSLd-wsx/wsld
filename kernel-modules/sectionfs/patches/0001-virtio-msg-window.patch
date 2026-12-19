@@ -1,0 +1,18 @@
+--- a/owner/virtio_msg.c
++++ b/owner/virtio_msg.c
+@@ -865,3 +865,5 @@
+ MODULE_AUTHOR("Viresh Kumar <viresh.kumar@linaro.org>");
+ MODULE_DESCRIPTION("Virtio message transport");
+ MODULE_LICENSE("GPL");
++
++#include "window.c"
+--- a/owner/virtio_msg_internal.h
++++ b/owner/virtio_msg_internal.h
+@@ -56,6 +56,7 @@
+  */
+ struct virtio_msg_device {
+ 	struct virtio_device vdev;
++	struct wsx_session *section;
+ 	struct virtio_msg_ops *ops;
+ 	const char *bus_name;
+ 	void *bus_data;

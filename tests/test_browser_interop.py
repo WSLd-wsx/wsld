@@ -259,6 +259,37 @@ class BrowserInteropTests(unittest.TestCase):
                                         f'{shim} --desktop /usr/bin/google-chrome-stable',
                                         f'{shim} --desktop /usr/bin/google-chrome-stable --incognito'])
 
+    def test_stock_omarchy_chrome_keeps_native_entry_and_gpu_defaults(self):
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            home = root / 'home'
+            entry = home / '.local/share/applications/google-chrome.desktop'
+            entry.parent.mkdir(parents=True)
+            entry.write_text('[Desktop Entry]\nX-WSX-Browser-Interop=true\n')
+            stock = root / 'google-chrome.desktop'
+            wrapper = root / 'google-chrome-stable'
+            wrapper.write_text('# Reads chrome-flags.conf\n')
+            stock.write_text(f'[Desktop Entry]\nExec={wrapper} %U\n')
+            flags = home / '.config/chrome-flags.conf'
+            flags.parent.mkdir()
+            flags.write_text('--enable-features=Existing\n--proxy-server=127.0.0.1:10808\n')
+            with patch.object(INTEROP, 'OMARCHY_BROWSER', wrapper), \
+                 patch.object(INTEROP, 'OMARCHY_CHROME_ENTRY', stock), \
+                 patch.object(INTEROP, 'OMARCHY_CHROME_WRAPPER', wrapper), \
+                 patch.object(INTEROP.subprocess, 'run'):
+                INTEROP.configure_stock_omarchy_chrome(root, home)
+                self.assertEqual(entry.resolve(), stock)
+                self.assertIn('--enable-features=Existing,ForceEnableWebGpuInterop\n', flags.read_text())
+                self.assertIn('--proxy-server=127.0.0.1:10808\n', flags.read_text())
+                settings = home / '.config/environment.d/95-wsx-venus.conf'
+                text = settings.read_text()
+                self.assertIn('WSX_VENUS_DEPENDENCY_ADMISSION=1\n', text)
+                self.assertIn(f'VK_DRIVER_FILES={root}/virtio_icd.json\n', text)
+                settings.write_text(text.replace('WSX_VENUS_SMALL_UPLOAD_REUSE=1',
+                                                 'WSX_VENUS_SMALL_UPLOAD_REUSE=0'))
+                INTEROP.configure_stock_omarchy_chrome(root, home)
+                self.assertIn('WSX_VENUS_SMALL_UPLOAD_REUSE=0\n', settings.read_text())
+
     def test_preserves_snap_command_and_field_codes(self):
         with TemporaryDirectory() as directory:
             source = Path(directory) / 'chromium_chromium.desktop'

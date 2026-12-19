@@ -8,10 +8,13 @@ import json
 import re
 from pathlib import Path
 import shutil
+import sys
 import tarfile
 from urllib.error import HTTPError
 
 VERSION = re.compile(r'[0-9]{1,9}(?:\.[0-9]{1,9}){2,3}(?:-(?:(?:rc|RC)[1-9][0-9]{0,8}(?:-[0-9]+)?|[0-9]+))?')
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from kernel_module_sets import SECTIONFS
 
 
 def stable_wsl_versions():
@@ -65,15 +68,19 @@ def stage_verified_index(source, destination, versions):
     write_staged(destination, entries)
 
 
-def check_module_headers(archive: Path) -> None:
+def check_module_headers(archive: Path, sectionfs=False) -> None:
     with tarfile.open(archive, 'r:gz') as modules:
+        names = []
         for member in modules:
             if (member.type not in (tarfile.REGTYPE, tarfile.AREGTYPE)
                     or member.pax_headers or member.offset_data != member.offset + 512):
                 raise ValueError('Unsupported runtime module tar header: ' + archive.name)
+            names.append(member.name)
+        if sectionfs and (len(names) != len(SECTIONFS) or set(names) != set(SECTIONFS)):
+            raise ValueError('SectionFS module group required: ' + archive.name)
 
 
-def stage(source: Path, destination: Path, versions=None) -> None:
+def stage(source: Path, destination: Path, versions=None, sectionfs=False) -> None:
     if source.is_symlink() or not source.is_dir() or destination.exists() or destination.is_symlink():
         raise ValueError('Unsafe source or existing destination')
     entries = []
@@ -103,7 +110,7 @@ def stage(source: Path, destination: Path, versions=None) -> None:
             digest = hashlib.file_digest(stream, 'sha256').hexdigest()
         if not 0 < size <= 1024 * 1024 * 1024 or metadata.get('schema_version') != 1 or metadata.get('kernel_version') != version or metadata.get('archive') != archive.name or metadata.get('archive_bytes') != size or metadata.get('archive_sha256') != digest:
             raise ValueError('Module archive metadata mismatch: ' + version)
-        check_module_headers(archive)
+        check_module_headers(archive, sectionfs)
         entries.append((archive, {'kernel_version': version, 'archive': archive.name, 'sha256': digest, 'bytes': size}))
     write_staged(destination, entries)
 
@@ -114,6 +121,7 @@ if __name__ == '__main__':
     parser.add_argument('destination', type=Path)
     parser.add_argument('--wsl-stable', action='store_true', help='Include only exact versions referenced by public WSL stable releases')
     parser.add_argument('--verified-index', action='store_true', help='Use a directory already checked by verify-kernel-assets.ps1')
+    parser.add_argument('--sectionfs', action='store_true', help='Require a complete SectionFS module group')
     args = parser.parse_args()
     if args.verified_index and not args.wsl_stable:
         parser.error('--verified-index requires --wsl-stable')
@@ -121,4 +129,4 @@ if __name__ == '__main__':
     if args.verified_index:
         stage_verified_index(args.source, args.destination, versions)
     else:
-        stage(args.source, args.destination, versions)
+        stage(args.source, args.destination, versions, args.sectionfs)

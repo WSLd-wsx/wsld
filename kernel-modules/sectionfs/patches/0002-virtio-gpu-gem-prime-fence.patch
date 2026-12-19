@@ -1,0 +1,288 @@
+--- a/gpu/virtgpu_drv.c
++++ b/gpu/virtgpu_drv.c
+@@ -42,6 +42,7 @@
+ #include <drm/drm_file.h>
+ 
+ #include "virtgpu_drv.h"
++#include "window.h"
+ 
+ #define PCI_DEVICE_ID_VIRTIO_GPU 0x1050
+ 
+@@ -79,6 +80,7 @@
+ 	struct drm_device *dev;
+ 	int ret;
+ 
++	if (!wsx_lookup(vdev)) return -ENODEV;
+ 	if (drm_firmware_drivers_only() && virtio_gpu_modeset == -1)
+ 		return -EINVAL;
+ 
+--- a/gpu/virtgpu_drv.h
++++ b/gpu/virtgpu_drv.h
+@@ -285,6 +285,7 @@
+ 	bool has_indirect;
+ 	bool has_resource_assign_uuid;
+ 	bool has_resource_blob;
++	const struct wsx_window *wsx_window;
+ 	bool has_host_visible;
+ 	bool has_context_init;
+ 	struct virtio_shm_region host_visible_region;
+--- a/gpu/virtgpu_gem.c
++++ b/gpu/virtgpu_gem.c
+@@ -68,6 +68,7 @@
+ 	int ret;
+ 	uint32_t pitch;
+ 
++	if (vgdev->wsx_window) return -EOPNOTSUPP;
+ 	if (args->bpp != 32)
+ 		return -EINVAL;
+ 
+--- a/gpu/virtgpu_ioctl.c
++++ b/gpu/virtgpu_ioctl.c
+@@ -145,6 +145,7 @@
+ 	uint32_t handle = 0;
+ 	struct virtio_gpu_object_params params = { 0 };
+ 
++	if (vgdev->wsx_window) return -EOPNOTSUPP;
+ 	if (vgdev->has_virgl_3d) {
+ 		virtio_gpu_create_context(dev, file);
+ 		params.virgl = true;
+@@ -514,7 +515,14 @@
+ 	struct virtio_gpu_fpriv *vfpriv = file->driver_priv;
+ 	struct drm_virtgpu_resource_create_blob *rc_blob = data;
+ 
+-	if (verify_blob(vgdev, vfpriv, &params, rc_blob,
++	if (vgdev->wsx_window && (rc_blob->blob_mem!=VIRTGPU_BLOB_MEM_HOST3D ||
++        (rc_blob->blob_flags!=1 && rc_blob->blob_flags!=2 && rc_blob->blob_flags!=3) || !rc_blob->size ||
++        rc_blob->size>((rc_blob->blob_id ? 128ULL : 16ULL)<<20))) {
++        pr_notice("D1 unsupported blob mem=%u flags=%u size=%llu\n",
++            rc_blob->blob_mem,rc_blob->blob_flags,rc_blob->size);
++        return -EOPNOTSUPP;
++    }
++    if (verify_blob(vgdev, vfpriv, &params, rc_blob,
+ 			&guest_blob, &host3d_blob))
+ 		return -EINVAL;
+ 
+--- a/gpu/virtgpu_kms.c
++++ b/gpu/virtgpu_kms.c
+@@ -31,6 +31,7 @@
+ #include <drm/drm_managed.h>
+ 
+ #include "virtgpu_drv.h"
++#include "window.h"
+ 
+ static void virtio_gpu_config_changed_work_func(struct work_struct *work)
+ {
+@@ -192,7 +193,11 @@
+ 	if (virtio_has_feature(vgdev->vdev, VIRTIO_GPU_F_RESOURCE_BLOB))
+ 		vgdev->has_resource_blob = true;
+ 
+-	if (virtio_get_shm_region(vgdev->vdev, &vgdev->host_visible_region,
++	if (wsx_lookup(vdev)) {
++		ret = wsx_logical_init(vgdev, wsx_lookup(vdev));
++		if (ret)
++			goto err_vqs;
++	} else if (virtio_get_shm_region(vgdev->vdev, &vgdev->host_visible_region,
+ 				  VIRTIO_GPU_SHM_ID_HOST_VISIBLE)) {
+ 		if (!devm_request_mem_region(&vgdev->vdev->dev,
+ 					     vgdev->host_visible_region.addr,
+@@ -328,7 +333,10 @@
+ 	struct virtio_gpu_fpriv *vfpriv;
+ 	s64 previous_ctx_id;
+ 
+-	/* The cancellation proof excludes all userspace resource submissions. */
++	if (!vgdev->wsx_window || (task_tgid(current) != vgdev->wsx_window->client &&
++        task_tgid(current) != (drm_is_render_client(file) ? vgdev->wsx_window->render_pid : vgdev->wsx_window->seat)))
++        return -EACCES;
++    /* The cancellation proof excludes all userspace resource submissions. */
+ 	if (vgdev->wsx_query_only)
+ 		return -EOPNOTSUPP;
+ 	/* can't create contexts without 3d renderer */
+--- a/gpu/virtgpu_prime.c
++++ b/gpu/virtgpu_prime.c
+@@ -102,6 +102,48 @@
+ 	return virtio_gpu_cmd_resource_assign_uuid(vgdev, objs);
+ }
+ 
++/* Same-device PRIME only. No DMA attachment, physical scatterlist, mmap
++ * or cross-device import. The original file-backed GEM owns the lifetime. */
++static int d1_no_attach(struct dma_buf *buf, struct dma_buf_attachment *a)
++{
++	return -EOPNOTSUPP;
++}
++
++static struct sg_table *d1_no_dma(struct dma_buf_attachment *a,
++				  enum dma_data_direction dir)
++{
++	return ERR_PTR(-EOPNOTSUPP);
++}
++
++static void d1_no_unmap(struct dma_buf_attachment *a, struct sg_table *sg,
++			enum dma_data_direction dir)
++{
++}
++
++static const struct dma_buf_ops d1_local_ops = {
++	.attach = d1_no_attach,
++	.map_dma_buf = d1_no_dma,
++	.unmap_dma_buf = d1_no_unmap,
++	.release = drm_gem_dmabuf_release,
++};
++
++static struct dma_buf *d1_export(struct drm_gem_object *obj, int flags)
++{
++	DEFINE_DMA_BUF_EXPORT_INFO(info);
++	struct dma_buf *buf;
++
++	info.ops = &d1_local_ops;
++	info.size = obj->size;
++	info.flags = flags;
++	info.priv = obj;
++	info.resv = obj->resv;
++	buf = dma_buf_export(&info);
++	if (!IS_ERR(buf)) {
++		drm_dev_get(obj->dev);
++		drm_gem_object_get(obj);
++	}
++	return buf;
++}
+ struct dma_buf *virtgpu_gem_prime_export(struct drm_gem_object *obj,
+ 					 int flags)
+ {
+@@ -112,6 +154,10 @@
+ 	int ret = 0;
+ 	bool blob = bo->host3d_blob || bo->guest_blob;
+ 	DEFINE_DMA_BUF_EXPORT_INFO(exp_info);
++
++	if (vgdev->wsx_window && virtio_gpu_is_vram(bo) &&
++	    (bo->blob_flags & (VIRTGPU_BLOB_FLAG_USE_MAPPABLE | VIRTGPU_BLOB_FLAG_USE_SHAREABLE)))
++		return d1_export(obj, flags);
+ 
+ 	if (!blob) {
+ 		if (vgdev->has_resource_assign_uuid) {
+@@ -300,7 +346,14 @@
+ 	struct drm_gem_object *obj;
+ 	int ret;
+ 
+-	if (buf->ops == &virtgpu_dmabuf_ops.ops) {
++	if (buf->ops == &d1_local_ops) {
++        obj = buf->priv;
++        if (obj->dev != dev || !vgdev->wsx_window)
++            return ERR_PTR(-EXDEV);
++        drm_gem_object_get(obj);
++        return obj;
++    }
++    if (buf->ops == &virtgpu_dmabuf_ops.ops) {
+ 		obj = buf->priv;
+ 		if (obj->dev == dev) {
+ 			/*
+--- a/gpu/virtgpu_vq.c
++++ b/gpu/virtgpu_vq.c
+@@ -222,6 +222,31 @@
+ 		DRM_DEBUG("Huh? zero vbufs reclaimed");
+ }
+ 
++/* The private queue has a terminal error. Use the original request, never
++ * a peer-supplied fence ID. Do not advance the successful fence timeline. */
++static void d1_cancel_fence(struct virtio_gpu_device *vgdev, u64 id)
++{
++    struct virtio_gpu_fence_driver *drv = &vgdev->fence_drv;
++    struct virtio_gpu_fence *f;
++    unsigned long flags;
++
++    spin_lock_irqsave(&drv->lock, flags);
++    list_for_each_entry(f, &drv->fences, node) {
++        if (f->fence_id != id)
++            continue;
++        list_del_init(&f->node);
++        dma_fence_set_error(&f->f, -EIO);
++        dma_fence_signal_locked(&f->f);
++        spin_unlock_irqrestore(&drv->lock, flags);
++        if (f->e) {
++            drm_event_cancel_free(vgdev->ddev, &f->e->base);
++            f->e = NULL;
++        }
++        dma_fence_put(&f->f);
++        return;
++    }
++    spin_unlock_irqrestore(&drv->lock, flags);
++}
+ void virtio_gpu_dequeue_ctrl_func(struct work_struct *work)
+ {
+ 	struct virtio_gpu_device *vgdev =
+@@ -259,7 +284,10 @@
+ 			} else
+ 				DRM_DEBUG("response 0x%x\n", le32_to_cpu(resp->type));
+ 		}
+-		if (resp->flags & cpu_to_le32(VIRTIO_GPU_FLAG_FENCE)) {
++		if (vgdev->wsx_window && resp->type == cpu_to_le32(VIRTIO_GPU_RESP_ERR_UNSPEC) &&
++            (virtio_gpu_vbuf_ctrl_hdr(entry)->flags & cpu_to_le32(VIRTIO_GPU_FLAG_FENCE))) {
++            d1_cancel_fence(vgdev, le64_to_cpu(virtio_gpu_vbuf_ctrl_hdr(entry)->fence_id));
++        } else if (resp->flags & cpu_to_le32(VIRTIO_GPU_FLAG_FENCE)) {
+ 			fence_id = le64_to_cpu(resp->fence_id);
+ 			virtio_gpu_fence_event_process(vgdev, fence_id);
+ 		}
+--- a/gpu/virtgpu_vram.c
++++ b/gpu/virtgpu_vram.c
+@@ -1,5 +1,6 @@
+ // SPDX-License-Identifier: GPL-2.0
+ #include "virtgpu_drv.h"
++#include "window.h"
+ 
+ #include <linux/dma-mapping.h>
+ 
+@@ -10,6 +11,8 @@
+ 	struct virtio_gpu_object_vram *vram = to_virtio_gpu_vram(bo);
+ 	bool unmap;
+ 
++	if (vgdev->wsx_window)
++		wsx_retire(vgdev->wsx_window, obj);
+ 	if (bo->created) {
+ 		spin_lock(&vgdev->host_visible_lock);
+ 		unmap = drm_mm_node_allocated(&vram->vram_node);
+@@ -20,7 +23,8 @@
+ 
+ 		virtio_gpu_cmd_unref_resource(vgdev, bo);
+ 		virtio_gpu_notify(vgdev);
+-		return;
++	} else {
++		virtio_gpu_cleanup_object(bo);
+ 	}
+ }
+ 
+@@ -45,6 +49,9 @@
+ 	wait_event(vgdev->resp_wq, vram->map_state != STATE_INITIALIZING);
+ 	if (vram->map_state != STATE_OK)
+ 		return -EINVAL;
++
++	if (wsx_file_backed(obj))
++		return wsx_file_mmap(obj, vma);
+ 
+ 	vma->vm_pgoff -= drm_vma_node_start(&obj->vma_node);
+ 	vm_flags_set(vma, VM_MIXEDMAP | VM_DONTEXPAND);
+@@ -78,6 +85,9 @@
+ 	struct sg_table *sgt;
+ 	dma_addr_t addr;
+ 	int ret;
++
++	if (vgdev->wsx_window && (bo->blob_flags & VIRTGPU_BLOB_FLAG_USE_MAPPABLE))
++		return ERR_PTR(-EOPNOTSUPP);
+ 
+ 	sgt = kzalloc(sizeof(*sgt), GFP_KERNEL);
+ 	if (!sgt)
+@@ -170,6 +180,16 @@
+ 	/*TODO: Add an error checking helper function in drm_mm.h */
+ 	offset = vram->vram_node.start - vgdev->host_visible_region.addr;
+ 
++	if (vgdev->wsx_window) {
++		struct wsx_ticket t;
++		ret = wsx_bind(vgdev->wsx_window, &bo->base.base, bo->hw_res_handle,
++			       offset, bo->base.base.size, &offset, &t);
++		if (ret) {
++			virtio_gpu_array_put_free(objs);
++			goto err_remove_node;
++		}
++		offset += vgdev->wsx_window->prefix;
++	}
+ 	ret = virtio_gpu_cmd_map(vgdev, objs, offset);
+ 	if (ret) {
+ 		virtio_gpu_array_put_free(objs);
