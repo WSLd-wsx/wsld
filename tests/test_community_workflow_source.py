@@ -17,7 +17,7 @@ class CommunitySourceTests(unittest.TestCase):
         self.assertEqual(image_checkout['with']['ref'], '${{ steps.source.outputs.sha }}')
         self.assertEqual(image['outputs']['source_commit'], '${{ steps.source.outputs.sha }}')
         build = workflow['jobs']['build']
-        self.assertEqual(build['needs'], 'service-image')
+        self.assertEqual(set(build['needs']), {'service-image', 'paired-releases'})
         steps = build['steps']
         shared_commit = '${{ needs.service-image.outputs.source_commit }}'
         checkout = next(step for step in steps if step.get('name') == 'Checkout pinned public Core source')
@@ -27,13 +27,17 @@ class CommunitySourceTests(unittest.TestCase):
         for step in referenced:
             self.assertEqual(step['env']['SOURCE_COMMIT'], shared_commit)
 
-    def test_host_and_draft_inputs_are_automatic(self):
+    def test_host_and_kernel_inputs_pin_the_paired_releases(self):
         path = Path(__file__).resolve().parents[1] / '.github/workflows/community-release.yml'
         workflow = yaml.safe_load(path.read_text(encoding='utf-8'))
-        self.assertEqual(set(workflow[True]['workflow_dispatch']['inputs']), {'release'})
+        self.assertEqual(set(workflow[True]['workflow_dispatch']['inputs']),
+                         {'release', 'runtime_tag', 'kernel_tag'})
         steps = workflow['jobs']['build']['steps']
         runtime = next(step for step in steps if step.get('id') == 'runtime')
-        self.assertIn('gh release view --repo $env:RUNTIME_REPOSITORY', runtime['run'])
+        self.assertIn('gh release view $env:PINNED_RUNTIME_TAG --repo $env:RUNTIME_REPOSITORY', runtime['run'])
+        kernel = next(step for step in steps if step.get('id') == 'kernel')
+        self.assertIn('$kernelTag = $env:PINNED_KERNEL_TAG', kernel['run'])
+        self.assertIn('--wsl-stable --sectionfs', kernel['run'])
         self.assertIn('select(.private == true)', runtime['run'])
         self.assertIn('wsx-runtime.zip', runtime['run'])
         self.assertIn('Get-FileHash', runtime['run'])
