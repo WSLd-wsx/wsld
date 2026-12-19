@@ -54,6 +54,18 @@ The browser requires the process-scoped interop flag because
 does not admit this virtual adapter by default. The initial end-to-end
 qualification covers native Chrome on Omarchy 4.6 with ABI 2.
 
+## Experimental explicit-sync fence export
+
+Set `WSX_VENUS_ASYNC_SYNC_FILE_EXPORT=1` for a tested application that passes
+pending native fences to an explicit-sync consumer. The ICD returns a pending
+`sync_file` when the SectionFS kernel verifies that it belongs to one native
+submit on the same GPU device. Use this setting on the process that owns the
+explicit Wayland acquire and release protocol.
+
+Vulkan WSI present workers and exports without a verified SectionFS identity
+use the synchronous path. Validate the compositor's acquire, presentation and
+release events alongside the visible browser regression output.
+
 ## Experimental small upload reuse
 
 Set `WSX_VENUS_SMALL_UPLOAD_REUSE=1` in the process environment before the
@@ -93,7 +105,9 @@ combined packet is used only when the SectionFS Host also advertises the
 extension in the Venus capset and the submission uses a native queue fence.
 The Host submits the real Vulkan fence before publishing the virtqueue
 sequence. Old Hosts and unsupported submission paths keep the original
-separate packets. The switch defaults to off.
+separate packets. WSX defaults the switch to on for Chrome and Chromium launches
+using the adapted ICD. Set it to `0` before launch to opt out. Other launch
+paths require an explicit opt-in.
 
 ## Graphics acceptance
 

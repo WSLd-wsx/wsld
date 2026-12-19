@@ -1489,3 +1489,627 @@ diff --git a/src/virtio/vulkan/vn_ring.h b/src/virtio/vulkan/vn_ring.h
  void
  vn_ring_wait_roundtrip(struct vn_ring *ring, uint64_t roundtrip_seqno);
  
+diff --git a/src/virtio/vulkan/vn_renderer.h b/src/virtio/vulkan/vn_renderer.h
+--- a/src/virtio/vulkan/vn_renderer.h
++++ b/src/virtio/vulkan/vn_renderer.h
+@@ -69,6 +69,7 @@
+    bool has_timeline_sync;
+    bool has_implicit_fencing;
+    bool has_sectionfs_submit_ack;
++   bool trace_sectionfs_fence_key;
+    bool has_guest_vram;
+
+    uint32_t max_timeline_count;
+@@ -178,7 +179,16 @@
+                       VkDeviceSize size);
+ };
+
++struct vn_wsx_fence_key {
++   uint32_t context;
++   uint32_t ring;
++   uint64_t id;
++};
++
+ struct vn_renderer_sync_ops {
++   bool (*query_wsx_fence_key)(struct vn_renderer *renderer, int fd,
++                              struct vn_wsx_fence_key *key);
++
+    VkResult (*create)(struct vn_renderer *renderer,
+                       uint64_t initial_val,
+                       struct vn_renderer_sync **out_sync);
+diff --git a/src/virtio/vulkan/vn_renderer_virtgpu.c b/src/virtio/vulkan/vn_renderer_virtgpu.c
+--- a/src/virtio/vulkan/vn_renderer_virtgpu.c
++++ b/src/virtio/vulkan/vn_renderer_virtgpu.c
+@@ -363,6 +363,30 @@
+       ret = -1;
+
+    return ret ? -1 : fd;
++}
++
++struct vn_wsx_fence_key_ioctl {
++   int32_t fd;
++   uint32_t flags;
++   struct vn_wsx_fence_key key;
++};
++
++#define VN_DRM_IOCTL_WSX_FENCE_KEY \
++   DRM_IOWR(DRM_COMMAND_BASE + 0x0f, struct vn_wsx_fence_key_ioctl)
++
++static bool
++virtgpu_query_wsx_fence_key(struct vn_renderer *renderer, int fd,
++                          struct vn_wsx_fence_key *key)
++{
++   struct virtgpu *gpu = (struct virtgpu *)renderer;
++   struct vn_wsx_fence_key_ioctl args = { .fd = fd };
++   if (fd < 0 || virtgpu_ioctl(gpu, VN_DRM_IOCTL_WSX_FENCE_KEY, &args))
++      return false;
++   if (!args.key.context || !args.key.ring || args.key.ring >= 64 ||
++       !args.key.id)
++      return false;
++   *key = args.key;
++   return true;
+ }
+
+ static void
+@@ -1098,6 +1122,7 @@
+    struct {
+       struct virgl_renderer_capset_venus standard;
+       char sectionfs_submit_ack[8];
++      char sectionfs_fence_key[8];
+    } caps = { 0 };
+    const int ret =
+       virtgpu_ioctl_get_caps(gpu, gpu->capset.id, gpu->capset.version,
+@@ -1108,6 +1133,11 @@
+    gpu->base.info.has_sectionfs_submit_ack =
+       merge_ack && !strcmp(merge_ack, "1") &&
+       !memcmp(caps.sectionfs_submit_ack, "WSXQACK1", sizeof(caps.sectionfs_submit_ack));
++   const char *trace_key = getenv("WSX_VENUS_TRACE_FENCE_KEY");
++   gpu->base.info.trace_sectionfs_fence_key =
++      gpu->base.info.has_sectionfs_submit_ack &&
++      trace_key && !strcmp(trace_key, "1") &&
++      !memcmp(caps.sectionfs_fence_key, "WSXFDID1", sizeof(caps.sectionfs_fence_key));
+    if (ret) {
+       if (VN_DEBUG(INIT)) {
+          vn_log(gpu->instance, "failed to get venus v%d capset: %s",
+@@ -1363,6 +1393,7 @@
+    gpu->base.bo_ops.flush = virtgpu_bo_flush;
+    gpu->base.bo_ops.invalidate = virtgpu_bo_invalidate;
+
++   gpu->base.sync_ops.query_wsx_fence_key = virtgpu_query_wsx_fence_key;
+    gpu->base.sync_ops.create = virtgpu_sync_create;
+    gpu->base.sync_ops.create_from_syncobj = virtgpu_sync_create_from_syncobj;
+    gpu->base.sync_ops.destroy = virtgpu_sync_destroy;
+diff --git a/src/virtio/vulkan/vn_sync.h b/src/virtio/vulkan/vn_sync.h
+--- a/src/virtio/vulkan/vn_sync.h
++++ b/src/virtio/vulkan/vn_sync.h
+@@ -113,6 +113,12 @@
+    return sem->payload->type == VN_SYNC_TYPE_SYNC;
+ }
+
++struct vn_wsx_fence_key;
++
++bool
++vn_semaphore_query_wsx_fence_key(VkDevice dev_handle, VkSemaphore sem_handle,
++                                struct vn_wsx_fence_key *key);
++
+ bool
+ vn_semaphore_wait_sync_fd(VkDevice dev_handle, VkSemaphore sem_handle);
+
+diff --git a/src/virtio/vulkan/vn_sync.c b/src/virtio/vulkan/vn_sync.c
+--- a/src/virtio/vulkan/vn_sync.c
++++ b/src/virtio/vulkan/vn_sync.c
+@@ -336,6 +336,30 @@
+ }
+
+ /* semaphore commands */
++
++bool
++vn_semaphore_query_wsx_fence_key(VkDevice dev_handle, VkSemaphore sem_handle,
++                                struct vn_wsx_fence_key *key)
++{
++   struct vn_device *dev = vn_device_from_handle(dev_handle);
++   struct vn_semaphore *sem = vn_semaphore_from_handle(sem_handle);
++   struct vn_renderer *renderer = dev->renderer;
++   const struct vn_sync_payload *payload = sem->payload;
++
++   if (!renderer->sync_ops.query_wsx_fence_key)
++      return false;
++   if (payload->type == VN_SYNC_TYPE_IMPORTED_SYNC_FD)
++      return renderer->sync_ops.query_wsx_fence_key(renderer, payload->fd, key);
++   if (payload->type != VN_SYNC_TYPE_SYNC)
++      return false;
++
++   const int fd = vn_renderer_sync_export_syncobj(renderer, payload->sync, true);
++   if (fd < 0)
++      return false;
++   const bool found = renderer->sync_ops.query_wsx_fence_key(renderer, fd, key);
++   close(fd);
++   return found;
++}
+
+ bool
+ vn_semaphore_wait_sync_fd(VkDevice dev_handle, VkSemaphore sem_handle)
+diff --git a/src/virtio/vulkan/vn_queue.c b/src/virtio/vulkan/vn_queue.c
+--- a/src/virtio/vulkan/vn_queue.c
++++ b/src/virtio/vulkan/vn_queue.c
+@@ -42,6 +42,7 @@
+    };
+    VkFence fence_handle;
+    bool can_feedback;
++   struct vn_wsx_fence_key traced_dependency;
+
+    union {
+       /* Bitmask exists for testing if any field is set. */
+@@ -945,12 +946,19 @@
+
+    struct vk_queue *queue_vk = vk_queue_from_handle(submit->queue_handle);
+    VkDevice dev_handle = vk_device_to_handle(queue_vk->base.device);
++   struct vn_device *dev = vn_device_from_handle(dev_handle);
++   submit->traced_dependency = (struct vn_wsx_fence_key){ 0 };
+
+    uint32_t j = 0;
+    const uint32_t wait_count = vn_get_wait_semaphore_count(submit);
+    for (uint32_t i = 0; i < wait_count; i++) {
+       VkSemaphore sem_handle = vn_get_wait_semaphore(submit, i);
+       if (vn_wait_semaphore_is_sync_fd(sem_handle)) {
++         if (wait_count == 1 && dev->renderer->info.trace_sectionfs_fence_key &&
++             (submit->batch_type == VK_STRUCTURE_TYPE_SUBMIT_INFO ||
++              submit->batch_type == VK_STRUCTURE_TYPE_SUBMIT_INFO_2))
++            vn_semaphore_query_wsx_fence_key(dev_handle, sem_handle,
++                                            &submit->traced_dependency);
+          if (!vn_semaphore_wait_sync_fd(dev_handle, sem_handle))
+             return VK_ERROR_DEVICE_LOST;
+
+@@ -1236,7 +1244,8 @@
+    if (dev->renderer->info.has_sectionfs_submit_ack && queue->ring_idx &&
+        queue->ring_seqno_valid) {
+       const VkResult result = vn_ring_submit_sectionfs_ack(
+-         dev->primary_ring, &batch, queue->ring_seqno, &queue->roundtrip_seqno);
++         dev->primary_ring, &batch, queue->ring_seqno, &queue->roundtrip_seqno,
++         submit->traced_dependency.id ? &submit->traced_dependency : NULL);
+       queue->roundtrip_seqno_valid = result == VK_SUCCESS;
+       return result;
+    }
+diff --git a/src/virtio/vulkan/vn_ring.h b/src/virtio/vulkan/vn_ring.h
+--- a/src/virtio/vulkan/vn_ring.h
++++ b/src/virtio/vulkan/vn_ring.h
+@@ -128,12 +128,14 @@
+ vn_ring_submit_roundtrip(struct vn_ring *ring, uint64_t *roundtrip_seqno);
+
+ struct vn_renderer_submit_batch;
++struct vn_wsx_fence_key;
+
+ VkResult
+ vn_ring_submit_sectionfs_ack(struct vn_ring *ring,
+                              struct vn_renderer_submit_batch *batch,
+                              uint32_t ring_seqno,
+-                             uint64_t *roundtrip_seqno);
++                             uint64_t *roundtrip_seqno,
++                             const struct vn_wsx_fence_key *traced_dependency);
+
+ void
+ vn_ring_wait_roundtrip(struct vn_ring *ring, uint64_t roundtrip_seqno);
+diff --git a/src/virtio/vulkan/vn_ring.c b/src/virtio/vulkan/vn_ring.c
+--- a/src/virtio/vulkan/vn_ring.c
++++ b/src/virtio/vulkan/vn_ring.c
+@@ -790,14 +790,25 @@
+ vn_ring_submit_sectionfs_ack(struct vn_ring *ring,
+                              struct vn_renderer_submit_batch *batch,
+                              uint32_t ring_seqno,
+-                             uint64_t *roundtrip_seqno)
++                             uint64_t *roundtrip_seqno,
++                             const struct vn_wsx_fence_key *traced_dependency)
+ {
+    const char tag[] = "WSXQACK1";
+-   uint32_t data[14];
++   const char fence_key_tag[] = "WSXFDID1";
++   uint32_t data[20];
+    struct vn_cs_encoder enc = VN_CS_ENCODER_INITIALIZER_LOCAL(data, sizeof(data));
+
+    mtx_lock(&ring->roundtrip_mutex);
+    const uint64_t seqno = ring->roundtrip_next++;
++   /* Record the producer and consumer endpoint for diagnostics.
++    * Admission, when available, uses a separate pre-publication request.
++    */
++   if (traced_dependency) {
++      vn_cs_encoder_write(&enc, sizeof(fence_key_tag) - 1, fence_key_tag,
++                          sizeof(fence_key_tag) - 1);
++      vn_cs_encoder_write(&enc, sizeof(*traced_dependency), traced_dependency,
++                          sizeof(*traced_dependency));
++   }
+    vn_cs_encoder_write(&enc, sizeof(tag) - 1, tag, sizeof(tag) - 1);
+    vn_encode_vkWaitRingSeqnoMESA(&enc, 0, ring->id, ring_seqno);
+    vn_encode_vkSubmitVirtqueueSeqnoMESA(&enc, 0, ring->id, seqno);
+--- a/src/virtio/vulkan/vn_renderer.h
++++ b/src/virtio/vulkan/vn_renderer.h
+@@ -70,6 +70,7 @@
+    bool has_implicit_fencing;
+    bool has_sectionfs_submit_ack;
+    bool trace_sectionfs_fence_key;
++   bool has_sectionfs_dependency_admission;
+    bool has_guest_vram;
+ 
+    uint32_t max_timeline_count;
+--- a/src/virtio/vulkan/vn_renderer_virtgpu.c
++++ b/src/virtio/vulkan/vn_renderer_virtgpu.c
+@@ -1123,6 +1123,7 @@
+       struct virgl_renderer_capset_venus standard;
+       char sectionfs_submit_ack[8];
+       char sectionfs_fence_key[8];
++      char sectionfs_dependency_admission[8];
+    } caps = { 0 };
+    const int ret =
+       virtgpu_ioctl_get_caps(gpu, gpu->capset.id, gpu->capset.version,
+@@ -1133,6 +1134,12 @@
+    gpu->base.info.has_sectionfs_submit_ack =
+       merge_ack && !strcmp(merge_ack, "1") &&
+       !memcmp(caps.sectionfs_submit_ack, "WSXQACK1", sizeof(caps.sectionfs_submit_ack));
++   const char *admit = getenv("WSX_VENUS_DEPENDENCY_ADMISSION");
++   gpu->base.info.has_sectionfs_dependency_admission =
++      (!admit || strcmp(admit, "0")) &&
++      gpu->base.info.has_sectionfs_submit_ack &&
++      !memcmp(caps.sectionfs_dependency_admission, "WSXADMT1",
++              sizeof(caps.sectionfs_dependency_admission));
+    const char *trace_key = getenv("WSX_VENUS_TRACE_FENCE_KEY");
+    gpu->base.info.trace_sectionfs_fence_key =
+       gpu->base.info.has_sectionfs_submit_ack &&
+--- a/src/virtio/vulkan/vn_sync.h
++++ b/src/virtio/vulkan/vn_sync.h
+@@ -120,6 +120,10 @@
+                                 struct vn_wsx_fence_key *key);
+ 
+ bool
++vn_semaphore_finish_wsx_dependency(VkDevice dev_handle, VkSemaphore sem_handle,
++                                  bool admitted);
++
++bool
+ vn_semaphore_wait_sync_fd(VkDevice dev_handle, VkSemaphore sem_handle);
+ 
+ #endif /* VN_SYNC_H */
+--- a/src/virtio/vulkan/vn_sync.c
++++ b/src/virtio/vulkan/vn_sync.c
+@@ -362,7 +362,8 @@
+ }
+ 
+ bool
+-vn_semaphore_wait_sync_fd(VkDevice dev_handle, VkSemaphore sem_handle)
++vn_semaphore_finish_wsx_dependency(VkDevice dev_handle, VkSemaphore sem_handle,
++                                  bool admitted)
+ {
+    struct vn_device *dev = vn_device_from_handle(dev_handle);
+    struct vn_semaphore *sem = vn_semaphore_from_handle(sem_handle);
+@@ -376,11 +377,10 @@
+          .sync_values = &sync_val,
+          .sync_count = 1,
+       };
+-      VkResult result = vn_renderer_wait(dev->renderer, &wait);
+-      if (result != VK_SUCCESS)
++      if (!admitted && vn_renderer_wait(dev->renderer, &wait) != VK_SUCCESS)
+          return false;
+ 
+-      result = vn_renderer_sync_reset(dev->renderer, payload->sync);
++      VkResult result = vn_renderer_sync_reset(dev->renderer, payload->sync);
+       if (result != VK_SUCCESS)
+          return false;
+       if (payload == &sem->temporary) {
+@@ -393,15 +393,19 @@
+    assert(payload->type == VN_SYNC_TYPE_IMPORTED_SYNC_FD &&
+           payload == &sem->temporary);
+ 
+-   if (payload->fd >= 0) {
+-      if (sync_wait(payload->fd, -1))
+-         return false;
+-   }
++   if (!admitted && payload->fd >= 0 && sync_wait(payload->fd, -1))
++      return false;
+ 
+    vn_sync_payload_release(dev, &sem->temporary);
+    sem->payload = &sem->permanent;
+ 
+    return true;
++}
++
++bool
++vn_semaphore_wait_sync_fd(VkDevice dev_handle, VkSemaphore sem_handle)
++{
++   return vn_semaphore_finish_wsx_dependency(dev_handle, sem_handle, false);
+ }
+ 
+ static VkResult
+--- a/src/virtio/vulkan/vn_ring.h
++++ b/src/virtio/vulkan/vn_ring.h
+@@ -131,6 +131,14 @@
+ struct vn_wsx_fence_key;
+ 
+ VkResult
++vn_ring_submit_sectionfs_dependency(struct vn_ring *ring,
++                                    const struct vn_cs_encoder *cs,
++                                    const struct vn_wsx_fence_key *producer,
++                                    uint64_t queue, uint32_t opcode,
++                                    VkDevice device, VkSemaphore semaphore,
++                                    uint32_t *ring_seqno);
++
++VkResult
+ vn_ring_submit_sectionfs_ack(struct vn_ring *ring,
+                              struct vn_renderer_submit_batch *batch,
+                              uint32_t ring_seqno,
+--- a/src/virtio/vulkan/vn_ring.c
++++ b/src/virtio/vulkan/vn_ring.c
+@@ -12,8 +12,10 @@
+ #include "vn_protocol_driver_transport.h"
+ 
+ #include "vn_cs.h"
++#include "vn_renderer.h"
++#include "vn_renderer_util.h"
+ #include "vn_instance.h"
+-#include "vn_renderer.h"
++#include "vn_sync.h"
+ 
+ #define VN_RING_IDLE_TIMEOUT_NS (1ull * 1000 * 1000)
+ 
+@@ -42,6 +44,7 @@
+ 
+    struct vn_ring_shared shared;
+    uint32_t cur;
++   uint64_t submit_offset;
+ 
+    /* This mutex ensures below:
+     * - atomic of ring submission
+@@ -142,6 +145,7 @@
+    }
+ 
+    ring->cur += size;
++   ring->submit_offset += size;
+ }
+ 
+ static bool
+@@ -627,29 +631,13 @@
+    return upload;
+ }
+ 
+-static VkResult
+-vn_ring_submit_locked(struct vn_ring *ring,
+-                      const struct vn_cs_encoder *cs,
+-                      struct vn_renderer_shmem *extra_shmem,
+-                      uint32_t *ring_seqno)
+-{
+-   const bool direct = vn_ring_submission_can_direct(ring, cs);
+-   if (!direct && cs->storage_type == VN_CS_ENCODER_STORAGE_POINTER) {
+-      cs = vn_ring_cs_upload_locked(ring, cs);
+-      if (!cs)
+-         return VK_ERROR_OUT_OF_HOST_MEMORY;
+-      assert(cs->storage_type != VN_CS_ENCODER_STORAGE_POINTER);
+-   }
+-
+-   struct vn_ring_submission submit;
+-   VkResult result =
+-      vn_ring_submission_prepare(ring, &submit, cs, extra_shmem, direct);
+-   if (result != VK_SUCCESS)
+-      return result;
+-
++static void
++vn_ring_publish_prepared(struct vn_ring *ring, struct vn_ring_submission *submit,
++                         uint32_t *ring_seqno)
++{
+    uint32_t seqno;
+    const bool notify =
+-      vn_ring_submit_internal(ring, submit.submit, submit.cs, &seqno);
++      vn_ring_submit_internal(ring, submit->submit, submit->cs, &seqno);
+    if (notify) {
+       uint32_t notify_ring_data[8];
+       struct vn_cs_encoder local_enc = VN_CS_ENCODER_INITIALIZER_LOCAL(
+@@ -659,12 +647,92 @@
+                                 vn_cs_encoder_get_len(&local_enc));
+    }
+ 
+-   vn_ring_submission_cleanup(&submit);
+-
+    if (ring_seqno)
+       *ring_seqno = seqno;
++}
++
++static VkResult
++vn_ring_submit_locked(struct vn_ring *ring,
++                      const struct vn_cs_encoder *cs,
++                      struct vn_renderer_shmem *extra_shmem,
++                      uint32_t *ring_seqno)
++{
++   const bool direct = vn_ring_submission_can_direct(ring, cs);
++   if (!direct && cs->storage_type == VN_CS_ENCODER_STORAGE_POINTER) {
++      cs = vn_ring_cs_upload_locked(ring, cs);
++      if (!cs)
++         return VK_ERROR_OUT_OF_HOST_MEMORY;
++      assert(cs->storage_type != VN_CS_ENCODER_STORAGE_POINTER);
++   }
++
++   struct vn_ring_submission submit;
++   VkResult result =
++      vn_ring_submission_prepare(ring, &submit, cs, extra_shmem, direct);
++   if (result != VK_SUCCESS)
++      return result;
++
++   vn_ring_publish_prepared(ring, &submit, ring_seqno);
++   vn_ring_submission_cleanup(&submit);
+ 
+    return VK_SUCCESS;
++}
++
++VkResult
++vn_ring_submit_sectionfs_dependency(struct vn_ring *ring,
++                                    const struct vn_cs_encoder *cs,
++                                    const struct vn_wsx_fence_key *producer,
++                                    uint64_t queue, uint32_t opcode,
++                                    VkDevice device, VkSemaphore semaphore,
++                                    uint32_t *ring_seqno)
++{
++   mtx_lock(&ring->mutex);
++   if (!vn_ring_submission_can_direct(ring, cs))
++      goto fallback;
++
++   struct vn_ring_submission submit;
++   VkResult result = vn_ring_submission_prepare(ring, &submit, cs, NULL, true);
++   if (result != VK_SUCCESS)
++      goto unlock;
++
++   const struct {
++      char tag[8];
++      uint64_t ring, offset, queue;
++      struct vn_wsx_fence_key producer;
++      uint32_t opcode, reserved;
++   } request = {"WSXADMT1", ring->id, ring->submit_offset, queue, *producer, opcode, 0};
++   static_assert(sizeof(request) == 56, "SectionFS admission packet layout");
++   volatile atomic_uint *reply = ring->shared.extra;
++   atomic_store_explicit(reply, 0, memory_order_release);
++   result = vn_renderer_submit_simple_sync(ring->instance->renderer, &request, sizeof(request));
++   if (result == VK_SUCCESS) {
++      const uint32_t status = atomic_load_explicit(reply, memory_order_acquire);
++      if (status == 1) {
++         list_addtail(&submit.submit->head, &ring->free_submits);
++         vn_ring_submission_cleanup(&submit);
++         goto fallback;
++      }
++      if (status == 2 && vn_semaphore_finish_wsx_dependency(device, semaphore, true))
++         vn_ring_publish_prepared(ring, &submit, ring_seqno);
++      else
++         result = VK_ERROR_DEVICE_LOST;
++   }
++   if (result != VK_SUCCESS)
++      list_addtail(&submit.submit->head, &ring->free_submits);
++   vn_ring_submission_cleanup(&submit);
++
++unlock:
++   mtx_unlock(&ring->mutex);
++   return result;
++
++fallback:
++   /* Rejection leaves no Host binding. Let other ring callers proceed
++    * while the legacy wait waits for the producer. */
++   mtx_unlock(&ring->mutex);
++   if (!vn_semaphore_wait_sync_fd(device, semaphore))
++      return VK_ERROR_DEVICE_LOST;
++   mtx_lock(&ring->mutex);
++   result = vn_ring_submit_locked(ring, cs, NULL, ring_seqno);
++   goto unlock;
+ }
+ 
+ static void
+--- a/src/virtio/vulkan/vn_queue.c
++++ b/src/virtio/vulkan/vn_queue.c
+@@ -43,6 +43,7 @@
+    VkFence fence_handle;
+    bool can_feedback;
+    struct vn_wsx_fence_key traced_dependency;
++   VkSemaphore sectionfs_dependency_semaphore;
+ 
+    union {
+       /* Bitmask exists for testing if any field is set. */
+@@ -954,12 +955,19 @@
+    for (uint32_t i = 0; i < wait_count; i++) {
+       VkSemaphore sem_handle = vn_get_wait_semaphore(submit, i);
+       if (vn_wait_semaphore_is_sync_fd(sem_handle)) {
+-         if (wait_count == 1 && dev->renderer->info.trace_sectionfs_fence_key &&
++         const bool admit = dev->renderer->info.has_sectionfs_dependency_admission &&
++                            !VN_PERF(NO_ASYNC_QUEUE_SUBMIT) &&
++                            (submit->batch_type == VK_STRUCTURE_TYPE_SUBMIT_INFO ||
++                             submit->batch_type == VK_STRUCTURE_TYPE_SUBMIT_INFO_2) &&
++                            vn_get_cmd_count(submit) > 0;
++         if (wait_count == 1 && (admit || dev->renderer->info.trace_sectionfs_fence_key) &&
+              (submit->batch_type == VK_STRUCTURE_TYPE_SUBMIT_INFO ||
+               submit->batch_type == VK_STRUCTURE_TYPE_SUBMIT_INFO_2))
+             vn_semaphore_query_wsx_fence_key(dev_handle, sem_handle,
+                                             &submit->traced_dependency);
+-         if (!vn_semaphore_wait_sync_fd(dev_handle, sem_handle))
++         if (admit && submit->traced_dependency.id)
++            submit->sectionfs_dependency_semaphore = sem_handle;
++         else if (!vn_semaphore_wait_sync_fd(dev_handle, sem_handle))
+             return VK_ERROR_DEVICE_LOST;
+ 
+          /* drop the sync fd semaphore */
+@@ -1199,6 +1207,44 @@
+          return vn_call_vkQueueBindSparse(
+             dev->primary_ring, submit->queue_handle, batch_count,
+             submit->sparse_batch, submit->fence_handle);
++      }
++   }
++
++   if (submit->sectionfs_dependency_semaphore) {
++      VkDevice device = vn_device_to_handle(dev);
++      /* A guest fence needs to remain attached to the native submit. */
++      if (submit->fence_handle) {
++         if (!vn_semaphore_wait_sync_fd(device, submit->sectionfs_dependency_semaphore))
++            return VK_ERROR_DEVICE_LOST;
++      } else {
++         const bool submit2 = submit->batch_type == VK_STRUCTURE_TYPE_SUBMIT_INFO_2;
++         const size_t size = submit2 ?
++            vn_sizeof_vkQueueSubmit2(submit->queue_handle, batch_count,
++                                    submit->submit2_batch, VK_NULL_HANDLE) :
++            vn_sizeof_vkQueueSubmit(submit->queue_handle, batch_count,
++                                   submit->submit_batch, VK_NULL_HANDLE);
++         void *data = malloc(size);
++         if (!data)
++            return VK_ERROR_OUT_OF_HOST_MEMORY;
++
++         struct vn_cs_encoder enc = VN_CS_ENCODER_INITIALIZER_LOCAL(data, size);
++         if (submit2)
++            vn_encode_vkQueueSubmit2(&enc, 0, submit->queue_handle, batch_count,
++                                    submit->submit2_batch, VK_NULL_HANDLE);
++         else
++            vn_encode_vkQueueSubmit(&enc, 0, submit->queue_handle, batch_count,
++                                   submit->submit_batch, VK_NULL_HANDLE);
++         vn_cs_encoder_commit(&enc);
++         const uint64_t queue_id = vn_cs_handle_load_id(
++            (const void **)&submit->queue_handle, VK_OBJECT_TYPE_QUEUE);
++         const uint32_t opcode = submit2 ? VK_COMMAND_TYPE_vkQueueSubmit2_EXT
++                                         : VK_COMMAND_TYPE_vkQueueSubmit_EXT;
++         VkResult result = vn_ring_submit_sectionfs_dependency(
++            dev->primary_ring, &enc, &submit->traced_dependency, queue_id, opcode,
++            device, submit->sectionfs_dependency_semaphore, &queue->ring_seqno);
++         free(data);
++         queue->ring_seqno_valid = result == VK_SUCCESS;
++         return result;
+       }
+    }
+ 
+--- a/src/virtio/vulkan/vn_renderer.h
++++ b/src/virtio/vulkan/vn_renderer.h
+@@ -71,6 +71,7 @@
+    bool has_sectionfs_submit_ack;
+    bool trace_sectionfs_fence_key;
+    bool has_sectionfs_dependency_admission;
++   bool has_sectionfs_async_sync_file_export;
+    bool has_guest_vram;
+ 
+    uint32_t max_timeline_count;
+--- a/src/virtio/vulkan/vn_renderer_virtgpu.c
++++ b/src/virtio/vulkan/vn_renderer_virtgpu.c
+@@ -1140,6 +1140,12 @@
+       gpu->base.info.has_sectionfs_submit_ack &&
+       !memcmp(caps.sectionfs_dependency_admission, "WSXADMT1",
+               sizeof(caps.sectionfs_dependency_admission));
++   /* Explicit-sync consumers can accept a pending sync_file. Keep the
++    * synchronous export for callers that depend on implicit synchronization. */
++   const char *async_export = getenv("WSX_VENUS_ASYNC_SYNC_FILE_EXPORT");
++   gpu->base.info.has_sectionfs_async_sync_file_export =
++      async_export && !strcmp(async_export, "1") &&
++      !memcmp(caps.sectionfs_fence_key, "WSXFDID1", sizeof(caps.sectionfs_fence_key));
+    const char *trace_key = getenv("WSX_VENUS_TRACE_FENCE_KEY");
+    gpu->base.info.trace_sectionfs_fence_key =
+       gpu->base.info.has_sectionfs_submit_ack &&
+--- a/src/virtio/vulkan/vn_wsi.c
++++ b/src/virtio/vulkan/vn_wsi.c
+@@ -461,6 +461,15 @@
+       }
+    }
+ 
++   /* An opt-in explicit-sync consumer owns the pending FD and passes it
++    * to its compositor. Limit this to verifiable SectionFS fences and
++    * preserve the Vulkan WSI present worker's existing wait contract. */
++   struct vn_wsx_fence_key fence_key;
++   if (!queue && dev->renderer->info.has_sectionfs_async_sync_file_export &&
++       dev->renderer->sync_ops.query_wsx_fence_key &&
++       dev->renderer->sync_ops.query_wsx_fence_key(dev->renderer, fd, &fence_key))
++      return;
++
+    if (queue) {
+       simple_mtx_unlock(&queue->async_present.queue_mutex);
+       vn_wsi_chains_unlock(dev, queue->async_present.info, /*all=*/false);
