@@ -44,21 +44,27 @@ jobs:
           [[ "$KERNEL_TAG" =~ ^wsx-kernel-(rebuild-)?([0-9]+)-[0-9]+$ ]]
           kernel_run=${BASH_REMATCH[2]}
           release_ready() {
-            local token=$1 repository=$2 tag=$3 run=$4 ready state
+            local token=$1 repository=$2 tag=$3 run=$4 artifact=$5 ready state count
             ready=$(GH_TOKEN="$token" gh release view "$tag" --repo "$repository" \
               --json isDraft,isPrerelease --jq '(.isDraft or .isPrerelease) | not' 2>/dev/null) || ready=false
             [[ "$ready" == true ]] && return 0
             state=$(GH_TOKEN="$token" gh run view "$run" --repo "$repository" \
               --json status,conclusion --jq 'select(.status == "completed") | .conclusion' 2>/dev/null) || state=
             if [[ -n "$state" && "$state" != success ]]; then
+              count=$(GH_TOKEN="$token" gh api "repos/$repository/actions/runs/$run/artifacts" \
+                --jq "[.artifacts[] | select(.name == \"$artifact\" and .expired == false)] | length" 2>/dev/null) || count=0
+              if [[ "$count" != 0 ]]; then
+                echo "Verified delivery for $tag is available; waiting for publication"
+                return 1
+              fi
               echo "::error::Build for $tag completed with $state"
               exit 1
             fi
             return 1
           }
           for attempt in $(seq 1 210); do
-            if release_ready "$HOST_TOKEN" "$HOST_REPOSITORY" "$HOST_TAG" "$host_run" &&
-               release_ready "$KERNEL_TOKEN" "$GITHUB_REPOSITORY" "$KERNEL_TAG" "$kernel_run"; then
+            if release_ready "$HOST_TOKEN" "$HOST_REPOSITORY" "$HOST_TAG" "$host_run" wsx-native-release &&
+               release_ready "$KERNEL_TOKEN" "$GITHUB_REPOSITORY" "$KERNEL_TAG" "$kernel_run" wsx-sectionfs-kernel-delivery; then
               printf 'Host release: %s\n\nKernel release: %s\n' "$HOST_TAG" "$KERNEL_TAG" >> "$GITHUB_STEP_SUMMARY"
               exit 0
             fi
