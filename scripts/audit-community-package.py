@@ -53,7 +53,7 @@ def audit(package, output, kernel_evidence=None, require_egl_modifier=False, req
         if require_guest_venus or prefix + 'build-manifest.json' in files:
             venus = json.loads(read(prefix + 'build-manifest.json'))
             names = ('libvulkan_virtio.so', 'virtio_icd.json')
-            if venus.get('mesa_version') != '26.3.1' or set(venus.get('files', {})) != set(names):
+            if venus.get('mesa_version') != '26.3.2' or set(venus.get('files', {})) != set(names):
                 raise ValueError('Invalid Guest Venus manifest')
             for name in names:
                 actual = hashlib.sha256(read(prefix + name, 16 * 1024 * 1024)).hexdigest()

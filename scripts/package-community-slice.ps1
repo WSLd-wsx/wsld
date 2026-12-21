@@ -68,7 +68,7 @@ if ($ServiceImageDirectory) {
 }
 if ($GuestVenusDirectory) {
     $manifest = Get-Content -LiteralPath (Join-Path $GuestVenusDirectory 'build-manifest.json') -Raw | ConvertFrom-Json
-    if ($manifest.mesa_version -cne '26.3.1') { throw 'Unexpected Guest Venus release' }
+    if ($manifest.mesa_version -cne '26.3.2') { throw 'Unexpected Guest Venus release' }
     foreach ($name in @('libvulkan_virtio.so','virtio_icd.json')) {
         $actual = (Get-FileHash -LiteralPath (Join-Path $GuestVenusDirectory $name) -Algorithm SHA256).Hash.ToLowerInvariant()
         if ($actual -cne $manifest.files.$name) { throw "Guest Venus manifest mismatch: $name" }
