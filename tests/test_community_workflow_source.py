@@ -34,7 +34,7 @@ class CommunitySourceTests(unittest.TestCase):
                          {'release', 'runtime_tag', 'kernel_tag'})
         steps = workflow['jobs']['build']['steps']
         runtime = next(step for step in steps if step.get('id') == 'runtime')
-        self.assertIn('gh release view $env:PINNED_RUNTIME_TAG --repo $env:RUNTIME_REPOSITORY', runtime['run'])
+        self.assertIn('gh api "repos/$env:RUNTIME_REPOSITORY/releases/tags/$env:PINNED_RUNTIME_TAG"', runtime['run'])
         kernel = next(step for step in steps if step.get('id') == 'kernel')
         self.assertIn('$kernelTag = $env:PINNED_KERNEL_TAG', kernel['run'])
         self.assertIn('--wsl-stable --sectionfs', kernel['run'])

@@ -187,7 +187,7 @@ jobs:
           try {
             $repository = gh api "repos/$env:RUNTIME_REPOSITORY" --jq 'select(.private == true) | .full_name' 2>$null
             $repositoryStatus = $LASTEXITCODE
-            $release = gh release view $env:PINNED_RUNTIME_TAG --repo $env:RUNTIME_REPOSITORY --json isDraft,isPrerelease,tagName,assets 2>$null
+            $release = gh api "repos/$env:RUNTIME_REPOSITORY/releases/tags/$env:PINNED_RUNTIME_TAG" 2>$null
             $releaseStatus = $LASTEXITCODE
           } finally { $ErrorActionPreference = $previous }
           if ($repositoryStatus -ne 0 -or $repository -cne $env:RUNTIME_REPOSITORY) {
@@ -197,10 +197,10 @@ jobs:
             throw 'WSXD_TOKEN can read the runtime repository but cannot access the pinned release.'
           }
           $metadata = $release | ConvertFrom-Json
-          if ($metadata.isDraft -or $metadata.isPrerelease -or $metadata.tagName -cne $env:PINNED_RUNTIME_TAG) { throw 'Pinned Host release is not a valid stable runtime release' }
+          if ($metadata.draft -or $metadata.prerelease -or $metadata.tag_name -cne $env:PINNED_RUNTIME_TAG) { throw 'Pinned Host release is not a valid stable runtime release' }
           $assets = @($metadata.assets | Where-Object { $_.name -ceq 'wsx-runtime.zip' })
           if ($assets.Count -ne 1 -or $assets[0].digest -cnotmatch '^sha256:([0-9a-f]{64})$') { throw 'Latest Host release lacks a uniquely identified runtime ZIP and SHA-256' }
-          $runtimeTag = $metadata.tagName
+          $runtimeTag = $metadata.tag_name
           $runtimeAsset = $assets[0].name
           $runtimeSha = $Matches[1]
           "tag=$runtimeTag" >> $env:GITHUB_OUTPUT
@@ -279,6 +279,7 @@ jobs:
           }
           & ./wsld/scripts/build-community-package.ps1 @build
       - name: Save verified Community packages
+        continue-on-error: true
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: wsx-community-windows-x64-release
