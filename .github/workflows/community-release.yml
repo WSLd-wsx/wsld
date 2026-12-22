@@ -7,9 +7,9 @@ on:
         type: string
         required: true
       kernel_tag:
-        description: Exact paired SectionFS kernel release tag
+        description: Optional SectionFS kernel release tag (defaults to the newest published release)
         type: string
-        required: true
+        default: ''
       release:
         description: Publish a pre-release (leave unchecked to create a draft)
         type: boolean
@@ -41,8 +41,10 @@ jobs:
           [[ "$HOST_REPOSITORY" =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ ]]
           [[ "$HOST_TAG" =~ ^host-[a-f0-9]{12}-([0-9]+)$ ]]
           host_run=${BASH_REMATCH[1]}
-          [[ "$KERNEL_TAG" =~ ^wsx-kernel-(rebuild-)?([0-9]+)-[0-9]+$ ]]
-          kernel_run=${BASH_REMATCH[2]}
+          if [[ -n "$KERNEL_TAG" ]]; then
+            [[ "$KERNEL_TAG" =~ ^wsx-kernel-(rebuild-)?([0-9]+)-[0-9]+$ ]]
+            kernel_run=${BASH_REMATCH[2]}
+          fi
           release_ready() {
             local token=$1 repository=$2 tag=$3 run=$4 artifact=$5 ready state count
             ready=$(GH_TOKEN="$token" gh release view "$tag" --repo "$repository" \
@@ -64,7 +66,7 @@ jobs:
           }
           for attempt in $(seq 1 210); do
             if release_ready "$HOST_TOKEN" "$HOST_REPOSITORY" "$HOST_TAG" "$host_run" wsx-native-release &&
-               release_ready "$KERNEL_TOKEN" "$GITHUB_REPOSITORY" "$KERNEL_TAG" "$kernel_run" wsx-sectionfs-kernel-delivery; then
+               { [[ -z "$KERNEL_TAG" ]] || release_ready "$KERNEL_TOKEN" "$GITHUB_REPOSITORY" "$KERNEL_TAG" "$kernel_run" wsx-sectionfs-kernel-delivery; }; then
               printf 'Host release: %s\n\nKernel release: %s\n' "$HOST_TAG" "$KERNEL_TAG" >> "$GITHUB_STEP_SUMMARY"
               exit 0
             fi
@@ -227,13 +229,17 @@ jobs:
           $download = "$env:RUNNER_TEMP/wsx-kernel-assets"
           New-Item -ItemType Directory -Path $download | Out-Null
           $kernelTag = $env:PINNED_KERNEL_TAG
+          if (-not $kernelTag) {
+            $kernelTag = python wsld/scripts/select-kernel-release.py
+            if ($LASTEXITCODE -ne 0) { throw 'Cannot select latest kernel release' }
+          }
           if ($kernelTag -cnotmatch '^wsx-kernel-(rebuild-)?[0-9]+-[0-9]+$') { throw 'Invalid pinned kernel release tag' }
           $kernelRelease = gh release view $kernelTag --repo WSLd-wsx/wsld --json isDraft,isPrerelease,tagName | ConvertFrom-Json
           if ($LASTEXITCODE -ne 0 -or $kernelRelease.isDraft -or $kernelRelease.isPrerelease -or $kernelRelease.tagName -cne $kernelTag) { throw 'Pinned kernel release is unavailable' }
           gh release download $kernelTag --repo WSLd-wsx/wsld --pattern 'modules_*.tar.gz' --pattern 'modules_*.json' --pattern 'source-materials-*.json' --pattern 'source-review-*.json' --pattern 'module-sources-*.tar.gz' --pattern 'kernel-config-*.txt' --pattern 'kernel-source-*.tar.gz' --pattern 'build-inputs-*.tar.gz' --pattern 'evidence-*.tar.gz' --pattern 'build-evidence-*.tar.gz' --dir $download
           if ($LASTEXITCODE -ne 0) { throw 'Cannot download kernel module release assets' }
           "Kernel module release: $kernelTag" >> $env:GITHUB_STEP_SUMMARY
-          python wsld/scripts/stage-kernel-assets.py $download "$env:RUNNER_TEMP/wsx-product-runtime/runtime/kernel-modules" --wsl-stable --sectionfs
+          python wsld/scripts/stage-kernel-assets.py $download "$env:RUNNER_TEMP/wsx-product-runtime/runtime/kernel-modules" --wsl-supported --sectionfs
           if ($LASTEXITCODE -ne 0) { throw 'Kernel module assets failed staging verification' }
           python wsld/scripts/collect-community-kernel-evidence.py "$env:RUNNER_TEMP/wsx-product-runtime/runtime/kernel-modules/index.json" $download "$env:RUNNER_TEMP/wsx-kernel-source-evidence.zip" --release-tag $kernelTag --links-output "$env:RUNNER_TEMP/KERNEL-SOURCE-LINKS.md"
           if ($LASTEXITCODE -ne 0) { throw 'Kernel source evidence verification failed' }

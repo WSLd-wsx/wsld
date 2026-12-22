@@ -16,7 +16,9 @@ while IFS=$'\t' read -r target version; do
   (cd "$root/$version" && sha256sum --check "SHA256SUMS-$version-$run_id")
 done < "$targets"
 tag="wsx-kernel-$run_id"
-gh release create "$tag" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --draft --latest=false --title "WSX kernel modules $run_id" --notes 'Modules with source and build evidence. Runtime acceptance and source completeness require separate review.'
+gh api --method POST "repos/$GITHUB_REPOSITORY/git/refs" \
+  -f "ref=refs/tags/$tag" -f "sha=$GITHUB_SHA" >/dev/null
+gh release create "$tag" --repo "$GITHUB_REPOSITORY" --verify-tag --draft --latest=false --title "WSX kernel modules $run_id" --notes 'Modules with source and build evidence. Runtime acceptance and source completeness require separate review.'
 gh release upload "$tag" "$merged"/* --repo "$GITHUB_REPOSITORY"
 mkdir "$readback"
 for asset in "$merged"/*; do

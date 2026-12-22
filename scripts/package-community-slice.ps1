@@ -52,8 +52,8 @@ $kernelModules = Join-Path $RuntimePackage 'kernel-modules'
 if (-not (Test-Path -LiteralPath $kernelModules -PathType Container)) { throw 'Versioned kernel modules are required for the community package' }
 & (Join-Path $PSScriptRoot 'verify-kernel-assets.ps1') -Directory $kernelModules
 $packagedKernelModules = Join-Path $content 'kernel-modules'
-& python (Join-Path $PSScriptRoot 'stage-kernel-assets.py') $kernelModules $packagedKernelModules --verified-index --wsl-stable
-if ($LASTEXITCODE -ne 0) { throw 'Cannot stage kernel modules referenced by stable WSL releases' }
+& python (Join-Path $PSScriptRoot 'stage-kernel-assets.py') $kernelModules $packagedKernelModules --verified-index
+if ($LASTEXITCODE -ne 0) { throw 'Cannot copy the verified kernel module index' }
 & (Join-Path $PSScriptRoot 'verify-kernel-assets.ps1') -Directory $packagedKernelModules
 if ($KernelSourceLinks) {
     Copy-Item -LiteralPath $KernelSourceLinks -Destination (Join-Path $content 'KERNEL-SOURCE-LINKS.md')

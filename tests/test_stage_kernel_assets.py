@@ -70,6 +70,10 @@ class StageKernelAssetsTests(unittest.TestCase):
                         'archive_bytes': archive.stat().st_size, 'archive_sha256': hashlib.sha256(archive.read_bytes()).hexdigest()}
             (source / 'modules_6.18.58.1-1-22-1.json').write_text(json.dumps(metadata))
             module.stage(source, root / 'result')
+            with self.assertRaisesRegex(ValueError, 'Missing modules.*6.18.54.1-1'):
+                module.stage(source, root / 'incomplete', {'6.18.54.1-1', '6.18.58.1-1'},
+                             require_coverage=True)
+            self.assertFalse((root / 'incomplete').exists())
             index = json.loads((root / 'result/index.json').read_bytes())
             self.assertEqual(index['modules'][0]['sha256'], metadata['archive_sha256'])
             archive.write_bytes(b'modified fixture')

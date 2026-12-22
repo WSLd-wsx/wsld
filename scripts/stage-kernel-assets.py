@@ -17,6 +17,15 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from kernel_module_sets import SECTIONFS
 
 
+def supported_wsl_versions():
+    import runpy
+
+    discovery = runpy.run_path(str(Path(__file__).with_name("discover-kernel-series.py")))
+    releases = discovery["selected_releases"](discovery["published_releases"]("microsoft/WSL"))
+    with ThreadPoolExecutor(max_workers=8) as workers:
+        return set(workers.map(discovery["wsl_kernel"], (release["tag"] for release in releases)))
+
+
 def stable_wsl_versions():
     script = Path(__file__).with_name('discover-kernel-series.py')
     spec = importlib.util.spec_from_file_location('discover_kernel_series', script)
@@ -60,7 +69,7 @@ def stage_verified_index(source, destination, versions):
     entries = []
     for entry in index['modules']:
         version = entry['kernel_version']
-        if version in versions:
+        if versions is None or version in versions:
             filename = f'modules_{version}.tar.gz'
             if not VERSION.fullmatch(version) or entry['archive'] != filename:
                 raise ValueError('Invalid kernel module entry')
@@ -80,7 +89,7 @@ def check_module_headers(archive: Path, sectionfs=False) -> None:
             raise ValueError('SectionFS module group required: ' + archive.name)
 
 
-def stage(source: Path, destination: Path, versions=None, sectionfs=False) -> None:
+def stage(source: Path, destination: Path, versions=None, sectionfs=False, require_coverage=False) -> None:
     if source.is_symlink() or not source.is_dir() or destination.exists() or destination.is_symlink():
         raise ValueError('Unsafe source or existing destination')
     entries = []
@@ -112,6 +121,10 @@ def stage(source: Path, destination: Path, versions=None, sectionfs=False) -> No
             raise ValueError('Module archive metadata mismatch: ' + version)
         check_module_headers(archive, sectionfs)
         entries.append((archive, {'kernel_version': version, 'archive': archive.name, 'sha256': digest, 'bytes': size}))
+    if require_coverage:
+        missing = versions - {item['kernel_version'] for _, item in entries}
+        if missing:
+            raise ValueError('Missing modules for published WSL 3.0.3+: ' + ', '.join(sorted(missing)))
     write_staged(destination, entries)
 
 
@@ -122,11 +135,14 @@ if __name__ == '__main__':
     parser.add_argument('--wsl-stable', action='store_true', help='Include only exact versions referenced by public WSL stable releases')
     parser.add_argument('--verified-index', action='store_true', help='Use a directory already checked by verify-kernel-assets.ps1')
     parser.add_argument('--sectionfs', action='store_true', help='Require a complete SectionFS module group')
+    parser.add_argument('--wsl-supported', action='store_true',
+                        help='Require all kernel versions referenced by released WSL 3.0.3 and above')
     args = parser.parse_args()
-    if args.verified_index and not args.wsl_stable:
-        parser.error('--verified-index requires --wsl-stable')
-    versions = stable_wsl_versions() if args.wsl_stable else None
+    if args.wsl_supported and (args.wsl_stable or args.verified_index):
+        parser.error('--wsl-supported requires direct release asset verification')
+    versions = supported_wsl_versions() if args.wsl_supported else (
+        stable_wsl_versions() if args.wsl_stable else None)
     if args.verified_index:
         stage_verified_index(args.source, args.destination, versions)
     else:
-        stage(args.source, args.destination, versions, args.sectionfs)
+        stage(args.source, args.destination, versions, args.sectionfs, args.wsl_supported)
