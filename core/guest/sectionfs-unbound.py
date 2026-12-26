@@ -1,4 +1,4 @@
-"""Read-only check before fresh SectionFS recovery."""
+"""Probe SectionFS state and recover a matching, disconnected session."""
 import errno
 import fcntl
 from pathlib import Path
@@ -13,7 +13,8 @@ def unbound(instance, root=Path('/')):
     identity = uuid.UUID(instance)
     if not identity.int:
         return False
-    for name in ('sys/module/wsx_sectionfs', 'dev/wsx_d1_drm', 'run/seatd.sock',
+    for name in ('sys/module/wsx_sectionfs', 'sys/devices/wsx-d1-native',
+                 'dev/wsx_d1_drm', 'run/seatd.sock',
                  'mnt/wsl/wsx-' + identity.hex, 'sys/module/wsx_virtio_msg_pci'):
         path = root / name
         if path.exists() or path.is_symlink():
@@ -48,8 +49,13 @@ def recover_once(instance, root):
     if ((params / 'wsx_sectionfs_instance').read_text().strip() != identity.hex or
             (params / 'session_mode').read_text().strip() != 'Y'):
         return False
+    # A stopped provider may retain just its root carrier. Only the new
+    # driver can prove final parent release under its serialization lock.
+    carrier = root / 'sys/devices/wsx-d1-native'
+    pending = params / 'parent_pending'
     if ((root / 'run/seatd.sock').exists() or
-            (root / 'sys/devices/wsx-d1-native').exists() or
+            (carrier.exists() and not (pending.is_file() and pending.read_text().strip() == 'Y'
+                                       and (carrier / 'module').resolve() == module.resolve())) or
             any((root / 'run/wsx').glob('*.json')) or
             any((root / 'sys/bus/platform/devices').glob('wsx-virtio-msg.*'))):
         raise RecoveryPending('Guest device or session teardown is still in progress')
@@ -66,6 +72,8 @@ def recover_once(instance, root):
             raise
     finally:
         os.close(fd)
+    if carrier.exists() or carrier.is_symlink():
+        raise RecoveryPending('SectionFS carrier release is still pending')
     subprocess.run(['/usr/bin/rmmod', 'wsx_sectionfs'], check=True)
     return unbound(instance, root)
 

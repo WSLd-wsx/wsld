@@ -20,7 +20,7 @@ class CommunityBuildInputsTests(unittest.TestCase):
         self.addCleanup(temp.cleanup)
         root = Path(temp.name)
         self.args = SimpleNamespace(host_tag='host-fixture', kernel_tag='wsx-kernel-1-1')
-        for name in ('source', 'evidence', 'kernel_modules', 'service', 'venus'):
+        for name in ('source', 'evidence', 'kernel_modules', 'service'):
             directory = root / name
             directory.mkdir()
             setattr(self.args, name, directory)
@@ -45,14 +45,9 @@ class CommunityBuildInputsTests(unittest.TestCase):
         self.write_json(self.args.kernel_modules / 'index.json', {'modules': [{
             'archive': archive, 'sha256': hashlib.sha256(b'kernel').hexdigest(),
         }]})
-        self.write_json(self.args.venus / 'build-manifest.json', {
-            'mesa_archive_sha256': 'a' * 64, 'patch_sha256': 'b' * 64,
-        })
         for directory, name in (
             (self.args.service, 'wsx-service-build-platform.tsv'),
             (self.args.service, 'wsx-service-packages.tsv'),
-            (self.args.venus, 'arch-build-packages.txt'),
-            (self.args.venus, 'build-container.txt'),
         ):
             (directory / name).write_bytes(b'fixture 1.0\n')
         self.package('wsxdesk.exe', b'local')
@@ -79,10 +74,19 @@ class CommunityBuildInputsTests(unittest.TestCase):
     def test_detects_dependency_and_build_platform_changes(self):
         before = INPUTS.capture(self.args)
         (self.args.service / 'wsx-service-build-platform.tsv').write_bytes(b'fixture 2.0\n')
-        (self.args.venus / 'arch-build-packages.txt').write_bytes(b'fixture 2.0\n')
+        (self.args.service / 'wsx-service-packages.tsv').write_bytes(b'fixture 2.0\n')
         after = INPUTS.capture(self.args)
         self.assertNotEqual(before['service_build_platform_sha256'], after['service_build_platform_sha256'])
-        self.assertNotEqual(before['venus_packages_sha256'], after['venus_packages_sha256'])
+        self.assertNotEqual(before['service_packages_sha256'], after['service_packages_sha256'])
+
+    def test_rejects_bundled_venus_even_without_manifest(self):
+        spec = importlib.util.spec_from_file_location('community_audit', SCRIPT.with_name('audit-community-package.py'))
+        audit = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(audit)
+        for member in ('guest-graphics/venus-linux-x64/virtio_icd.json', 'other/LIBVULKAN_VIRTIO.SO'):
+            self.package(member, b'fixture')
+            with self.assertRaisesRegex(ValueError, 'system Venus'):
+                audit.audit(self.args.package, self.args.evidence / 'audit.json')
 
     def test_accepts_different_windows_versions_but_rejects_a_different_toolchain(self):
         local = INPUTS.capture(self.args)

@@ -81,7 +81,7 @@ or disabled as ordinary diagnostic logging. WebView2 controls its own cache.
 Build on your local Windows installation with Rust 1.95.0 and the MSVC
 toolset and Windows SDK versions selected for the `windows-2022` runner.
 The build evidence records the Windows version and toolchain used for that build.
-Provide Ubuntu 24.04 x86-64 with Docker for the Linux build inputs. Use a
+Provide Ubuntu 24.04 x86-64 for the Linux build inputs. Use a
 clean checkout of the exact `main` commit to release.
 The Windows runner and the local VM both call
 `scripts/build-community-package.ps1`. The script builds the CLI and GUI,
@@ -91,8 +91,7 @@ the build evidence directory.
 Prepare inputs locally with the same recipes as CI:
 
 - Build the service image with `sudo bash scripts/build-service-image.sh OUTPUT`
-  after installing `debootstrap` and `debian-archive-keyring`. Build the guest
-  driver with `bash scripts/build-community-venus.sh OUTPUT`.
+  after installing `debootstrap` and `debian-archive-keyring`. Use the guest distribution’s Vulkan driver.
 - Download the selected `wsx-runtime.zip` from the private Host release and
   extract it with `scripts/extract-community-runtime.py`. Download the kernel
   assets from the chosen published release, stage the stable subset with

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Stage a WSX Venus ICD and adapt browser desktop launches."""
+"""Use session graphics for native browsers and preserve confined package launchers."""
 import configparser
 import hashlib
 import json
@@ -19,9 +19,9 @@ FIREFOX_SNAP = Path('/snap/bin/firefox')
 GUEST_PROFILE = Path('/usr/lib/wsx/guest-profile.json')
 NATIVE_FIREFOX = Path('/usr/lib/firefox/firefox')
 SYSTEM_VENUS_ICD = Path('/usr/share/vulkan/icd.d/virtio_icd.json')
+ICD_SELECTORS = ('VK_DRIVER_FILES', 'VK_ICD_FILENAMES')
 SEEDED_FIREFOX = Path('/usr/lib/wsx/launch-seeded-firefox')
 SNAP_STORE = Path('/snap/snap-store/current')
-SNAP_MESA_2604 = Path('/snap/mesa-2604/current/meta/snap.yaml')
 OMARCHY_BROWSER = Path('/usr/bin/omarchy-cmd-default-browser')
 OMARCHY_CHROME_LAUNCHER = 'wsx-omarchy-chrome'
 OMARCHY_CHROME_ENTRY = Path('/usr/share/applications/google-chrome.desktop')
@@ -34,19 +34,18 @@ VENUS_INTEROP = {
     'WSX_VENUS_PROBE_CANVAS_ALIAS': '1',
     'WSX_VENUS_PROBE_ZINK_CANVAS': '1',
 }
-CHROMIUM_VENUS_DEFAULTS = {
-    'WSX_VENUS_MERGE_SUBMIT_ACK': '1',
-    'WSX_VENUS_SMALL_UPLOAD_REUSE': '1',
+# Keep explicit opt-outs from previously generated Omarchy settings.
+VENUS_DRIVER_DEFAULTS = {
+    'WSX_VENUS_MERGE_SUBMIT_ACK',
+    'WSX_VENUS_SMALL_UPLOAD_REUSE',
+    'WSX_VENUS_DMA_BUF_REUSE',
+    'WSX_VENUS_DEPENDENCY_ADMISSION',
 }
 OMARCHY_VENUS_DEFAULTS = {
     **VENUS_INTEROP,
-    **CHROMIUM_VENUS_DEFAULTS,
-    'WSX_VENUS_DMA_BUF_REUSE': '1',
-    'WSX_VENUS_DEPENDENCY_ADMISSION': '1',
     'WSX_VENUS_ASYNC_SYNC_FILE_EXPORT': '1',
 }
 CHROMIUM_INIT_MARKER = '# Managed by WSX Chromium Snap interop\n'
-COMPONENTS = ('libvulkan_virtio.so', 'virtio_icd.json')
 MARKER = 'X-WSX-Browser-Interop=true'
 SNAP_APPS = Path('/var/lib/snapd/desktop/applications')
 APPLICATION_DIRS = ('/usr/local/share/applications', '/usr/share/applications', str(SNAP_APPS))
@@ -219,11 +218,11 @@ def enable_firefox_webgpu(directory):
             + b'user_pref("dom.webgpu.enabled", true);\n')
 
 
-def arch_firefox_defaults_supported(staged_venus):
+def arch_firefox_defaults_supported(paired):
     # Older Plasma images may not advertise their graphics stack.
     if cachyos_native_firefox():
         return True
-    if not staged_venus:
+    if not paired:
         return False
     try:
         profile = json.loads(GUEST_PROFILE.read_bytes())
@@ -265,13 +264,92 @@ def loadable(path):
         return False
 
 
-def configure_stock_omarchy_chrome(directory, home):
+def run_user_systemctl(home, *commands):
+    runtime = Path(f'/run/user/{os.getuid()}')
+    bus = runtime / 'bus'
+    if bus.is_socket():
+        env = dict(os.environ, HOME=str(home), XDG_RUNTIME_DIR=str(runtime),
+                   DBUS_SESSION_BUS_ADDRESS=f'unix:path={bus}')
+        output = b''
+        for args in commands:
+            result = subprocess.run(['/usr/bin/systemctl', '--user', *args],
+                                    env=env, capture_output=True, check=True, timeout=4)
+            output = result.stdout
+        return output.decode(errors='replace')
+
+
+def system_venus():
+    # Match the native desktop's candidate order. Never search browser
+    # directories or substitute a 32-bit manifest for a missing native one.
+    for path in (SYSTEM_VENUS_ICD, SYSTEM_VENUS_ICD.with_name('virtio_icd.x86_64.json')):
+        try:
+            if path.is_symlink() or not path.is_file():
+                continue
+            with path.open('rb') as stream:
+                raw = stream.read(2 * 1024 * 1024 + 1)
+            if len(raw) > 2 * 1024 * 1024:
+                continue
+            icd = json.loads(raw)['ICD']
+            library = icd['library_path']
+            if (library in ('libvulkan_virtio.so', '/usr/lib/libvulkan_virtio.so',
+                            '/usr/lib/x86_64-linux-gnu/libvulkan_virtio.so')
+                    and icd.get('library_arch') in (None, '64')):
+                return path, library
+        except (OSError, KeyError, TypeError, ValueError, RecursionError):
+            continue
+    return None
+
+
+def legacy_browser_icd(value, home):
+    path = Path(value)
+    return (path.name == 'virtio_icd.json'
+            and path.parent.parent == home / '.local/share/wsx/browser-interop'
+            and re.fullmatch('[0-9a-f]{64}', path.parent.name) is not None)
+
+
+def retire_omarchy_overrides(home):
+    # Older releases exported the browser ICD to every user service. Only
+    # migrate our content-addressed path and the explicitly marked drop-in.
+    settings = home / '.config/environment.d/95-wsx-venus.conf'
+    prewarm = home / '.config/systemd/user/omarchy-browser-prewarm.service.d/95-wsx-venus.conf'
+    changed = False
+    if not prewarm.is_symlink() and prewarm.is_file() and prewarm.read_text().startswith(UNIT_MARKER):
+        prewarm.unlink()
+        changed = True
+    if not settings.is_symlink() and settings.is_file():
+        rows = settings.read_text().splitlines()
+        if any(row.startswith('VK_DRIVER_FILES=') and legacy_browser_icd(row.split('=', 1)[1], home)
+               for row in rows):
+            keep = []
+            for row in rows:
+                key, _, value = row.partition('=')
+                if key == 'VK_DRIVER_FILES' and legacy_browser_icd(value, home):
+                    continue
+                if value == '1' and (key in OMARCHY_VENUS_DEFAULTS or key in VENUS_DRIVER_DEFAULTS):
+                    continue
+                keep.append(row)
+            if keep:
+                replace(settings, ('\n'.join(keep) + '\n').encode())
+            else:
+                settings.unlink()
+            changed = True
+    if changed:
+        manager = run_user_systemctl(home, ['daemon-reload'], ['show-environment'])
+        for row in (manager or '').splitlines():
+            if row.startswith('VK_DRIVER_FILES=') and legacy_browser_icd(row.split('=', 1)[1], home):
+                stock = system_venus()
+                if stock and not any(line.startswith('VK_ICD_FILENAMES=') for line in manager.splitlines()):
+                    run_user_systemctl(home, ['set-environment', f'VK_DRIVER_FILES={stock[0]}'])
+                else:
+                    run_user_systemctl(home, ['unset-environment', 'VK_DRIVER_FILES'])
+
+
+def configure_stock_omarchy_chrome(home):
     if not OMARCHY_BROWSER.is_file() or not OMARCHY_CHROME_ENTRY.is_file():
         return
     entry = home / '.local/share/applications' / OMARCHY_CHROME_ENTRY.name
     flags = home / '.config/chrome-flags.conf'
-    settings = home / '.config/environment.d/95-wsx-venus.conf'
-    if (flags.is_symlink() or settings.is_symlink()
+    if (flags.is_symlink()
             or entry.is_symlink() and entry.resolve() != OMARCHY_CHROME_ENTRY
             or not entry.is_symlink() and entry.exists() and MARKER not in entry.read_text().splitlines()):
         return
@@ -298,21 +376,7 @@ def configure_stock_omarchy_chrome(directory, home):
         rows.append(chromium_flags[-1])
     if not any(flag.startswith('--ozone-platform=') for flag in arguments):
         rows.append('--ozone-platform=wayland')
-    icd = directory / 'virtio_icd.json'
-    if not re.fullmatch(r'/[a-zA-Z0-9_./-]+', str(icd)):
-        return
-    defaults = dict(OMARCHY_VENUS_DEFAULTS)
-    if settings.exists():
-        for row in settings.read_text().splitlines():
-            name, _, value = row.partition('=')
-            if name in defaults and value in ('0', '1'):
-                defaults[name] = value
-            elif name != 'VK_DRIVER_FILES' and row and not row.startswith('#'):
-                return
-    assignments = [f'VK_DRIVER_FILES={icd}', *(f'{name}={value}' for name, value in defaults.items())]
-    settings.parent.mkdir(parents=True, exist_ok=True)
     flags.parent.mkdir(parents=True, exist_ok=True)
-    replace(settings, ('\n'.join(assignments) + '\n').encode())
     replace(flags, ('\n'.join(rows) + '\n').encode())
     if not entry.is_symlink():
         # The symlink always resolves to the package's current desktop entry.
@@ -320,36 +384,14 @@ def configure_stock_omarchy_chrome(directory, home):
         if not pending.exists() and not pending.is_symlink():
             pending.symlink_to(OMARCHY_CHROME_ENTRY)
             pending.replace(entry)
-    runtime = Path(f'/run/user/{os.getuid()}')
-    bus = runtime / 'bus'
-    if bus.is_socket():
-        env = dict(os.environ, HOME=str(home), XDG_RUNTIME_DIR=str(runtime),
-                   DBUS_SESSION_BUS_ADDRESS=f'unix:path={bus}')
-        subprocess.run(['/usr/bin/systemctl', '--user', 'set-environment', *assignments],
-                       env=env, capture_output=True, check=True, timeout=4)
 
 
-def stage(uid, package, instance):
+def stage(uid, instance, paired):
     if os.getuid() != 0 or uid < 1000:
         raise ValueError('Expected an unprivileged desktop account')
     account = pwd.getpwuid(uid)
     launcher_source = launcher_bytes(Path(__file__).read_bytes())
-    files = {}
-    mesa_version = None
-    if package is not None and os.uname().machine == 'x86_64':
-        manifest = json.loads((package / 'build-manifest.json').read_bytes())
-        mesa_version = manifest.get('mesa_version')
-        if (not isinstance(mesa_version, str) or not re.fullmatch(r'[0-9]+\.[0-9]+\.[0-9]+', mesa_version)
-                or set(manifest.get('files', [])) != set(COMPONENTS)):
-            raise ValueError('Invalid Venus ICD manifest')
-        for name in COMPONENTS:
-            with (package / name).open('rb') as stream:
-                payload = stream.read((16 << 20) + 1)
-            if not payload or len(payload) > 16 << 20 or digest(payload) != manifest['files'][name]:
-                raise ValueError(f'Invalid Venus ICD component: {name}')
-            files[name] = payload
-
-    if arch_firefox_defaults_supported(bool(files)):
+    if arch_firefox_defaults_supported(paired):
         try:
             configure_arch_firefox_default()
         except OSError as error:
@@ -365,41 +407,32 @@ def stage(uid, package, instance):
     apps.mkdir(parents=True, exist_ok=True)
     remove_legacy_entries(apps)
     preserve_snap_entries(apps)
-    if not files:
+    try:
+        retire_snap_overrides(home)
+        retire_omarchy_overrides(home)
+    except (OSError, ValueError, subprocess.SubprocessError) as error:
+        print(f'Cannot retire legacy browser settings: {error}', file=sys.stderr)
+    if not paired:
         return 'desktop-entries-only'
     configure_firefox(home)
     runtime = data / 'wsx/browser-interop'
     runtime.mkdir(mode=0o700, parents=True, exist_ok=True)
-    identity = digest(launcher_source + b''.join(files.values()))
+    identity = digest(launcher_source)
     version = runtime / identity
     version.mkdir(mode=0o700, exist_ok=True)
-    for name, payload in files.items():
-        replace(version / name, payload)
     script = version / 'launch.py'
     replace(script, launcher_source)
     replace(version / 'instance', instance.encode())
-    if not loadable(version / 'libvulkan_virtio.so'):
-        return 'incompatible-guest-abi'
-    if mesa_version == '26.3.2':
-        try:
-            configure_stock_omarchy_chrome(version, home)
-        except (OSError, ValueError, subprocess.SubprocessError) as error:
-            print(f'Cannot configure stock Omarchy Chrome: {error}', file=sys.stderr)
+    try:
+        configure_stock_omarchy_chrome(home)
+    except (OSError, ValueError, subprocess.SubprocessError) as error:
+        print(f'Cannot configure stock Omarchy Chrome: {error}', file=sys.stderr)
     refresh_browser_entries(script, home)
     watch_browser_entries(script, home)
     return 'ready'
 
 
 def refresh_browser_entries(script, home):
-    try:
-        configure_snap_store_venus(script.parent, home)
-    except (OSError, ValueError, KeyError):
-        # A Snap runtime setup failure must not block other desktop entries.
-        pass
-    try:
-        configure_chromium_snap(script.parent, home)
-    except (OSError, ValueError):
-        pass
     apps = home / '.local/share/applications'
     # Snap's privileged desktop launcher requires the original exported entry.
     snap_ids = preserve_snap_entries(apps)
@@ -414,17 +447,11 @@ def refresh_browser_entries(script, home):
             if not shim.is_file():
                 replace(shim, launcher_bytes(script.read_bytes(), executable=True), 0o700)
             chrome_launcher = str(shim)
-    native_firefox = cachyos_native_firefox()
     for ident, source in system_desktop_entries():
         if ident in snap_ids or source.parent == SNAP_APPS:
             continue
         try:
             destination = apps / ident
-            if native_firefox and stock_firefox_entry(source):
-                if (not destination.is_symlink() and destination.is_file()
-                        and MARKER.encode() in destination.read_bytes().splitlines()):
-                    destination.unlink()
-                continue
             override_entry(source, destination,
                            lambda kind: chrome_launcher if kind == 'chrome' else launcher)
         except (OSError, UnicodeError):
@@ -432,30 +459,15 @@ def refresh_browser_entries(script, home):
 
 
 def cachyos_native_firefox():
-    # The Plasma Guest session already provides Zink and the system Venus ICD.
-    # Keep the packaged Firefox entry when that stack is available.
+    # The stock Venus ICD also supports the WebGPU preference fallback.
     try:
         distro = Path('/etc/os-release').read_text().splitlines()
         if not any(line in ('NAME=CachyOS', 'NAME="CachyOS"') for line in distro):
             return False
-        library = json.loads(SYSTEM_VENUS_ICD.read_text())['ICD']['library_path']
-        return (os.access(NATIVE_FIREFOX, os.X_OK)
-                and Path(library).name == 'libvulkan_virtio.so'
-                and loadable(library))
+        stock = system_venus()
+        return bool(stock and os.access(NATIVE_FIREFOX, os.X_OK) and loadable(stock[1]))
     except (OSError, KeyError, TypeError, ValueError):
         return False
-
-
-def stock_firefox_entry(source):
-    group = ''
-    for line in source.read_text().splitlines():
-        if line.startswith('['):
-            group = line
-        if group == '[Desktop Entry]' and line.startswith('Exec='):
-            command = desktop_exec(line[5:])
-            return (command is not None and command[0] == 'firefox'
-                    and Path(command[1][0]) == NATIVE_FIREFOX)
-    return False
 
 
 def watch_browser_entries(script, home):
@@ -483,14 +495,7 @@ def watch_browser_entries(script, home):
             replace(units / name, (UNIT_MARKER + definition).encode())
         if not enabled.is_symlink():
             enabled.symlink_to(target)
-        runtime = Path(f'/run/user/{os.getuid()}')
-        bus = runtime / 'bus'
-        if bus.is_socket():
-            env = dict(os.environ, HOME=str(home), XDG_RUNTIME_DIR=str(runtime),
-                       DBUS_SESSION_BUS_ADDRESS=f'unix:path={bus}')
-            for args in (['daemon-reload'], ['start', path_unit]):
-                subprocess.run(['/usr/bin/systemctl', '--user', *args],
-                               env=env, capture_output=True, check=True, timeout=4)
+        run_user_systemctl(home, ['daemon-reload'], ['start', path_unit])
     except (OSError, UnicodeError, subprocess.SubprocessError):
         # Initial discovery is still available if the user manager cannot watch.
         pass
@@ -512,81 +517,24 @@ def browser_options(flags):
     return [*preserved, '--enable-features=' + ','.join(dict.fromkeys([*enabled, FEATURE]))]
 
 
-def snap_driver(directory, kind, home):
-    # Strict snaps can read their own common directory across revisions.
-    target = home / 'snap' / kind / 'common/wsx-venus' / directory.name
-    target.mkdir(mode=0o700, parents=True, exist_ok=True)
-    for name in COMPONENTS:
-        data = (directory / name).read_bytes()
-        destination = target / name
-        if not destination.is_file() or destination.read_bytes() != data:
-            replace(destination, data)
-    return target
-
-
-def configure_chromium_snap(directory, home):
-    if not CHROMIUM_SNAP.is_file():
-        return
+def retire_snap_overrides(home):
     init = home / '.chromium-browser.init'
-    if init.is_symlink() or (init.exists() and not init.read_text().startswith(CHROMIUM_INIT_MARKER)):
-        return
-    instance = (directory / 'instance').read_text().strip()
-    driver = snap_driver(directory, 'chromium', home) / 'virtio_icd.json'
-    exports = ''.join(f'            export {key}={value}\n' for key, value in VENUS_INTEROP.items())
-    exports += ''.join(f'            export {key}="${{{key}-{value}}}"\n'
-                       for key, value in CHROMIUM_VENUS_DEFAULTS.items())
-    # Both the menu and the store use the Snap's own launcher and init hook.
-    payload = CHROMIUM_INIT_MARKER + f'''if [ "${{WSX_DESKTOP_INSTANCE:-}}" = {shlex.quote(instance)} ] &&
-    [ -n "${{WAYLAND_DISPLAY:-}}" ] &&
-    [ "${{SNAP_VERSION%%.*}}" -ge {CHROMIUM_INTEROP_MAJOR} ] 2>/dev/null &&
-    [ -r {shlex.quote(str(driver))} ]; then
-    case "$CHROMIUM_FLAGS" in
-        *--enable-features=*|*--disable-features=*{FEATURE}*|*--use-webgpu-adapter=*|*--force-webgpu-compat*|*--ozone-platform=*) ;;
-        *)
-            CHROMIUM_FLAGS="$CHROMIUM_FLAGS --enable-features={FEATURE} --ozone-platform=wayland"
-            export VK_DRIVER_FILES={shlex.quote(str(driver))}
-{exports}            ;;
-    esac
-fi
-'''
-    if not init.exists() or init.read_bytes() != payload.encode():
-        replace(init, payload.encode())
-
-
-def configure_snap_store_venus(directory, home):
-    try:
-        revision = SNAP_STORE.resolve(strict=True).name
-    except FileNotFoundError:
-        return
-    if not re.fullmatch(r'[0-9]+', revision):
-        return
-    # Use the Vulkan loader's XDG discovery inside the Snap so the stock
-    # desktop command can keep using the session's Zink configuration.
-    driver = snap_driver(directory, 'snap-store', home)
-    manifest = json.loads((driver / 'virtio_icd.json').read_bytes())
-    manifest['ICD']['library_path'] = str(driver / 'libvulkan_virtio.so')
-    icds = home / 'snap/snap-store' / revision / '.config/vulkan/icd.d'
-    icds.mkdir(parents=True, exist_ok=True)
-    entry = icds / 'wsx-virtio_icd.json'
-    payload = (json.dumps(manifest) + '\n').encode()
-    if not entry.is_file() or entry.read_bytes() != payload:
-        replace(entry, payload)
-
-
-def firefox_snap_supports_venus():
-    if not SNAP_MESA_2604.is_file():
-        return False
-    version = re.search(r'^version:\s*[\x27"]?(\d+)\.(\d+)\.(\d+)',
-                        SNAP_MESA_2604.read_text(), re.MULTILINE)
-    # Earlier Zink providers crash on mapping device-local Firefox buffers.
-    if not version or tuple(map(int, version.groups())) < (26, 2, 4):
-        return False
-    result = subprocess.run(['/usr/bin/snap', 'connections', 'firefox'],
-                            capture_output=True, text=True, timeout=5)
-    return result.returncode == 0 and any(
-        row.split()[:3] == ['content[gpu-2604]', 'firefox:gpu-2604', 'mesa-2604:gpu-2604']
-        for row in result.stdout.splitlines()
-    )
+    if not init.is_symlink() and init.is_file() and init.read_text().startswith(CHROMIUM_INIT_MARKER):
+        init.unlink()
+    # Only remove manifests referring to the old per-user WSX bundle.
+    store = home / 'snap/snap-store'
+    for entry in store.glob('*/.config/vulkan/icd.d/wsx-virtio_icd.json'):
+        revision = entry.relative_to(store).parts[0]
+        if not revision.isdigit() or entry.is_symlink() or not entry.is_file():
+            continue
+        try:
+            library = Path(json.loads(entry.read_bytes())['ICD']['library_path'])
+        except (OSError, ValueError, KeyError, TypeError):
+            continue
+        if (library.name == 'libvulkan_virtio.so'
+                and library.parent.parent == store / 'common/wsx-venus'
+                and re.fullmatch('[0-9a-f]{64}', library.parent.name)):
+            entry.unlink()
 
 
 def gnome_owns_instance(instance):
@@ -615,27 +563,31 @@ def active_wayland_session(directory):
 
 def adapted_launch(kind, browser, base, arguments=()):
     directory = Path(__file__).resolve().parent
-    if (not active_wayland_session(directory)
-            or not (directory / 'virtio_icd.json').is_file()
-            or not loadable(directory / 'libvulkan_virtio.so')):
+    if not active_wayland_session(directory):
         return None
+    if browser in (FIREFOX_SNAP, SEEDED_FIREFOX, CHROMIUM_SNAP):
+        return None
+    # Preserve explicit loader choices and the distribution's session variants.
+    env = base.copy()
+    for key in ICD_SELECTORS:
+        if env.get(key) and legacy_browser_icd(env[key], Path.home()):
+            del env[key]
+    if not any(key in env for key in ICD_SELECTORS):
+        stock = system_venus()
+        if stock:
+            env['VK_DRIVER_FILES'] = str(stock[0])
     with browser.open('rb') as stream:
         wrapper = stream.read(16 * 1024)
     sandbox_package = (browser.resolve().is_relative_to('/snap') or
                        b'/snap/bin/' in wrapper or b'snap run ' in wrapper or
                        '/flatpak/' in str(browser.resolve()) or b'flatpak run ' in wrapper)
     if kind == 'firefox':
-        firefox_snap = browser in (FIREFOX_SNAP, SEEDED_FIREFOX)
-        if ((sandbox_package and not firefox_snap)
+        if (sandbox_package
                 or base.get('MOZ_ENABLE_WAYLAND') == '0'
                 or base.get('GDK_BACKEND', '').split(',')[0] == 'x11'
                 or base.get('LIBGL_ALWAYS_SOFTWARE', '').lower() in ('1', 'true', 'yes', 'on')
                 or any(arg in ('-headless', '--headless') for arg in arguments)):
             return None
-        if firefox_snap and not firefox_snap_supports_venus():
-            return None
-        driver = snap_driver(directory, kind, Path.home()) if firefox_snap else directory
-        env = dict(base, VK_DRIVER_FILES=str(driver / 'virtio_icd.json'))
         env.setdefault('MESA_LOADER_DRIVER_OVERRIDE', 'zink')
         env.setdefault('GALLIUM_DRIVER', 'zink')
         return browser, [], env
@@ -664,16 +616,11 @@ def adapted_launch(kind, browser, base, arguments=()):
     ozone = next((flag for flag in reversed(explicit) if flag.startswith('--ozone-platform=')), None)
     if ozone and ozone != '--ozone-platform=wayland':
         return None
-    chromium_snap = kind == 'chromium' and browser == CHROMIUM_SNAP
-    if sandbox_package and not chromium_snap:
+    if sandbox_package:
         return None
     proc = subprocess.run([browser, '--version'], capture_output=True, text=True, timeout=5)
     version = re.match(r'(?:Google Chrome|Chromium) (\d+)\.\d+', proc.stdout.strip())
     if adapted and version and int(version[1]) >= CHROMIUM_INTEROP_MAJOR:
-        driver = snap_driver(directory, kind, Path.home()) if chromium_snap else directory
-        env = {**base, **VENUS_INTEROP, 'VK_DRIVER_FILES': str(driver / 'virtio_icd.json')}
-        for key, value in CHROMIUM_VENUS_DEFAULTS.items():
-            env.setdefault(key, value)
         # The installed wrapper already supplies its own non-feature flags.
         flags_to_pass = adapted if omarchy_wrapper else adapted[-1:]
         if ozone is None:
@@ -724,7 +671,9 @@ if __name__ == '__main__':
         if os.geteuid() != 0 and active_wayland_session(script.parent):
             refresh_browser_entries(script, Path.home())
     elif sys.argv[1:2] == ['--install'] and len(sys.argv) == 5:
-        print(stage(int(sys.argv[2]), None if sys.argv[3] == '-' else Path(sys.argv[3]), sys.argv[4]))
+        if sys.argv[3] not in ('-', 'system'):
+            raise ValueError('Unexpected browser graphics mode')
+        print(stage(int(sys.argv[2]), sys.argv[4], paired=sys.argv[3] == 'system'))
     elif sys.argv[1:2] == ['--launch'] and len(sys.argv) >= 3 and sys.argv[2] in BROWSERS:
         launch(sys.argv[2], sys.argv[3:])
     else:

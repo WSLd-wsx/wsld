@@ -1,0 +1,36 @@
+--- a/gpu/virtgpu_submit.c
++++ b/gpu/virtgpu_submit.c
+@@ -19,4 +19,5 @@
+ 
+ #include "virtgpu_drv.h"
++#include "submit-limits.h"
+ 
+ struct virtio_gpu_submit_post_dep {
+@@ -487,4 +488,9 @@
+ 		return -ENOSYS;
+ 
++	/* Reject impossible direct chains before allocation or fence setup. */
++	if (vgdev->wsx_window &&
++	    !wsx_submit_fits(exbuf->size, virtqueue_get_vring_size(vgdev->ctrlq.vq)))
++		return -EINVAL;
++
+ 	if (exbuf->flags & ~VIRTGPU_EXECBUF_FLAGS)
+ 		return ret;
+--- a/gpu/virtgpu_ioctl.c
++++ b/gpu/virtgpu_ioctl.c
+@@ -36,4 +36,5 @@
+ 
+ #include "virtgpu_drv.h"
++#include "submit-limits.h"
+ 
+ #define VIRTGPU_BLOB_FLAG_USE_MASK (VIRTGPU_BLOB_FLAG_USE_MAPPABLE | \
+@@ -517,4 +518,9 @@
+ 	struct drm_virtgpu_resource_create_blob *rc_blob = data;
+ 
++	/* Reject impossible direct chains before allocation or fence setup. */
++	if (vgdev->wsx_window &&
++	    !wsx_submit_fits(rc_blob->cmd_size, virtqueue_get_vring_size(vgdev->ctrlq.vq)))
++		return -EINVAL;
++
+ 	if (vgdev->wsx_window && (rc_blob->blob_mem!=VIRTGPU_BLOB_MEM_HOST3D ||
+         (rc_blob->blob_flags!=1 && rc_blob->blob_flags!=2 && rc_blob->blob_flags!=3) || !rc_blob->size ||

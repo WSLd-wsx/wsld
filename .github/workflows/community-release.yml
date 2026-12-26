@@ -105,14 +105,6 @@ jobs:
           path: ${{ runner.temp }}/wsx-service-image/
           if-no-files-found: error
           retention-days: 1
-      - name: Build the Linux Venus ICD
-        run: bash scripts/build-community-venus.sh "$RUNNER_TEMP/wsx-venus"
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
-        with:
-          name: wsx-venus-linux-x64
-          path: ${{ runner.temp }}/wsx-venus/venus-linux-x64/
-          if-no-files-found: error
-          retention-days: 1
   build:
     needs: [service-image, paired-releases]
     if: ${{ github.ref == 'refs/heads/main' }}
@@ -259,10 +251,6 @@ jobs:
         with:
           name: wsx-service-image
           path: ${{ runner.temp }}/wsx-service-image
-      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
-        with:
-          name: wsx-venus-linux-x64
-          path: ${{ runner.temp }}/wsx-venus-linux-x64
       - name: Build and package community edition
         shell: pwsh
         env:
@@ -278,7 +266,7 @@ jobs:
           $build = @{
             Root = "$root/wsx-product-runtime"; Evidence = "$root/wsx-community-build"
             Package = "$root/wsx-community-package"; Service = "$root/wsx-service-image"
-            Venus = "$root/wsx-venus-linux-x64"; RuntimeZip = "$root/wsx-runtime-download/$env:RUNTIME_ASSET"
+            RuntimeZip = "$root/wsx-runtime-download/$env:RUNTIME_ASSET"
             KernelEvidence = "$root/wsx-kernel-source-evidence.zip"; KernelLinks = "$root/KERNEL-SOURCE-LINKS.md"
             Source = $env:SOURCE_COMMIT; Version = $env:COMMUNITY_VERSION
             HostTag = $env:RUNTIME_TAG; KernelTag = $env:KERNEL_TAG

@@ -127,7 +127,37 @@ def monitor(instance, owner, relay, call, root=ROOT):
         time.sleep(0.5)
 
 
-def serve(instance, tools):
+def control_stream(port):
+    """Only connection setup can fall back. Never replay a published slot."""
+    if port is None:
+        return None
+    if not 0 < port < 0xffffffff:
+        raise ValueError('Invalid SectionFS control port')
+    try:
+        stream = socket.socket(socket.AF_VSOCK, socket.SOCK_STREAM)
+    except (AttributeError, OSError):
+        return None
+    try:
+        stream.settimeout(3)
+        stream.connect((socket.VMADDR_CID_HOST, port))
+        nonce = secrets.token_bytes(32)
+        stream.sendall(nonce)
+    except OSError:
+        stream.close()
+        return None
+    try:
+        sys.stdout.buffer.write(b'WSX-SECTIONFS-VSOCK-CONTROL-V1!!' + nonce)
+        sys.stdout.buffer.flush()
+        if not select.select([sys.stdin], [], [], 6)[0] or os.read(0, 1) != b'V':
+            raise RuntimeError('Unconfirmed SectionFS control channel')
+        stream.setblocking(True)
+        return stream
+    except BaseException:
+        stream.close()
+        raise
+
+
+def serve(instance, tools, port=None):
     if not instance.int or os.geteuid() or not tools.is_absolute():
         raise ValueError('Invalid Guest session parameters')
     profile = json.loads((ROOT / 'wsx-runtime.json').read_text())
@@ -143,7 +173,11 @@ def serve(instance, tools):
     directory = Path('/mnt/wsl') / ('wsx-' + instance.hex)
     directory.mkdir(mode=0o700)
     try:
-        with bind_broker(directory, tools) as broker:
+        with contextlib.ExitStack() as setup:
+            stream = control_stream(port)
+            if stream is not None:
+                setup.enter_context(stream)
+            broker = setup.enter_context(bind_broker(directory, tools))
             for name, file in reuse['SECTIONFS']:
                 if name not in admission['loaded']:
                     args = ['session_mode=1', 'wsx_sectionfs_instance=' + instance.hex,
@@ -154,7 +188,8 @@ def serve(instance, tools):
             controller(instance)
             a, b = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
             with a, b:
-                relay = spawn(tools / 'wsx-sectionfs-relay', [instance.hex], [broker, a])
+                relay = spawn(tools / 'wsx-sectionfs-relay', [instance.hex], [broker, a],
+                              stdin=stream, stdout=stream)
                 owner = spawn(tools / 'wsx-sectionfs-owner', ['--session'], [b],
                               stdin=subprocess.PIPE, stdout=subprocess.PIPE)
         try:
@@ -184,4 +219,4 @@ def serve(instance, tools):
 
 
 if __name__ == '__main__':
-    serve(uuid.UUID(sys.argv[1]), Path(sys.argv[2]))
+    serve(uuid.UUID(sys.argv[1]), Path(sys.argv[2]), int(sys.argv[3]) if len(sys.argv) == 4 else None)

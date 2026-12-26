@@ -9,6 +9,39 @@ import uuid
 monitor = runpy.run_path(str(Path(__file__).parents[1] / 'guest/sectionfs-session.py'))['monitor']
 
 
+class ControlStream(unittest.TestCase):
+    connect = staticmethod(monitor.__globals__['control_stream'])
+
+    def test_legacy_and_unavailable(self):
+        with patch('socket.socket') as create:
+            self.assertIsNone(self.connect(None))
+            create.assert_not_called()
+            stream = create.return_value
+            stream.connect.side_effect = OSError('unavailable')
+            self.assertIsNone(self.connect(49000))
+            stream.close.assert_called_once()
+            stream.sendall.assert_not_called()
+
+    def test_only_activate_after_private_ack(self):
+        for ack in (b'V', b'X', b''):
+            with self.subTest(ack=ack), patch('socket.socket') as create, \
+                    patch('select.select', return_value=([0], [], [])), \
+                    patch('sys.stdout') as out, patch('os.read', return_value=ack):
+                stream = create.return_value
+                if ack == b'V':
+                    self.assertIs(self.connect(49000), stream)
+                    stream.setblocking.assert_called_once_with(True)
+                else:
+                    with self.assertRaisesRegex(RuntimeError, 'Unconfirmed'):
+                        self.connect(49000)
+                    stream.close.assert_called_once()
+                    stream.setblocking.assert_not_called()
+                hello = out.buffer.write.call_args.args[0]
+                self.assertEqual(hello[:32], b'WSX-SECTIONFS-VSOCK-CONTROL-V1!!')
+                self.assertEqual(len(hello), 64)
+                stream.sendall.assert_called_once_with(hello[32:])
+
+
 class SectionFsSession(unittest.TestCase):
     def setUp(self):
         directory = tempfile.TemporaryDirectory()
@@ -98,11 +131,52 @@ class SectionFsAdmission(unittest.TestCase):
                 (root / name).mkdir(parents=True)
                 self.assertFalse(check(instance, root))
 
+    def test_recovery_requires_exact_pending_carrier_and_driver_confirmation(self):
+        import errno
+        import shutil
+        tools = runpy.run_path(str(Path(__file__).parents[1] / 'guest/sectionfs-unbound.py'))
+        recover = tools['recover_once']
+        instance = uuid.uuid4()
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            module = root / 'sys/module/wsx_sectionfs'
+            params = module / 'parameters'
+            params.mkdir(parents=True)
+            (params / 'wsx_sectionfs_instance').write_text(instance.hex)
+            (params / 'session_mode').write_text('Y')
+            carrier = root / 'sys/devices/wsx-d1-native'
+            carrier.mkdir(parents=True)
+            (root / 'dev').mkdir()
+            control = root / 'dev/wsx_d1_drm'
+            control.touch()
+            with patch('fcntl.ioctl') as ioctl, patch('subprocess.run') as unload:
+                self.assertFalse(recover(str(uuid.uuid4()), root))
+                for value in (None, 'N', 'Y'):
+                    if value:
+                        (params / 'parent_pending').write_text(value)
+                    with self.assertRaises(tools['RecoveryPending']):
+                        recover(str(instance), root)
+                ioctl.assert_not_called()
+                (carrier / 'module').symlink_to(module)
+                ioctl.side_effect = OSError(errno.EBUSY, 'lease')
+                with self.assertRaises(tools['RecoveryPending']):
+                    recover(str(instance), root)
+                self.assertEqual(ioctl.call_args.args[1:], (0x40204405, instance.hex.encode()))
+                ioctl.side_effect = None
+                with self.assertRaises(tools['RecoveryPending']):
+                    recover(str(instance), root)
+                unload.assert_not_called()
+                ioctl.side_effect = lambda *_: shutil.rmtree(carrier)
+                unload.side_effect = lambda *a, **kw: (shutil.rmtree(module), control.unlink())
+                self.assertTrue(recover(str(instance), root))
+                unload.assert_called_once_with(['/usr/bin/rmmod', 'wsx_sectionfs'], check=True)
+
     def test_unbound_rejects_retained_state(self):
         path = Path(__file__).parents[1] / 'guest/sectionfs-unbound.py'
         check = runpy.run_path(str(path))['unbound']
         instance = uuid.uuid4()
-        for name in ('sys/module/wsx_sectionfs', 'dev/wsx_d1_drm', 'run/seatd.sock',
+        for name in ('sys/module/wsx_sectionfs', 'sys/devices/wsx-d1-native',
+                     'dev/wsx_d1_drm', 'run/seatd.sock',
                      'mnt/wsl/wsx-' + instance.hex, 'run/wsx/another.json',
                      'sys/bus/platform/devices/wsx-virtio-msg.2.auto'):
             with self.subTest(name=name), tempfile.TemporaryDirectory() as directory:

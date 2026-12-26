@@ -1,44 +1,24 @@
 # WSX browser Vulkan interoperability
 
-Community packages provide a side-by-side x86-64 Linux Mesa Venus ICD. The
-WSX desktop stages it for the session user when the negotiated graphics path
-supports modifier ABI 2 and the guest can load the packaged library. Guest
-discovery does not use the distribution name. The default Mesa and the
-original rootfs image remain available. Guests that lack the matching
-userspace ABI continue to use their existing graphics stack.
+Community releases use the distribution's installed Mesa and Venus ICD.
+The browser launcher follows the active desktop session and preserves
+explicit Vulkan loader settings. Without a loader override it selects the
+system virtio ICD when present. No Mesa version comparison or separate
+browser driver is required. Confined browsers use their package graphics
+provider. The launcher does not replace compositor components.
 
-WSX discovers **Google Chrome**, **Chromium**, and **Firefox** entries
-in system XDG application directories. User-level overrides keep each original
-desktop ID, command arguments, URL field codes, and supported actions. Existing
-user-managed entries are preserved. The user manager watches the standard
-system and Snap application directories so that browsers can be installed
-after the desktop starts.
+The browser adapter preserves user-owned desktop entries, enables the
+Firefox WebGPU default on supported Arch desktops and keeps the Chromium
+interop feature for compatible native launches. Omarchy keeps its native
+Chrome launcher. During upgrades WSX retires its old driver selectors
+without deleting the distribution's driver or an unrelated user setting.
+Restart the entire browser process before checking the loaded library.
 
-The launch wrapper checks the active WSX Wayland session before selecting
-the side-by-side Venus ICD. Chrome and Chromium require version 158 or newer
-and receive the Chromium interop feature. An explicit WebGPU backend, a
-different Ozone platform, or an explicit interop disable keeps the original
-launch behavior. Native Firefox uses Zink and Venus with its own WebGPU
-configuration.
+## Historical driver experiments
 
-On Omarchy with the 26.3.2 ICD, Chrome keeps the package's desktop entry and
-launcher. WSX configures the browser's native flags file and publishes the
-validated ICD and GPU defaults in the desktop user's systemd environment.
-Chrome must fully exit before it can load a newly selected driver. Chromium
-and Firefox Snaps use their respective common data directories.
-
-Firefox Snap uses the WSX path when its `gpu-2604` plug is connected to
-`mesa-2604` and that provider is version 26.2.4 or newer. Ubuntu 26.10
-was verified from the GNOME application entry with Mozilla Firefox 161.0.1
-from `latest/stable` and Canonical Mesa 26.2.4 from `latest/beta`.
-The Firefox core24 Snap's Mesa 25.2.8 and the core26 provider's Mesa 26.0.3
-both reported `VK_ERROR_MEMORY_MAP_FAILED` during startup. Older provider
-and Flatpak launches retain their package defaults.
-
-Ubuntu 26.10's native Firefox passed with Mesa 26.2.4. Native Firefox on
-Ubuntu 26.04.1 with Mesa 26.0.8 still reports
-`VK_ERROR_MEMORY_MAP_FAILED` with the same WSX ICD. Validate the guest's
-Zink runtime with the browser checks below when qualifying another image.
+The following notes document earlier driver experiments for source
+correspondence. Community builds do not stage this ICD. Use only the
+distribution's stack for performance measurements and acceptance.
 
 The [Mesa release archive](https://archive.mesa3d.org/mesa-26.3.2.tar.xz)
 and [Venus protocol sources](https://gitlab.freedesktop.org/virgl/venus-protocol/-/tree/ca19b6358d7cc491bc3e4de76f04c6700876a8fa)
@@ -68,9 +48,12 @@ release events alongside the visible browser regression output.
 
 ## Small upload reuse
 
-WSX enables small upload reuse for Chrome and Chromium launches that use the
-adapted ICD. Set `WSX_VENUS_SMALL_UPLOAD_REUSE=0` before launch to opt out.
-Other applications can opt in by setting it to `1` before loading the ICD.
+The adapted ICD enables small upload reuse for any application when the
+SectionFS Host advertises its submit acknowledgement capability. The cache's
+device, allocation and completion eligibility checks still apply. Set
+`WSX_VENUS_SMALL_UPLOAD_REUSE=0` before launch to opt out independently of
+merged acknowledgements. Setting it to `1` preserves explicit opt-in on
+other Venus paths.
 Fully restart the application after changing the option. For diagnostics,
 `WSX_VENUS_SMALL_UPLOAD_REUSE_STATS=1` prints the hit and retention counts
 when an enabled Vulkan device is destroyed.
@@ -90,9 +73,9 @@ retained allocations, mappings and completion references.
 
 ## Experimental DMA-BUF import retention
 
-Set `WSX_VENUS_DMA_BUF_REUSE=1` before launching an application to enable
-retention of imported GEM handles. The Omarchy desktop profile enables this together with asynchronous fence
-export and SectionFS dependency admission. The virtgpu renderer
+The virtgpu renderer enables imported GEM handle retention by default when
+the WSX SectionFS submit acknowledgement capability is available. Set
+`WSX_VENUS_DMA_BUF_REUSE=0` to opt out. The renderer
 keeps up to four idle, non-mappable imported image blobs of at most 16 MiB
 each. PRIME still resolves the incoming fd and the renderer validates the
 resource and mapping properties on every import. The Vulkan image, its
@@ -104,14 +87,12 @@ retentions when the cache is drained.
 
 ## Experimental SectionFS submit acknowledgement
 
-Set `WSX_VENUS_MERGE_SUBMIT_ACK=1` before launching the application. The
-combined packet is used only when the SectionFS Host also advertises the
-extension in the Venus capset and the submission uses a native queue fence.
-The Host submits the real Vulkan fence before publishing the virtqueue
-sequence. Old Hosts and unsupported submission paths keep the original
-separate packets. WSX defaults the switch to on for Chrome and Chromium launches
-using the adapted ICD. Set it to `0` before launch to opt out. Other launch
-paths require an explicit opt-in.
+The adapted ICD defaults to merged acknowledgements for all applications
+when the SectionFS Host advertises the extension in the Venus capset. The
+combined packet still requires a native queue fence. The Host submits the
+real Vulkan fence before publishing the virtqueue sequence. Older Hosts and
+unsupported submissions keep the original separate packets. Set
+`WSX_VENUS_MERGE_SUBMIT_ACK=0` before launch to opt out.
 
 ## Graphics acceptance
 
@@ -120,7 +101,7 @@ paths require an explicit opt-in.
 Use the [Khronos Vulkan CTS](https://github.com/KhronosGroup/VK-GL-CTS/blob/main/external/vulkancts/README.md)
 as the primary driver acceptance suite. Run the full official
 `vk-default.txt` must-pass list from the same release as the CTS binary
-for the target Vulkan version. Select the WSX Guest ICD and confirm its
+for the target Vulkan version. Select the distribution’s Venus ICD and confirm its
 physical device and driver in the CTS information results before
 interpreting the outcome. Record the CTS source revision, Windows GPU
 and driver, WSL kernel, Guest ICD build and paired Host build. Preserve
@@ -129,7 +110,7 @@ conformance submission.
 
 ```sh
 integration/venus-webgpu/run-vulkan-cts.sh \
-  /path/to/deqp-vk /path/to/cts/resources /path/to/virtio_icd.json \
+  /path/to/deqp-vk /path/to/cts/resources /usr/share/vulkan/icd.d/virtio_icd.json \
   /path/to/vulkancts/mustpass/main/vk-default.txt ./vulkan-cts-evidence
 ```
 

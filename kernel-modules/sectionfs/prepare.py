@@ -29,7 +29,7 @@ def check(index):
 
 check(0)
 patches = sorted((root/'patches').glob('*.patch'))
-if len(patches) != 5 or not patches[2].name.startswith('0003-') or not patches[4].name.startswith('0005-'):
+if [p.name[:5] for p in patches] != [f'{n:04d}-' for n in range(1, 7)]:
     raise ValueError('Unexpected Guest patch series')
 for patch in patches:
     if patch == patches[2]:

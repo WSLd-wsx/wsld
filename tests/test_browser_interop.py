@@ -1,7 +1,7 @@
 import importlib.util
 import json
 from pathlib import Path
-from subprocess import CompletedProcess, check_output
+from subprocess import CompletedProcess
 from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
@@ -92,44 +92,14 @@ class BrowserInteropTests(unittest.TestCase):
             self.assertEqual(chromium.read_text(), stock)
             self.assertEqual(user_entry.read_text(), '[Desktop Entry]\nName=Custom Store\n')
 
-    def test_chromium_snap_hook_scopes_venus_to_the_admitted_wayland_session(self):
-        with TemporaryDirectory() as directory:
-            home = Path(directory)
-            runtime = home / 'runtime'
-            runtime.mkdir()
-            for component in INTEROP.COMPONENTS:
-                (runtime / component).write_text(component)
-            (runtime / 'instance').write_text('test-instance')
-            executable = home / 'chromium'
-            executable.touch()
-            hook = home / '.chromium-browser.init'
-            with patch.object(INTEROP, 'CHROMIUM_SNAP', executable):
-                INTEROP.configure_chromium_snap(runtime, home)
-                payload = hook.read_bytes()
-                INTEROP.configure_chromium_snap(runtime, home)
-                self.assertEqual(hook.read_bytes(), payload)
-                command = ['/bin/sh', '-c',
-                           '. "$1"; printf "%s\\n" "$CHROMIUM_FLAGS" "${VK_DRIVER_FILES:-}" '
-                           '"${WSX_VENUS_SMALL_UPLOAD_REUSE:-}" "${WSX_VENUS_MERGE_SUBMIT_ACK:-}"',
-                           'test', str(hook)]
-                env = {'CHROMIUM_FLAGS': '--gtk-version=3', 'WAYLAND_DISPLAY': 'wayland-0',
-                       'SNAP_VERSION': '159.0', 'WSX_DESKTOP_INSTANCE': 'test-instance'}
-                result = check_output(command, env=env, text=True)
-                self.assertIn('--enable-features=ForceEnableWebGpuInterop', result)
-                self.assertIn(str(home / 'snap/chromium/common/wsx-venus/runtime/virtio_icd.json'), result)
-                self.assertEqual(result.splitlines()[-2:], ['1', '1'])
-                opted_out = check_output(command, env={**env, 'WSX_VENUS_SMALL_UPLOAD_REUSE': '0'},
-                                         text=True)
-                self.assertEqual(opted_out.splitlines()[-2:], ['0', '1'])
-                for overrides in ({'WSX_DESKTOP_INSTANCE': 'another'}, {'SNAP_VERSION': '157.0'},
-                                  {'WAYLAND_DISPLAY': ''}):
-                    self.assertEqual(check_output(command, env={**env, **overrides}, text=True),
-                                     '--gtk-version=3\n\n\n\n')
-                hook.write_text('CHROMIUM_FLAGS=--incognito\n')
-                INTEROP.configure_chromium_snap(runtime, home)
-                self.assertEqual(hook.read_text(), 'CHROMIUM_FLAGS=--incognito\n')
+    def test_snap_launches_keep_package_graphics(self):
+        with patch.object(INTEROP, 'active_wayland_session', return_value=True):
+            for kind, browser in [('firefox', INTEROP.FIREFOX_SNAP),
+                                  ('firefox', INTEROP.SEEDED_FIREFOX),
+                                  ('chromium', INTEROP.CHROMIUM_SNAP)]:
+                self.assertIsNone(INTEROP.adapted_launch(kind, browser, {}))
 
-    def test_cachyos_stock_firefox_preserves_native_menu_and_user_overrides(self):
+    def test_cachyos_firefox_adapts_packaged_menu_and_preserves_user_overrides(self):
         with TemporaryDirectory() as directory:
             home = Path(directory)
             source = home / 'firefox.desktop'
@@ -140,7 +110,8 @@ class BrowserInteropTests(unittest.TestCase):
             with (patch.object(INTEROP, 'system_desktop_entries', return_value=[(source.name, source)]),
                   patch.object(INTEROP, 'cachyos_native_firefox', return_value=True)):
                 INTEROP.refresh_browser_entries(home / 'launch.py', home)
-                self.assertFalse(destination.exists())
+                self.assertIn(INTEROP.MARKER, destination.read_text())
+                self.assertIn('--desktop /usr/lib/firefox/firefox %u', destination.read_text())
                 destination.write_text('[Desktop Entry]\nName=Custom Firefox\n')
                 INTEROP.refresh_browser_entries(home / 'launch.py', home)
                 self.assertIn('Name=Custom Firefox', destination.read_text())
@@ -188,27 +159,23 @@ class BrowserInteropTests(unittest.TestCase):
                 INTEROP.configure_arch_firefox_default()
             self.assertFalse((root / 'defaults').exists())
 
-    def test_snap_store_discovers_wsx_venus_without_a_desktop_override(self):
+    def test_retire_only_wsx_snap_overrides(self):
         with TemporaryDirectory() as directory:
             home = Path(directory)
-            snap = home / 'installed/1447'
-            snap.mkdir(parents=True)
-            current = snap.parent / 'current'
-            current.symlink_to(snap.name)
-            runtime = home / 'runtime'
-            runtime.mkdir()
-            for component in INTEROP.COMPONENTS:
-                (runtime / component).write_bytes(b'Staged graphics component')
-            (runtime / 'virtio_icd.json').write_text(
-                '{"ICD":{"library_path":"./libvulkan_virtio.so"}}')
-            with patch.object(INTEROP, 'SNAP_STORE', current):
-                INTEROP.configure_snap_store_venus(runtime, home)
-                INTEROP.configure_snap_store_venus(runtime, home)
-            config = home / 'snap/snap-store/1447/.config/vulkan/icd.d/wsx-virtio_icd.json'
-            library = Path(json.loads(config.read_text())['ICD']['library_path'])
-            self.assertEqual(library, home / 'snap/snap-store/common/wsx-venus/runtime/libvulkan_virtio.so')
-            self.assertEqual(library.read_bytes(), b'Staged graphics component')
-            self.assertFalse((home / '.local/share/applications').exists())
+            store = home / 'snap/snap-store'
+            manifest = store / '42/.config/vulkan/icd.d/wsx-virtio_icd.json'
+            manifest.parent.mkdir(parents=True)
+            init = home / '.chromium-browser.init'
+            init.write_text('# User script')
+            manifest.write_text(json.dumps({'ICD': {'library_path': '/custom.so'}}))
+            INTEROP.retire_snap_overrides(home)
+            self.assertTrue(manifest.exists() and init.exists())
+            init.write_text(INTEROP.CHROMIUM_INIT_MARKER + 'old')
+            driver = store / 'common/wsx-venus' / ('b' * 64) / 'libvulkan_virtio.so'
+            manifest.write_text(json.dumps({'ICD': {'library_path': str(driver)}}))
+            INTEROP.retire_snap_overrides(home)
+            self.assertFalse(init.exists())
+            self.assertFalse(manifest.exists())
 
     def test_uses_venus_for_native_firefox_but_not_unrecognized_wrappers(self):
         for command in ('/usr/lib/wsx/launch-seeded-firefox', '/snap/bin/firefox'):
@@ -217,32 +184,66 @@ class BrowserInteropTests(unittest.TestCase):
             base = Path(directory)
             browser = base / 'firefox'
             browser.write_text('#!/bin/sh\nexec /snap/bin/firefox "$@"\n')
-            (base / 'virtio_icd.json').touch()
+            system = base / 'system-icd.json'
+            system.write_text(json.dumps({'ICD': {'library_path': 'libvulkan_virtio.so'}}))
             with (patch.object(INTEROP, '__file__', str(base / 'launch.py')),
                   patch.object(INTEROP, 'active_wayland_session', return_value=True),
-                  patch.object(INTEROP, 'loadable', return_value=True)):
+                  patch.object(INTEROP, 'SYSTEM_VENUS_ICD', system),
+                  patch.object(INTEROP, 'loadable', side_effect=AssertionError)):
                 self.assertIsNone(INTEROP.adapted_launch('firefox', browser, {}))
                 browser.write_text('#!/bin/sh\nexec /opt/firefox/firefox "$@"\n')
                 self.assertIsNone(INTEROP.adapted_launch(
                     'firefox', browser, {'LIBGL_ALWAYS_SOFTWARE': '1'}))
                 self.assertEqual(INTEROP.adapted_launch('firefox', browser, {}), (
-                    browser, [], {'VK_DRIVER_FILES': str(base / 'virtio_icd.json'),
+                    browser, [], {'VK_DRIVER_FILES': str(system),
                                   'MESA_LOADER_DRIVER_OVERRIDE': 'zink', 'GALLIUM_DRIVER': 'zink'}))
+                for key in ('VK_DRIVER_FILES', 'VK_ICD_FILENAMES'):
+                    _, _, env = INTEROP.adapted_launch('firefox', browser, {key: '/custom.json'})
+                    self.assertEqual(env[key], '/custom.json')
+                    if key == 'VK_ICD_FILENAMES':
+                        self.assertNotIn('VK_DRIVER_FILES', env)
+                old = Path.home() / '.local/share/wsx/browser-interop' / ('a' * 64) / 'virtio_icd.json'
+                for key in INTEROP.ICD_SELECTORS:
+                    _, _, env = INTEROP.adapted_launch('firefox', browser, {key: str(old)})
+                    self.assertEqual(env['VK_DRIVER_FILES'], str(system))
+                    self.assertNotIn('VK_ICD_FILENAMES', env)
+                system.unlink()
+                self.assertNotIn('VK_DRIVER_FILES', INTEROP.adapted_launch('firefox', browser, {})[2])
 
-    def test_firefox_snap_checks_provider_version_and_connection(self):
+    def test_stock_manifest_upgrade_skips_invalid_or_incompatible_candidates(self):
         with TemporaryDirectory() as directory:
-            metadata = Path(directory) / 'snap.yaml'
-            with (patch.object(INTEROP, 'SNAP_MESA_2604', metadata),
-                  patch.object(INTEROP.subprocess, 'run') as run):
-                metadata.write_text('version: 26.0.3-snap278\n')
-                self.assertFalse(INTEROP.firefox_snap_supports_venus())
-                run.assert_not_called()
-                metadata.write_text("version: '26.2.4-snap284'\n")
-                run.return_value = CompletedProcess([], 0, 'content firefox:gpu-2604 - -\n')
-                self.assertFalse(INTEROP.firefox_snap_supports_venus())
-                run.return_value = CompletedProcess([], 0,
-                    'content[gpu-2604] firefox:gpu-2604 mesa-2604:gpu-2604 -\n')
-                self.assertTrue(INTEROP.firefox_snap_supports_venus())
+            home = Path(directory)
+            plain = home / 'virtio_icd.json'
+            qualified = home / 'virtio_icd.x86_64.json'
+            soname = 'libvulkan_virtio.so'
+            library = '/usr/lib/' + soname
+            (home / 'virtio_icd.i686.json').write_text(json.dumps({'ICD': {'library_path': soname}}))
+            with patch.object(INTEROP, 'SYSTEM_VENUS_ICD', plain):
+                self.assertIsNone(INTEROP.system_venus())
+                qualified.write_text(json.dumps({'ICD': {'library_path': library, 'library_arch': '64'}}))
+                self.assertEqual(INTEROP.system_venus(), (qualified, library))
+                for bad in ('{', 'null', '{"ICD":[]}', '{"ICD":{"library_path":"/tmp/libvulkan_virtio.so"}}',
+                            '{"ICD":{"library_path":"libvulkan_virtio.so","library_arch":"32"}}'):
+                    plain.write_text(bad)
+                    self.assertEqual(INTEROP.system_venus(), (qualified, library))
+                plain.write_text(json.dumps({'ICD': {'library_path': soname, 'api_version': '1.4.363'}}))
+                self.assertEqual(INTEROP.system_venus(), (plain, soname))
+
+    def test_native_chromium_keeps_session_icd_with_bundle_present(self):
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / 'virtio_icd.json').touch()
+            browser = root / 'chromium'
+            browser.touch()
+            base = {'VK_DRIVER_FILES': '/session/virtio_icd.json', 'XDG_CONFIG_HOME': directory}
+            with (patch.object(INTEROP, '__file__', str(root / 'launch.py')),
+                  patch.object(INTEROP, 'active_wayland_session', return_value=True),
+                  patch.object(INTEROP.subprocess, 'run',
+                               return_value=CompletedProcess([], 0, 'Chromium 160.0'))):
+                for kind in ('chrome', 'chromium'):
+                    _, flags, env = INTEROP.adapted_launch(kind, browser, base)
+                    self.assertEqual(env, base)
+                    self.assertIn('--enable-features=ForceEnableWebGpuInterop', flags)
 
     def test_omarchy_chrome_entry_and_actions_use_one_executable(self):
         with TemporaryDirectory() as directory:
@@ -277,18 +278,49 @@ class BrowserInteropTests(unittest.TestCase):
                  patch.object(INTEROP, 'OMARCHY_CHROME_ENTRY', stock), \
                  patch.object(INTEROP, 'OMARCHY_CHROME_WRAPPER', wrapper), \
                  patch.object(INTEROP.subprocess, 'run'):
-                INTEROP.configure_stock_omarchy_chrome(root, home)
+                INTEROP.configure_stock_omarchy_chrome(home)
                 self.assertEqual(entry.resolve(), stock)
                 self.assertIn('--enable-features=Existing,ForceEnableWebGpuInterop\n', flags.read_text())
                 self.assertIn('--proxy-server=127.0.0.1:10808\n', flags.read_text())
                 settings = home / '.config/environment.d/95-wsx-venus.conf'
-                text = settings.read_text()
-                self.assertIn('WSX_VENUS_DEPENDENCY_ADMISSION=1\n', text)
-                self.assertIn(f'VK_DRIVER_FILES={root}/virtio_icd.json\n', text)
-                settings.write_text(text.replace('WSX_VENUS_SMALL_UPLOAD_REUSE=1',
-                                                 'WSX_VENUS_SMALL_UPLOAD_REUSE=0'))
-                INTEROP.configure_stock_omarchy_chrome(root, home)
-                self.assertIn('WSX_VENUS_SMALL_UPLOAD_REUSE=0\n', settings.read_text())
+                self.assertFalse(settings.exists())
+                prewarm = home / '.config/systemd/user/omarchy-browser-prewarm.service.d/95-wsx-venus.conf'
+                self.assertFalse(prewarm.exists())
+
+    def test_migrate_only_managed_omarchy_driver(self):
+        with TemporaryDirectory() as directory:
+            home = Path(directory)
+            old = home / '.local/share/wsx/browser-interop' / ('a' * 64) / 'virtio_icd.json'
+            settings = home / '.config/environment.d/95-wsx-venus.conf'
+            prewarm = home / '.config/systemd/user/omarchy-browser-prewarm.service.d/95-wsx-venus.conf'
+            settings.parent.mkdir(parents=True)
+            prewarm.parent.mkdir(parents=True)
+            prewarm.write_text(INTEROP.UNIT_MARKER + '[Service]\n')
+            custom = 'WSX_VENUS_SMALL_UPLOAD_REUSE=0\nCUSTOM=1\n'
+            settings.write_text(f'VK_DRIVER_FILES={old}\nWSX_VENUS_OPAQUE_SEMAPHORE=1\n' + custom)
+            with (patch.object(INTEROP, 'SYSTEM_VENUS_ICD', home / 'system.json'),
+                  patch.object(INTEROP, 'run_user_systemctl', return_value=f'VK_DRIVER_FILES={old}') as ctl):
+                INTEROP.retire_omarchy_overrides(home)
+                ctl.assert_called_with(home, ['unset-environment', 'VK_DRIVER_FILES'])
+                self.assertEqual(settings.read_text(), custom)
+                self.assertFalse(prewarm.exists())
+                qualified = home / 'virtio_icd.x86_64.json'
+                qualified.write_text(json.dumps({'ICD': {'library_path': 'libvulkan_virtio.so'}}))
+                settings.write_text(f'VK_DRIVER_FILES={old}\n')
+                INTEROP.retire_omarchy_overrides(home)
+                ctl.assert_called_with(home, ['set-environment', f'VK_DRIVER_FILES={qualified}'])
+                settings.write_text(f'VK_DRIVER_FILES={old}\nVK_ICD_FILENAMES=/custom.json\n')
+                ctl.return_value = settings.read_text()
+                INTEROP.retire_omarchy_overrides(home)
+                ctl.assert_called_with(home, ['unset-environment', 'VK_DRIVER_FILES'])
+                self.assertEqual(settings.read_text(), 'VK_ICD_FILENAMES=/custom.json\n')
+                prewarm.write_text('[Service]\n')
+                settings.write_text('VK_DRIVER_FILES=/custom.json\n')
+                ctl.reset_mock()
+                INTEROP.retire_omarchy_overrides(home)
+                ctl.assert_not_called()
+                self.assertEqual(settings.read_text(), 'VK_DRIVER_FILES=/custom.json\n')
+                self.assertTrue(prewarm.exists())
 
     def test_preserves_snap_command_and_field_codes(self):
         with TemporaryDirectory() as directory:

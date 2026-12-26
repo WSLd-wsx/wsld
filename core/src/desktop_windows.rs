@@ -737,13 +737,8 @@ fn launch_native(
     } else {
         ["--direct", &vm, instance]
     };
-    let (child, created) = crate::platform::process::spawn_graphics(
-        exe,
-        &args,
-        dir,
-        sync_fd,
-        opaque_modifier,
-    )?;
+    let (child, created) =
+        crate::platform::process::spawn_graphics(exe, &args, dir, sync_fd, opaque_modifier)?;
     let receipt = json!({"pid":child.id(),"creation_filetime":created,"vm":vm,"instance":instance,"executable":exe,
         "log":if exe.parent() == Some(dir) { std::env::temp_dir() } else { dir.to_path_buf() }.join(format!("wsx-native-{instance}.log"))});
     write_new(
@@ -768,24 +763,7 @@ fn stage_browser_interop(
     instance: &str,
     paired_graphics: bool,
 ) -> Result<String, String> {
-    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
-    let package = exe
-        .parent()
-        .ok_or("Executable directory unavailable")?
-        .join("guest-graphics")
-        .join("venus-linux-x64");
-    let guest_package = if paired_graphics && package.try_exists().map_err(|e| e.to_string())? {
-        for filename in [
-            "build-manifest.json",
-            "libvulkan_virtio.so",
-            "virtio_icd.json",
-        ] {
-            crate::candidate::reject_reparse(&package.join(filename))?;
-        }
-        guest_path(reg, &package, dir)?
-    } else {
-        "-".to_string()
-    };
+    let guest_package = if paired_graphics { "system" } else { "-" };
     let launcher = dir.join("browser-interop.py");
     write_new(&launcher, include_bytes!("../guest/browser-interop.py"))?;
     let guest_launcher = guest_path(reg, &launcher, dir)?;
@@ -796,7 +774,7 @@ fn stage_browser_interop(
         &guest_launcher,
         "--install",
         &uid.to_string(),
-        &guest_package,
+        guest_package,
         instance.trim_matches(['{', '}']),
     ]);
     captured(command, dir, "browser-interop", None, 20)
@@ -911,7 +889,13 @@ fn previous_retired_pointer(
         }
         // ABI 2 recycling only archives a verified old descriptor. Re-observe
         // the prior process and retirement log; a stale pointer is not liveness.
-        return previous_retired_pointer(previous["pointer"].clone(), states, item, depth + 1, recover_session);
+        return previous_retired_pointer(
+            previous["pointer"].clone(),
+            states,
+            item,
+            depth + 1,
+            recover_session,
+        );
     }
     let native = read_json(&dir.join("native.json"))?;
     let observed = adapter(dir, "Observe", &[])?;
@@ -1042,9 +1026,8 @@ fn previous_retired_pointer(
         && observed.get("vm_query_error").is_some_and(Value::is_null)
         && read_json(&dir.join("sectionfs.ready")).is_ok_and(|ready| {
             ready["instance"].as_str().is_some_and(|id| {
-                id.replace('-', "").eq_ignore_ascii_case(
-                    &instance.trim_matches(['{', '}']).replace('-', ""),
-                )
+                id.replace('-', "")
+                    .eq_ignore_ascii_case(&instance.trim_matches(['{', '}']).replace('-', ""))
             })
         })
     {

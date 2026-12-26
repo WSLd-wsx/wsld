@@ -32,7 +32,6 @@ def capture(args):
             raise ValueError(f'Cross-platform source must use LF: {name}')
     if git('status', '--porcelain', '--untracked-files=no'):
         raise ValueError('Community build requires a clean tracked checkout')
-    venus = json.loads((args.venus / 'build-manifest.json').read_bytes())
     tools = json.loads((args.evidence / 'community-build-toolchain.json').read_text(encoding='utf-8-sig'))
     index = json.loads((args.kernel_modules / 'index.json').read_bytes())
     kernels = {}
@@ -68,10 +67,6 @@ def capture(args):
         'kernel_modules': kernels,
         'service_build_platform_sha256': inventory_hash(args.service / 'wsx-service-build-platform.tsv'),
         'service_packages_sha256': inventory_hash(args.service / 'wsx-service-packages.tsv'),
-        'venus_build_container': (args.venus / 'build-container.txt').read_text().strip(),
-        'venus_packages_sha256': inventory_hash(args.venus / 'arch-build-packages.txt'),
-        'venus_mesa_sha256': venus['mesa_archive_sha256'],
-        'venus_patch_sha256': venus['patch_sha256'],
     }
 
 
@@ -96,7 +91,7 @@ def verify(actual, tested):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    for name in ('source', 'evidence', 'runtime', 'kernel-modules', 'service', 'venus', 'package'):
+    for name in ('source', 'evidence', 'runtime', 'kernel-modules', 'service', 'package'):
         parser.add_argument('--' + name, required=True, type=Path)
     parser.add_argument('--host-tag', required=True)
     parser.add_argument('--kernel-tag', required=True)

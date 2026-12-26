@@ -363,7 +363,6 @@ fn spawn_owned(
         variables.extend(overrides.map(|(name, value)| (name.into(), value.into())));
         if args.first() == Some(&"--sectionfs-v1") && opaque_modifier == 2 {
             for name in [
-                "WSX_SECTIONFS_PRODUCER_SIGNAL",
                 "WSX_SECTIONFS_DEFER_DETACH",
                 "WSX_SECTIONFS_EARLY_PRIVATE_UNMAP",
             ] {

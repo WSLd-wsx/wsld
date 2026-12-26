@@ -15,6 +15,7 @@ module_param(d1_opaque, bool, 0444);
 #include <linux/virtio_config.h>
 #include "virtio_msg_internal.h"
 #include "window.h"
+#include "submit-limits.h"
 #include "parent.h"
 static struct virtio_msg_device dev;
 static struct wsx_msg_parent parent;
@@ -174,11 +175,11 @@ static int copy_request(const struct vring *v, u16 head, u8 *out, struct vring_d
 
 #define SFS_CONTROL 0x34584653u
 #define SFS_SUBMIT 0x33584653u
-#define SFS_FULL_DEPTH 4
-#define SFS_DEPTH 12
-#define SFS_SHORT_REQUEST 128
-static bool short_window;
+static bool short_window=true;
 module_param(short_window, bool, 0644);
+/* Optional adjacent ATTACH + short unfenced SUBMIT_3D on one context. */
+static bool pair_allocation_sequence;
+module_param(pair_allocation_sequence, bool, 0444);
 struct control_tag { u32 magic, first, second; };
 struct paired_control {
     u16 head;
@@ -227,10 +228,25 @@ static bool scanout_control(const struct vring *v, u16 head)
 
 /* Only combine an adjacent dependency with the same object. The second
  * chain is snapshotted before any kick; neither is returned on partial success. */
-static int followup(const struct vring *v,u16 head,u32 type,u32 id,
+static int followup(const struct vring *v,u16 head,u32 type,u32 id,u32 context,
                     struct vring_desc **response)
 {
     struct virtio_gpu_resource_unref *r;
+    if (type==VIRTIO_GPU_CMD_CTX_ATTACH_RESOURCE) {
+        const struct virtio_gpu_cmd_submit *submit;
+        int len;
+        if (head>=v->num || v->desc[head].len<sizeof(*submit) ||
+            v->desc[head].len>128) return 0;
+        len=copy_request(v,head,packet+sizeof(struct control_tag)+128,response);
+        if (len<0) return len;
+        if (len>128 || len%4) return 0;
+        submit=(const void *)(packet+sizeof(struct control_tag)+128);
+        if (submit->hdr.type!=cpu_to_le32(VIRTIO_GPU_CMD_SUBMIT_3D) ||
+            submit->hdr.ctx_id!=context || !context ||
+            submit->hdr.flags || submit->hdr.fence_id || submit->hdr.ring_idx ||
+            le32_to_cpu(submit->size)!=len-sizeof(*submit) || submit->padding) return 0;
+        return (*response)->len==sizeof(submit->hdr) ? len : -EINVAL;
+    }
     unsigned expected = type==VIRTIO_GPU_CMD_RESOURCE_CREATE_BLOB ?
         VIRTIO_GPU_CMD_RESOURCE_MAP_BLOB : VIRTIO_GPU_CMD_RESOURCE_UNREF;
     unsigned len = expected==VIRTIO_GPU_CMD_RESOURCE_MAP_BLOB ?
@@ -345,8 +361,9 @@ static int bridge(struct virtqueue *vq,const struct vring *v,u16 head,
     if (in->len>sizeof(packet)) return -EINVAL;
     if (pair->head<v->num && control_lane(cmd) &&
         ((type==VIRTIO_GPU_CMD_RESOURCE_CREATE_BLOB && pending) ||
-         type==VIRTIO_GPU_CMD_RESOURCE_UNMAP_BLOB)) {
-        second=followup(v,pair->head,type,id,&other);
+         type==VIRTIO_GPU_CMD_RESOURCE_UNMAP_BLOB ||
+         (pair_allocation_sequence && type==VIRTIO_GPU_CMD_CTX_ATTACH_RESOURCE))) {
+        second=followup(v,pair->head,type,id,cmd->ctx_id,&other);
         if (second<0 || (second && other==in)) return -EINVAL;
         if (second && type==VIRTIO_GPU_CMD_RESOURCE_CREATE_BLOB && bind_ticket(id))
             return -ESTALE;
@@ -411,27 +428,8 @@ static int bridge(struct virtqueue *vq,const struct vring *v,u16 head,
 }
 /* Private seqpacket envelope. A slot can be reused as soon as its exact
  * reply arrives. The virtqueue head remains pinned until safe publication. */
-struct submit_tag { u32 magic, slot; u64 serial; };
-struct submission {
-    struct virtio_gpu_ctrl_hdr request;
-    struct vring_desc *response;
-    u64 serial;
-    unsigned long deadline;
-    u16 head;
-    bool ready;
-};
-static struct submission submitted[64]; /* matches VIRTIO_MSG_GET_VQUEUE */
-static struct submission *inflight[SFS_DEPTH];
+#include "submission.h"
 static DECLARE_WAIT_QUEUE_HEAD(progress);
-
-static unsigned free_slot(unsigned size)
-{
-    if (READ_ONCE(short_window) && size<=SFS_SHORT_REQUEST) {
-        for (unsigned i=SFS_FULL_DEPTH;i<SFS_DEPTH;i++) if (!inflight[i]) return i;
-    }
-    for (unsigned i=0;i<SFS_FULL_DEPTH;i++) if (!inflight[i]) return i;
-    return SFS_DEPTH;
-}
 
 static bool outstanding(void)
 {
@@ -455,42 +453,31 @@ static void publish_head(struct virtqueue *vq, const struct vring *v, u16 head, 
     vring_interrupt(0,vq);
 }
 
-static bool same_timeline(const struct submission *a,const struct submission *b)
+/* All entries returned by this call are on a single timeline. Each
+ * already has a validated result, so publish one used prefix and kick
+ * once, without waiting to accumulate more callbacks. */
+static void publish_ready(struct virtqueue *vq,const struct vring *v,struct submission *s)
 {
-    u32 x=le32_to_cpu(a->request.flags), y=le32_to_cpu(b->request.flags);
+    u16 used=v->used->idx;
 
-    if (!(x&y&VIRTIO_GPU_FLAG_FENCE)) return false;
-    if ((x^y)&VIRTIO_GPU_FLAG_INFO_RING_IDX) return false;
-    return !(x&VIRTIO_GPU_FLAG_INFO_RING_IDX) ||
-        (a->request.ctx_id==b->request.ctx_id && a->request.ring_idx==b->request.ring_idx);
-}
-
-/* virtio_gpu_fence_event_process also signals older fences on this timeline.
- * Never let that happen before their own callbacks. Other timelines and
- * unfenced commands can complete immediately. */
-static void publish_ready(struct virtqueue *vq,const struct vring *v)
-{
-    for (;;) {
-        struct submission *next=NULL;
-        for (unsigned i=0;i<v->num;i++) {
-            struct submission *s=&submitted[i];
-            if (!s->response || !s->ready || (next && s->serial>=next->serial)) continue;
-            bool blocked=false;
-            for (unsigned j=0;j<SFS_DEPTH;j++) {
-                struct submission *older=inflight[j];
-                if (older && older->serial<s->serial && same_timeline(older,s)) {
-                    blocked=true;
-                    break;
-                }
-            }
-            if (blocked) continue;
-            next=s;
-        }
-        if (!next) return;
-        next->response=NULL;
-        publish_head(vq,v,next->head,sizeof(next->request));
+    s=release_prefix(s);
+    if (!s) return;
+    while (s) {
+        struct submission *next=s->next_ready;
+        v->used->ring[used%v->num]=(struct vring_used_elem){s->head,sizeof(s->request)};
+        used++;
+        s->response=NULL;
+        s->next_ready=NULL;
+        s=next;
     }
+    virtio_wmb(true);
+    WRITE_ONCE(v->used->idx,used);
+    vring_interrupt(0,vq);
 }
+
+#include "submit-iov.h"
+
+#include "submit-wire.h"
 
 static int send_submit(const struct vring *v,u16 head)
 {
@@ -498,26 +485,28 @@ static int send_submit(const struct vring *v,u16 head)
     struct submit_tag tag={SFS_SUBMIT,0,command_count+1};
     struct submission *s=&submitted[head];
     struct vring_desc *out;
-    struct msghdr msg={.msg_flags=MSG_NOSIGNAL};
-    struct kvec io[2];
-    int len=copy_request(v,head,packet,&out);
+    /* One worker owns this table. Keep page-spanning vectors off the
+     * kernel stack. The common path uses one seqpacket. */
+    static struct kvec io[1+SFS_SUBMIT_IOV];
+    unsigned count;
+    struct virtio_gpu_cmd_submit header;
+    int len=submit_iov(v,head,io+1,&out,&count,&header);
 
-    if (len<(int)sizeof(struct virtio_gpu_cmd_submit) || out->len!=sizeof(s->request))
+    if (!len) return -EINVAL;
+    const struct virtio_gpu_cmd_submit *cmd=io[1].iov_base;
+    if (le32_to_cpu(cmd->hdr.type)!=VIRTIO_GPU_CMD_SUBMIT_3D ||
+        !submit_length_valid(le32_to_cpu(cmd->size),len) || cmd->padding)
         return -EINVAL;
     slot=free_slot(len);
     if (slot==SFS_DEPTH) return -EAGAIN;
     tag.slot=slot;
-    memcpy(&s->request,packet,sizeof(s->request));
-    if (le32_to_cpu(s->request.type)!=VIRTIO_GPU_CMD_SUBMIT_3D) return -EINVAL;
-    io[0]=(struct kvec){&tag,sizeof(tag)};
-    io[1]=(struct kvec){packet,len};
-    if (kernel_sendmsg(channel,&msg,io,2,sizeof(tag)+len)!=(int)sizeof(tag)+len)
-        return -EIO;
+    memcpy(&s->request,io[1].iov_base,sizeof(s->request));
+    if (send_vectors(&tag,io,count,len,packet)) return -EIO;
     s->response=out;
     s->head=head;
     s->serial=++command_count;
     s->deadline=jiffies+15*HZ;
-    s->ready=false;
+    s->next_ready=NULL;
     inflight[slot]=s;
     return 0;
 }
@@ -539,9 +528,8 @@ static int reap_submit(struct virtqueue *vq,const struct vring *v,int bytes)
         reply.ctx_id!=s->request.ctx_id || reply.ring_idx!=s->request.ring_idx)
         return -EPROTO;
     memcpy(phys_to_virt(s->response->addr),&reply,sizeof(reply));
-    s->ready=true;
     inflight[tag.slot]=NULL;
-    publish_ready(vq,v);
+    publish_ready(vq,v,s);
     return 0;
 }
 
@@ -593,13 +581,15 @@ static void serve(struct work_struct *work)
 
             virtio_rmb(true);
             head=v->avail->ring[next%v->num];
-            if (head>=v->num || submitted[head].response ||
-                v->desc[head].len<sizeof(*cmd)) {
+            if (head>=v->num || submitted[head].response) {
                 ret=-EINVAL;
             } else {
-                cmd=phys_to_virt(v->desc[head].addr);
-                if (le32_to_cpu(cmd->type)==VIRTIO_GPU_CMD_SUBMIT_3D && !fault) {
-                    ret=send_submit(v,head);
+                /* Never inspect a partial control header in place. Only
+                 * the submit path supports split headers and checks type
+                 * after gathering all readable fragments. */
+                cmd=v->desc[head].len<sizeof(*cmd) ? NULL : phys_to_virt(v->desc[head].addr);
+                if (!cmd || le32_to_cpu(cmd->type)==VIRTIO_GPU_CMD_SUBMIT_3D) {
+                    ret=fault ? -EIO : send_submit(v,head);
                     if (!ret) { next++; continue; }
                     if (ret==-EAGAIN) ret=0;
                 } else if (!pending || control_lane(cmd) ||
@@ -631,6 +621,7 @@ static void serve(struct work_struct *work)
             wsx_disconnect(&dev);
         }
         memset(inflight,0,sizeof(inflight));
+        held=NULL;
         for (unsigned i=0;i<v->num;i++) {
             if (!submitted[i].response) continue;
             submitted[i].response=NULL;
@@ -701,7 +692,7 @@ static int transfer(struct virtio_msg_device *d, struct virtio_msg *q, struct vi
 			queues[idx].reserved=1;
 		}
 		queues[idx].index=idx;
-		queues[idx].max_size=64;
+		queues[idx].max_size=idx ? 64 : SFS_CTRL_DESCRIPTORS;
 		memcpy(out,&queues[idx],sizeof(queues[idx]));
 		break;
 	}
@@ -711,6 +702,9 @@ static struct virtio_msg_ops ops={.synchronize_cbs=sync_worker,.bus_info=info,.t
 static struct pid *client, *seat, *render_pid;
 static DEFINE_MUTEX(serial);
 static bool attempted, active, stopping, retained;
+static bool parent_pending;
+static int stop_result;
+module_param(parent_pending, bool, 0444);
 static struct file *owner;
 static char instance_hex[33];
 static bool session_mode;
@@ -726,7 +720,7 @@ static char manager_path[96];
 /* Use the registering service's namespace, never a caller-selected root.
  * kernfs_path_from_node is safe under RCU. cgroup_path_ns takes a mutex.
  * Match the desktop user's service or application unit, never a login scope. */
-static bool desktop_user_unit(struct pid *root)
+static bool desktop_user_unit(struct pid *root, bool render)
 {
 	struct cgroup *group, *base;
 	char path[512], *unit, *part;
@@ -741,6 +735,11 @@ static bool desktop_user_unit(struct pid *root)
 	if (len <= 0 || len >= sizeof(path) || !str_has_prefix(path, manager_path))
 		return false;
 	unit = path + strlen(manager_path);
+	/* Plasma starts KWin in the user manager, outside the adapter tree.
+	 * Only its compositor unit needs the primary node.
+	 */
+	if (!render)
+		return !strcmp(unit, "session.slice/plasma-kwin_wayland.service");
 	part = strsep(&unit, "/");
 	/* UWSM starts the GPU process in app-graphical.slice before the
 	 * browser moves to its own scope directly under app.slice. */
@@ -790,8 +789,8 @@ static bool session_admit(bool render)
 			task = parent;
 		}
 	}
-	if (!allowed && root && render)
-		allowed = desktop_user_unit(root);
+	if (!allowed && root)
+		allowed = desktop_user_unit(root, render);
 	rcu_read_unlock();
 	return allowed;
 }
@@ -812,6 +811,34 @@ struct session_request { char instance[32]; u32 uid; };
 
 struct start { int sock, queue, pid; };
 struct binding { u32 id; int fd; u64 allocation; };
+/* Keep the carrier and callback code pinned until the final DRM reference
+ * drops. Returning from the ioctl also lets deferred file releases run.
+ * This pin is independent of the retained window and its GEM leases. */
+static void retire_parent(void)
+{
+	lockdep_assert_held(&serial);
+	wsx_msg_parent_retire(&parent);
+	if (parent.initialized && !wsx_msg_parent_released(&parent)) {
+		__module_get(THIS_MODULE);
+		WRITE_ONCE(parent_pending, true);
+		return;
+	}
+	root_device_unregister(carrier);
+}
+
+static bool finish_parent(void)
+{
+	lockdep_assert_held(&serial);
+	if (!parent_pending)
+		return true;
+	if (!wsx_msg_parent_released(&parent))
+		return false;
+	root_device_unregister(carrier);
+	WRITE_ONCE(parent_pending, false);
+	module_put(THIS_MODULE);
+	return true;
+}
+
 static int start(struct start a)
 {
 	struct file *f;
@@ -862,9 +889,9 @@ static int start(struct start a)
 	wsx_disconnect(&dev);
 	wsx_detach(&dev,0);
 drop:
-	wsx_msg_parent_retire(&parent);
-	wsx_msg_parent_wait(&parent);
-	root_device_unregister(carrier);
+	stopping = true;
+	stop_result = ret;
+	retire_parent();
 sock:
 	sockfd_put(channel);
 pid:
@@ -913,13 +940,12 @@ static int stop(void)
 		retained = true;
 		result=-EBUSY; }
 	}
-	wsx_msg_parent_retire(&parent);
-	wsx_msg_parent_wait(&parent);
-	root_device_unregister(carrier);
+	stop_result = result;
+	retire_parent();
 	sockfd_put(channel);
 	put_pid(client); put_pid(render_pid); put_pid(seat);
 	active=false;
-	return result;
+	return parent_pending ? -EINPROGRESS : stop_result;
 }
 static long dispatch(struct file *file,unsigned int cmd,unsigned long arg)
 {
@@ -985,7 +1011,7 @@ static long dispatch(struct file *file,unsigned int cmd,unsigned long arg)
 	if (cmd == _IOW('D', 5, char[32])) {
 		char instance[32];
 
-		if (!session_mode || active || !stopping || !retained)
+		if (!session_mode || active || !stopping || owner || !parent.retired)
 			return -EBUSY;
 		if (copy_from_user(instance, (void __user *)arg, sizeof(instance)))
 			return -EFAULT;
@@ -995,13 +1021,22 @@ static long dispatch(struct file *file,unsigned int cmd,unsigned long arg)
 		 * references must close before the dead window can be discarded.
 		 * This ioctl supplies no host retirement acknowledgements.
 		 */
-		ret = d1_abandon(&dev);
-		if (ret)
-			return ret;
-		retained = false;
-		module_put(THIS_MODULE);
-		return 0;
+		if (retained) {
+			ret = d1_abandon(&dev);
+			if (ret)
+				return ret;
+			retained = false;
+			module_put(THIS_MODULE);
+		}
+		/* An owner close may have observed the final release between
+		 * STOP timing out and this retry. Check the disconnected window
+		 * even on a repeated recovery request. */
+		return !dev.section && finish_parent() ? 0 : -EBUSY;
 	}
+	/* Only the original owner can retry STOP. Never replay unregister,
+	 * a drain exchange, or a failed retirement acknowledgement. */
+	if (cmd == _IO('D',3) && file == owner && !active && parent_pending)
+		return finish_parent() ? stop_result : -EINPROGRESS;
 	if (!active || file!=owner) return -EINVAL;
 	if (cmd==_IOW('D',2,struct binding)) {
 		if (copy_from_user(&b,(void __user *)arg,sizeof(b))) return -EFAULT;
@@ -1021,7 +1056,12 @@ static int closed(struct inode *inode,struct file *file)
 {
 	guard(mutex)(&serial);
 	if (file == session_file) revoke_session();
-	if (active && owner==file) stop();
+	if (owner == file) {
+		if (active)
+			stop();
+		finish_parent();
+		owner = NULL;
+	}
 	return 0;
 }
 static const struct file_operations ctl_ops={

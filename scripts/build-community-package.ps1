@@ -1,7 +1,7 @@
 param(
     [Parameter(Mandatory)][string]$Root, [Parameter(Mandatory)][string]$Evidence,
     [Parameter(Mandatory)][string]$Package, [Parameter(Mandatory)][string]$Service,
-    [Parameter(Mandatory)][string]$Venus, [Parameter(Mandatory)][string]$RuntimeZip,
+    [Parameter(Mandatory)][string]$RuntimeZip,
     [Parameter(Mandatory)][string]$KernelEvidence, [Parameter(Mandatory)][string]$KernelLinks,
     [Parameter(Mandatory)][string]$Source, [Parameter(Mandatory)][string]$Version,
     [Parameter(Mandatory)][string]$HostTag, [Parameter(Mandatory)][string]$KernelTag
@@ -21,7 +21,7 @@ $versionInfo = (Get-Item -LiteralPath "$evidence/package/wsxdesk.exe").VersionIn
 if ($versionInfo.ProductVersion -cne $Version -or $versionInfo.FileVersion -cne $Version) {
   throw 'Community executable version differs from the selected release version'
 }
-& "$PSScriptRoot/package-community-slice.ps1" -ExecutablePackage "$evidence/package" -RuntimePackage "$root/runtime" -GuiNotices "$evidence/gui-notices" -Output $package -KernelSourceLinks $KernelLinks -ServiceImageDirectory $service -GuestVenusDirectory $Venus
+& "$PSScriptRoot/package-community-slice.ps1" -ExecutablePackage "$evidence/package" -RuntimePackage "$root/runtime" -GuiNotices "$evidence/gui-notices" -Output $package -KernelSourceLinks $KernelLinks -ServiceImageDirectory $service
 Copy-Item "$package/wsx-community-slice.zip" "$package/wsx-community-windows-x64.zip"
 $zip = [IO.Compression.ZipFile]::OpenRead("$package/wsx-community-windows-x64.zip")
 try {
@@ -41,6 +41,6 @@ python "$PSScriptRoot/community-mpl-sources.py" verify --lock "$repo/community/C
 if ($LASTEXITCODE -ne 0) { throw 'MPL dependency source verification failed' }
 $materialsHash = (Get-FileHash "$package/wsx-community-materials.zip" -Algorithm SHA256).Hash.ToLowerInvariant()
 [IO.File]::WriteAllText("$package/SHA256SUMS", "$hash  wsx-community-windows-x64.zip`n$materialsHash  wsx-community-materials.zip`n")
-python "$PSScriptRoot/audit-community-package.py" "$package/wsx-community-windows-x64.zip" "$package/community-audit.json" --kernel-evidence "$package/kernel-source-evidence.zip" --require-egl-modifier --require-guest-venus
+python "$PSScriptRoot/audit-community-package.py" "$package/wsx-community-windows-x64.zip" "$package/community-audit.json" --kernel-evidence "$package/kernel-source-evidence.zip" --require-egl-modifier
 if ($LASTEXITCODE -ne 0) { throw 'Community package evidence audit failed' }
 "Community version: $Version`nSource commit: $Source`nRuntime release: $HostTag asset $HostAsset`nRuntime SHA-256: $HostDigest`nKernel modules: $KernelTag`nWSX-Service image SHA-256: $env:WSX_SERVICE_IMAGE_SHA256`nZIP SHA-256: $hash" | Set-Content "$package/build-provenance.txt"

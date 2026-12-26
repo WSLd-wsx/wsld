@@ -199,7 +199,7 @@ diff --git a/src/virtio/vulkan/vn_device_memory.c b/src/virtio/vulkan/vn_device_
        vn_renderer_bo_unref(dev->renderer, bo);
        return result;
     }
-@@ -354,6 +369,343 @@
+@@ -354,6 +369,345 @@
                                  (uintptr_t)mem, mem_type->heapIndex);
  }
  
@@ -207,7 +207,9 @@ diff --git a/src/virtio/vulkan/vn_device_memory.c b/src/virtio/vulkan/vn_device_
 +vn_wsx_upload_init(struct vn_device *dev)
 +{
 +   const char *opt = getenv("WSX_VENUS_SMALL_UPLOAD_REUSE");
-+   if (opt && !strcmp(opt, "1") && dev->queue_count == 1 &&
++   const bool enabled = opt ? !strcmp(opt, "1") :
++      dev->renderer->info.supports_sectionfs_submit_ack;
++   if (enabled && dev->queue_count == 1 &&
 +       dev->device_mask == 1 && !dev->base.vk.enabled_features.sparseBinding &&
 +       !dev->base.vk.enabled_extensions.EXT_device_memory_report &&
 +       !dev->base.vk.enabled_extensions.EXT_map_memory_placed) {
@@ -543,7 +545,7 @@ diff --git a/src/virtio/vulkan/vn_device_memory.c b/src/virtio/vulkan/vn_device_
  VKAPI_ATTR VkResult VKAPI_CALL
  vn_AllocateMemory(VkDevice device,
                    const VkMemoryAllocateInfo *pAllocateInfo,
-@@ -362,6 +714,17 @@
+@@ -362,6 +716,17 @@
  {
     struct vn_device *dev = vn_device_from_handle(device);
  
@@ -561,7 +563,7 @@ diff --git a/src/virtio/vulkan/vn_device_memory.c b/src/virtio/vulkan/vn_device_
     struct vn_device_memory *mem = vk_device_memory_create(
        &dev->base.vk, pAllocateInfo, pAllocator, sizeof(*mem));
     if (!mem)
-@@ -393,6 +756,8 @@
+@@ -393,6 +758,8 @@
        return vn_error(dev->instance, result);
     }
  
@@ -570,7 +572,7 @@ diff --git a/src/virtio/vulkan/vn_device_memory.c b/src/virtio/vulkan/vn_device_
     *pMemory = vn_device_memory_to_handle(mem);
  
     return VK_SUCCESS;
-@@ -410,14 +775,16 @@
+@@ -410,14 +777,16 @@
  
     vn_device_memory_emit_report(dev, mem, /* is_alloc */ false, VK_SUCCESS);
  
@@ -655,7 +657,27 @@ diff --git a/src/virtio/vulkan/vn_image.c b/src/virtio/vulkan/vn_image.c
  #include "vn_wsi.h"
  
  #define IMAGE_REQS_CACHE_MAX_ENTRIES 500
-@@ -527,6 +529,99 @@
+@@ -397,6 +399,19 @@
+                                   NULL, &image);
+    if (result != VK_SUCCESS)
+       return result;
++
++   /* The paired SectionFS renderer preserves this explicit guest modifier.
++    * Only the successful synchronous creation above proves it for this image.
++    */
++   if (dev->renderer->info.has_sectionfs_submit_ack &&
++       create_info->tiling == VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT) {
++      const VkImageDrmFormatModifierExplicitCreateInfoEXT *explicit_modifier =
++         vk_find_struct_const(create_info->pNext,
++                              IMAGE_DRM_FORMAT_MODIFIER_EXPLICIT_CREATE_INFO_EXT);
++      if (explicit_modifier &&
++          explicit_modifier->drmFormatModifier == UINT64_C(0x7f57535800000001))
++         img->wsx_confirmed_drm_modifier = explicit_modifier->drmFormatModifier;
++   }
+ 
+    const uint32_t plane_count = vn_image_get_plane_count(create_info);
+    vn_image_init_memory_requirements(img, dev, plane_count);
+@@ -527,6 +542,99 @@
     return &local_info->create;
  }
  
@@ -755,7 +777,7 @@ diff --git a/src/virtio/vulkan/vn_image.c b/src/virtio/vulkan/vn_image.c
  VKAPI_ATTR VkResult VKAPI_CALL
  vn_CreateImage(VkDevice device,
                 const VkImageCreateInfo *pCreateInfo,
-@@ -600,14 +695,45 @@
+@@ -600,14 +708,45 @@
           (VkImage *)&img);
  #endif
     } else {
@@ -803,7 +825,7 @@ diff --git a/src/virtio/vulkan/vn_image.c b/src/virtio/vulkan/vn_image.c
     }
  
     if (result != VK_SUCCESS)
-@@ -722,6 +848,11 @@
+@@ -722,6 +861,11 @@
  {
     struct vn_device *dev = vn_device_from_handle(device);
  
@@ -815,7 +837,7 @@ diff --git a/src/virtio/vulkan/vn_image.c b/src/virtio/vulkan/vn_image.c
     for (uint32_t i = 0; i < bindInfoCount; i++) {
        if (pBindInfos[i].memory == VK_NULL_HANDLE)
           return vn_image_bind_wsi_memory(dev, bindInfoCount, pBindInfos);
-@@ -731,6 +862,24 @@
+@@ -731,6 +875,24 @@
                                 pBindInfos);
  
     for (uint32_t i = 0; i < bindInfoCount; i++) {
@@ -840,6 +862,31 @@ diff --git a/src/virtio/vulkan/vn_image.c b/src/virtio/vulkan/vn_image.c
        const VkBindMemoryStatus *bind_status =
           vk_find_struct((void *)pBindInfos[i].pNext, BIND_MEMORY_STATUS);
        if (bind_status)
+@@ -748,7 +910,12 @@
+ {
+    struct vn_device *dev = vn_device_from_handle(device);
+ 
+-   /* TODO local cache */
++   const struct vn_image *img = vn_image_from_handle(image);
++   if (img->wsx_confirmed_drm_modifier && !pProperties->pNext) {
++      pProperties->drmFormatModifier = img->wsx_confirmed_drm_modifier;
++      return VK_SUCCESS;
++   }
++
+    return vn_call_vkGetImageDrmFormatModifierPropertiesEXT(
+       dev->primary_ring, device, image, pProperties);
+ }
+diff --git a/src/virtio/vulkan/vn_image.h b/src/virtio/vulkan/vn_image.h
+--- a/src/virtio/vulkan/vn_image.h
++++ b/src/virtio/vulkan/vn_image.h
+@@ -44,6 +44,7 @@
+ 
+ struct vn_image {
+    struct vn_image_base base;
++   uint64_t wsx_confirmed_drm_modifier;
+ 
+    struct vn_image_memory_requirements requirements[4];
+ 
 diff --git a/src/virtio/vulkan/vn_physical_device.c b/src/virtio/vulkan/vn_physical_device.c
 --- a/src/virtio/vulkan/vn_physical_device.c
 +++ b/src/virtio/vulkan/vn_physical_device.c
@@ -1162,10 +1209,11 @@ diff --git a/src/virtio/vulkan/vn_queue.c b/src/virtio/vulkan/vn_queue.c
 diff --git a/src/virtio/vulkan/vn_renderer.h b/src/virtio/vulkan/vn_renderer.h
 --- a/src/virtio/vulkan/vn_renderer.h
 +++ b/src/virtio/vulkan/vn_renderer.h
-@@ -68,6 +68,10 @@
+@@ -68,6 +68,11 @@
     bool has_external_sync;
     bool has_timeline_sync;
     bool has_implicit_fencing;
++   bool supports_sectionfs_submit_ack;
 +   bool has_sectionfs_submit_ack;
 +   bool trace_sectionfs_fence_key;
 +   bool has_sectionfs_dependency_admission;
@@ -1173,7 +1221,7 @@ diff --git a/src/virtio/vulkan/vn_renderer.h b/src/virtio/vulkan/vn_renderer.h
     bool has_guest_vram;
  
     uint32_t max_timeline_count;
-@@ -153,6 +157,9 @@
+@@ -153,6 +158,9 @@
  
     bool (*destroy)(struct vn_renderer *renderer, struct vn_renderer_bo *bo);
  
@@ -1183,7 +1231,7 @@ diff --git a/src/virtio/vulkan/vn_renderer.h b/src/virtio/vulkan/vn_renderer.h
     int (*export_dma_buf)(struct vn_renderer *renderer,
                           struct vn_renderer_bo *bo);
  
-@@ -174,7 +181,16 @@
+@@ -174,7 +182,16 @@
                        VkDeviceSize size);
  };
  
@@ -1407,7 +1455,7 @@ diff --git a/src/virtio/vulkan/vn_renderer_virtgpu.c b/src/virtio/vulkan/vn_rend
     vn_renderer_shmem_cache_fini(&gpu->shmem_cache);
  
     if (gpu->sync)
-@@ -1014,9 +1119,38 @@
+@@ -1014,9 +1119,40 @@
     gpu->capset.id = VIRTGPU_DRM_CAPSET_VENUS;
     gpu->capset.version = 0;
  
@@ -1424,9 +1472,11 @@ diff --git a/src/virtio/vulkan/vn_renderer_virtgpu.c b/src/virtio/vulkan/vn_rend
 +   gpu->capset.data = caps.standard;
 +
 +   const char *merge_ack = getenv("WSX_VENUS_MERGE_SUBMIT_ACK");
-+   gpu->base.info.has_sectionfs_submit_ack =
-+      merge_ack && !strcmp(merge_ack, "1") &&
++   gpu->base.info.supports_sectionfs_submit_ack = !ret &&
 +      !memcmp(caps.sectionfs_submit_ack, "WSXQACK1", sizeof(caps.sectionfs_submit_ack));
++   gpu->base.info.has_sectionfs_submit_ack =
++      gpu->base.info.supports_sectionfs_submit_ack &&
++      (!merge_ack || !strcmp(merge_ack, "1"));
 +   const char *admit = getenv("WSX_VENUS_DEPENDENCY_ADMISSION");
 +   gpu->base.info.has_sectionfs_dependency_admission =
 +      (!admit || strcmp(admit, "0")) &&
@@ -1447,12 +1497,13 @@ diff --git a/src/virtio/vulkan/vn_renderer_virtgpu.c b/src/virtio/vulkan/vn_rend
     if (ret) {
        if (VN_DEBUG(INIT)) {
           vn_log(gpu->instance, "failed to get venus v%d capset: %s",
-@@ -1257,6 +1391,14 @@
+@@ -1257,6 +1393,15 @@
        virtgpu_bo_create_from_device_memory;
     gpu->base.bo_ops.create_from_dma_buf = virtgpu_bo_create_from_dma_buf;
     gpu->base.bo_ops.destroy = virtgpu_bo_destroy;
 +   const char *dma_buf_reuse = getenv("WSX_VENUS_DMA_BUF_REUSE");
-+   gpu->dma_buf_cache_enabled = dma_buf_reuse && !strcmp(dma_buf_reuse, "1");
++   gpu->dma_buf_cache_enabled = dma_buf_reuse ? !strcmp(dma_buf_reuse, "1") :
++      gpu->base.info.supports_sectionfs_submit_ack;
 +   if (gpu->dma_buf_cache_enabled) {
 +      const char *stats = getenv("WSX_VENUS_DMA_BUF_REUSE_STATS");
 +      gpu->dma_buf_cache_stats = stats && !strcmp(stats, "1");
@@ -1462,7 +1513,7 @@ diff --git a/src/virtio/vulkan/vn_renderer_virtgpu.c b/src/virtio/vulkan/vn_rend
     gpu->base.bo_ops.export_dma_buf = virtgpu_bo_export_dma_buf;
     gpu->base.bo_ops.export_sync_file =
        vn_renderer_bo_export_sync_file_internal;
-@@ -1264,6 +1406,7 @@
+@@ -1264,6 +1409,7 @@
     gpu->base.bo_ops.flush = virtgpu_bo_flush;
     gpu->base.bo_ops.invalidate = virtgpu_bo_invalidate;
  
