@@ -1,0 +1,68 @@
+--- a/gpu/virtgpu_display.c
++++ b/gpu/virtgpu_display.c
+@@ -32,6 +32,8 @@
+ #include <drm/drm_gem_framebuffer_helper.h>
+ #include <drm/drm_probe_helper.h>
+ #include <drm/drm_simple_kms_helper.h>
++#include <drm/drm_vblank.h>
++#include <drm/drm_vblank_helper.h>
+ 
+ #include "virtgpu_drv.h"
+ 
+@@ -51,6 +53,7 @@
+ 	.set_config             = drm_atomic_helper_set_config,
+ 	.destroy                = drm_crtc_cleanup,
+ 
++	DRM_CRTC_VBLANK_TIMER_FUNCS,
+ 	.page_flip              = drm_atomic_helper_page_flip,
+ 	.reset                  = drm_atomic_helper_crtc_reset,
+ 	.atomic_duplicate_state = drm_atomic_helper_crtc_duplicate_state,
+@@ -99,6 +102,8 @@
+ static void virtio_gpu_crtc_atomic_enable(struct drm_crtc *crtc,
+ 					  struct drm_atomic_state *state)
+ {
++	if (drm_dev_has_vblank(crtc->dev))
++		drm_crtc_vblank_atomic_enable(crtc, state);
+ }
+ 
+ static void virtio_gpu_crtc_atomic_disable(struct drm_crtc *crtc,
+@@ -107,6 +112,9 @@
+ 	struct drm_device *dev = crtc->dev;
+ 	struct virtio_gpu_device *vgdev = dev->dev_private;
+ 	struct virtio_gpu_output *output = drm_crtc_to_virtio_gpu_output(crtc);
++
++	if (drm_dev_has_vblank(dev))
++		drm_crtc_vblank_atomic_disable(crtc, state);
+ 
+ 	virtio_gpu_cmd_set_scanout(vgdev, output->index, 0, 0, 0, 0, 0);
+ 	virtio_gpu_notify(vgdev);
+@@ -133,6 +141,13 @@
+ 	 */
+ 	if (drm_atomic_crtc_needs_modeset(crtc_state))
+ 		output->needs_modeset = true;
++
++	/* Plane update has queued scanout and FLUSH. Latch the virtual
++	 * flip on the next mode tick. Source retirement still belongs
++	 * to the renderer and the transport completion path.
++	 */
++	if (drm_dev_has_vblank(crtc->dev))
++		drm_crtc_vblank_atomic_flush(crtc, state);
+ }
+ 
+ static const struct drm_crtc_helper_funcs virtio_gpu_crtc_helper_funcs = {
+@@ -431,6 +446,15 @@
+ 	for (i = 0 ; i < vgdev->num_scanouts; ++i)
+ 		vgdev_output_init(vgdev, i);
+ 
++	/* Only the WSX virtual display needs a software scanout clock.
++	 * Without it atomic helpers report the commit time as sequence 0.
++	 */
++	if (vgdev->wsx_window) {
++		ret = drm_vblank_init(vgdev->ddev, vgdev->num_scanouts);
++		if (ret)
++			return ret;
++	}
++
+ 	drm_mode_config_reset(vgdev->ddev);
+ 	return 0;
+ }
