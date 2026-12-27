@@ -121,8 +121,8 @@ class BrowserInteropTests(unittest.TestCase):
         with TemporaryDirectory() as directory:
             firefox = Path(directory) / 'firefox' / 'firefox'
             with patch.object(INTEROP, 'NATIVE_FIREFOX', firefox):
-                INTEROP.configure_arch_firefox_default()
-                INTEROP.configure_arch_firefox_default()
+                INTEROP.configure_firefox_default(INTEROP.NATIVE_FIREFOX.parent)
+                INTEROP.configure_firefox_default(INTEROP.NATIVE_FIREFOX.parent)
             preferences = firefox.parent / 'defaults/pref/wsx-webgpu.js'
             self.assertEqual(preferences.read_text(), 'pref("dom.webgpu.enabled", true);\n')
             self.assertEqual(preferences.stat().st_mode & 0o777, 0o644)
@@ -130,7 +130,7 @@ class BrowserInteropTests(unittest.TestCase):
             custom = 'pref("dom.webgpu.enabled", false);\n'
             preferences.write_text(custom)
             with patch.object(INTEROP, 'NATIVE_FIREFOX', firefox):
-                INTEROP.configure_arch_firefox_default()
+                INTEROP.configure_firefox_default(INTEROP.NATIVE_FIREFOX.parent)
             self.assertEqual(preferences.read_text(), custom)
 
     def test_arch_defaults_do_not_change_native_menu_selection(self):
@@ -151,12 +151,60 @@ class BrowserInteropTests(unittest.TestCase):
             with patch.object(INTEROP, 'cachyos_native_firefox', return_value=True):
                 self.assertTrue(INTEROP.arch_firefox_defaults_supported(False))
 
+    def test_debian_esr_webgpu_default_requires_system_venus(self):
+        with TemporaryDirectory() as directory:
+            base = Path(directory)
+            binary = base / 'firefox-esr'
+            binary.touch(mode=0o755)
+            pref = base / 'defaults/pref/wsx-webgpu.js'
+            with (patch.object(INTEROP, 'DEBIAN_FIREFOX', binary),
+                  patch.object(INTEROP, 'debian_gnome', return_value=True),
+                  patch.object(INTEROP, 'arch_firefox_defaults_supported', return_value=False),
+                  patch.object(INTEROP, 'system_venus') as venus,
+                  patch.object(INTEROP.pwd, 'getpwuid'),
+                  patch.object(INTEROP.os, 'getuid', return_value=0),
+                  patch.object(INTEROP.os, 'initgroups', side_effect=InterruptedError)):
+                def stage(paired):
+                    with self.assertRaises(InterruptedError):
+                        INTEROP.stage(1000, 'instance', paired)
+                venus.return_value = None
+                stage(True)
+                self.assertFalse(pref.exists())
+                venus.return_value = (INTEROP.SYSTEM_VENUS_ICD, 'libvulkan_virtio.so')
+                stage(False)
+                self.assertFalse(pref.exists())
+                stage(True)
+                self.assertEqual(pref.read_text(), 'pref("dom.webgpu.enabled", true);\n')
+                pref.write_text('pref("dom.webgpu.enabled", false);\n')
+                stage(True)
+                self.assertIn('false', pref.read_text())
+
+    def test_debian_session_scope(self):
+        with TemporaryDirectory() as directory:
+            base = Path(directory)
+            guest = base / 'guest-profile.json'
+            (base / 'instance').write_text('instance-a')
+            session = CompletedProcess([], 0, 'WSX_DESKTOP_INSTANCE=instance-a\n', '')
+            with (patch.object(INTEROP, 'GUEST_PROFILE', guest),
+                  patch.object(INTEROP.subprocess, 'run', return_value=session),
+                  patch.dict(INTEROP.os.environ, WAYLAND_DISPLAY='wayland-0',
+                             WSX_DESKTOP_INSTANCE='instance-a'),
+                  patch.object(Path, 'is_socket', return_value=True)):
+                for stack in ('ubuntu-system', 'debian-system'):
+                    guest.write_text(json.dumps(dict(schema_version=1, implementation='mutter',
+                                                     graphics_stack=stack)))
+                    self.assertEqual(INTEROP.active_wayland_session(base), stack == 'debian-system')
+                with patch.object(Path, 'is_socket', return_value=False):
+                    self.assertFalse(INTEROP.active_wayland_session(base))
+                (base / 'instance').write_text('instance-b')
+                self.assertFalse(INTEROP.active_wayland_session(base))
+
     def test_firefox_default_skips_linked_installation(self):
         with TemporaryDirectory() as directory:
             root = Path(directory)
             (root / 'firefox').symlink_to(root)
             with patch.object(INTEROP, 'NATIVE_FIREFOX', root / 'firefox/firefox'):
-                INTEROP.configure_arch_firefox_default()
+                INTEROP.configure_firefox_default(INTEROP.NATIVE_FIREFOX.parent)
             self.assertFalse((root / 'defaults').exists())
 
     def test_retire_only_wsx_snap_overrides(self):

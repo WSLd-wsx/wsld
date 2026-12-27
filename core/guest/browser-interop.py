@@ -18,6 +18,7 @@ CHROMIUM_SNAP = Path('/snap/bin/chromium')
 FIREFOX_SNAP = Path('/snap/bin/firefox')
 SESSION_ROOT = Path('/run')
 GUEST_PROFILE = Path('/usr/lib/wsx/guest-profile.json')
+DEBIAN_FIREFOX = Path('/usr/lib/firefox-esr/firefox-esr')
 NATIVE_FIREFOX = Path('/usr/lib/firefox/firefox')
 SYSTEM_VENUS_ICD = Path('/usr/share/vulkan/icd.d/virtio_icd.json')
 ICD_SELECTORS = ('VK_DRIVER_FILES', 'VK_ICD_FILENAMES')
@@ -240,10 +241,19 @@ def arch_firefox_defaults_supported(paired):
             and profile.get('implementation') in ('plasma', 'hyprland'))
 
 
-def configure_arch_firefox_default():
+def debian_gnome():
+    try:
+        profile = json.loads(GUEST_PROFILE.read_bytes())
+    except (OSError, ValueError):
+        return False
+    return (isinstance(profile, dict) and profile.get('schema_version') == 1
+            and profile.get('implementation') == 'mutter'
+            and profile.get('graphics_stack') == 'debian-system')
+
+
+def configure_firefox_default(directory):
     # Stage before package installation too: the menu watcher runs unprivileged.
     # A Firefox default leaves explicit user preferences and policies in control.
-    directory = NATIVE_FIREFOX.parent
     for path in (directory, directory / 'defaults', directory / 'defaults/pref'):
         if path.is_symlink():
             return
@@ -412,11 +422,14 @@ def stage(uid, instance, paired):
         raise ValueError('Expected an unprivileged desktop account')
     account = pwd.getpwuid(uid)
     launcher_source = launcher_bytes(Path(__file__).read_bytes())
-    if arch_firefox_defaults_supported(paired):
-        try:
-            configure_arch_firefox_default()
-        except OSError as error:
-            print(f'Cannot stage Firefox WebGPU default: {error}', file=sys.stderr)
+    try:
+        if paired and debian_gnome():
+            if os.access(DEBIAN_FIREFOX, os.X_OK) and system_venus():
+                configure_firefox_default(DEBIAN_FIREFOX.parent)
+        elif arch_firefox_defaults_supported(paired):
+            configure_firefox_default(NATIVE_FIREFOX.parent)
+    except OSError as error:
+        print(f'Cannot stage Firefox WebGPU default: {error}', file=sys.stderr)
 
     # The remainder writes into the account's home and may never run as root.
     os.initgroups(account.pw_name, account.pw_gid)
@@ -579,10 +592,17 @@ def active_wayland_session(directory):
     session = subprocess.run(['/usr/bin/systemctl', '--user', 'show-environment'],
                              capture_output=True, text=True, timeout=5)
     session_vars = session.stdout.splitlines()
-    return (session.returncode == 0
-            and any(line.startswith('WAYLAND_DISPLAY=') for line in session_vars)
-            and (f'WSX_DESKTOP_INSTANCE={pinned_instance}' in session_vars
-                 or gnome_owns_instance(pinned_instance)))
+    if session.returncode != 0:
+        return False
+    pinned = f'WSX_DESKTOP_INSTANCE={pinned_instance}' in session_vars
+    if any(line.startswith('WAYLAND_DISPLAY=') for line in session_vars):
+        return pinned or gnome_owns_instance(pinned_instance)
+    # Debian GNOME passes its Wayland socket directly to menu applications.
+    display = os.environ.get('WAYLAND_DISPLAY', '')
+    return bool(pinned and debian_gnome()
+                and os.environ.get('WSX_DESKTOP_INSTANCE') == pinned_instance
+                and re.fullmatch(r'wayland-[0-9]+', display)
+                and (Path('/run/user') / str(os.getuid()) / display).is_socket())
 
 
 def browser_major(browser):
