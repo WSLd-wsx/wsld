@@ -25,6 +25,20 @@ def file_hash(path):
         return hash_stream(stream)
 
 
+def adapter_checks(product, component):
+    prefix = 'guest-adapters/'
+    delivered = {name.removeprefix('runtime/') for name in component
+                 if name.startswith('runtime/' + prefix)}
+    expected = {prefix + mode + '/' + name for mode in ('hyprland', 'plasma')
+                for name in ('manifest.json', 'wsx-guest')}
+    if any(name.startswith(prefix + 'cosmic/') for name in delivered):
+        expected.update((prefix + 'cosmic/manifest.json', prefix + 'cosmic/wsx-guest'))
+    expected.update(name for name in delivered if name.startswith(prefix + 'mutter/'))
+    if delivered != expected or {name for name in product if name.startswith(prefix)} != expected:
+        raise ValueError('Guest adapter file set differs from the runtime')
+    return {name: 'runtime/' + name for name in sorted(expected)}
+
+
 def assemble(package, runtime, kernel, source, output, service_image_directory=None):
     if output.exists():
         raise ValueError('Materials output already exists')
@@ -42,17 +56,7 @@ def assemble(package, runtime, kernel, source, output, service_image_directory=N
             for name in ('component-manifest.json', 'wsx-native-host.exe', 'wsx-input-host.exe', 'libvirglrenderer-1.dll', 'libepoxy-0.dll'):
                 relative = f'graphics/product/{mode}/{name}'
                 checks[relative] = 'runtime/' + relative
-        for mode in ('hyprland', 'plasma'):
-            for name in ('manifest.json', 'wsx-guest'):
-                relative = f'guest-adapters/{mode}/{name}'
-                checks[relative] = 'runtime/' + relative
-        adapter_prefix = 'guest-adapters/'
-        for origin in component_names:
-            if origin.startswith('runtime/' + adapter_prefix + 'mutter/'):
-                checks[origin.removeprefix('runtime/')] = origin
-        if {name for name in product_set if name.startswith(adapter_prefix)} != {
-                name for name in checks if name.startswith(adapter_prefix)}:
-            raise ValueError('Guest adapter file set differs from the runtime')
+        checks.update(adapter_checks(product_set, component_set))
         for name in component_names:
             if name.startswith(('runtime/licenses/native-host/', 'runtime/licenses/guest-adapters/')):
                 checks[name.removeprefix('runtime/')] = name
