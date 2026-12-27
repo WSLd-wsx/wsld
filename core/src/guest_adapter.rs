@@ -29,7 +29,7 @@ const MUTTER_FILES: &[&str] = &[
 fn adapter_files(implementation: &str, schema: u32) -> Result<&'static [&'static str], String> {
     match (implementation, schema) {
         ("hyprland" | "plasma", 1) => Ok(&FILES),
-        ("hyprland" | "plasma", 2) => Ok(&NATIVE_FILES),
+        ("hyprland" | "plasma" | "cosmic", 2) => Ok(&NATIVE_FILES),
         ("mutter", 1) => Ok(MUTTER_FILES),
         _ => Err("Unsupported adapter contract".into()),
     }
@@ -60,7 +60,9 @@ pub fn implementation_from_profile(raw: &[u8], expected_digest: &str) -> Result<
     if profile.schema_version != 1 {
         return Err("Unsupported Guest profile schema".into());
     }
-    adapter_files(&profile.implementation, 1)?;
+    // Profile schema v1 also describes desktops with only a native v2 adapter.
+    adapter_files(&profile.implementation, 1)
+        .or_else(|_| adapter_files(&profile.implementation, 2))?;
     Ok(profile.implementation)
 }
 
@@ -422,7 +424,7 @@ mod tests {
     use super::*;
     #[test]
     fn adapter_selection_is_bound_to_verified_profile_bytes() {
-        for name in ["mutter", "hyprland", "plasma"] {
+        for name in ["mutter", "hyprland", "plasma", "cosmic"] {
             let raw = format!("{{\"schema_version\":1,\"implementation\":\"{name}\"}}\n");
             let sha = digest(raw.as_bytes());
             assert_eq!(
@@ -474,6 +476,8 @@ mod tests {
         .unwrap();
         assert!(catalog_allows(&catalog, "mutter", &pin).is_ok());
         assert!(verify(&raw, &pin, "mutter", &files).is_ok());
+        assert!(adapter_files("cosmic", 1).is_err());
+        assert_eq!(adapter_files("cosmic", 2).unwrap(), NATIVE_FILES);
         assert!(adapter_files("mutter", 2).is_err());
         assert!(adapter_files("future-desktop", 1).is_err());
     }

@@ -253,6 +253,36 @@ mod tests {
             "wsl_boot":"passed","gpu_first_frame":"passed","desktop":"passed","stability":"not_run"}})
     }
     #[test]
+    fn popos_stable_and_prerelease_keep_the_iso_identity() {
+        let mut release = manifest();
+        release.as_object_mut().unwrap().remove("upstream_commit");
+        release["distribution_id"] = "WSX-popos".into();
+        release["upstream_release"] = "26.04".into();
+        release["upstream_image_sha256"] = "b".repeat(64).into();
+        release["archive_format"] = "tar.xz".into();
+        release["graphics_stack"] = "popos-system".into();
+        release["wsx_revision"] = 52098021003_u64.into();
+        for (version, channel) in [
+            ("26.04", Channel::Stable),
+            ("26.04-52098021003", Channel::PreRelease),
+        ] {
+            let tag = format!("WSX-PopOS-{version}");
+            assert_eq!(distro_name(&tag, channel).unwrap(), tag);
+            assert_eq!(
+                crate::catalog::rolling_image("WSX-popos", version),
+                version == "26.04"
+            );
+            release["image_version"] = version.into();
+            release["asset_name"] = format!("{tag}-x86_64.rootfs.tar.xz").into();
+            assert!(admit_manifest(&tag, channel, &release).is_ok());
+        }
+        release["wsx_revision"] = 12.into();
+        assert!(crate::catalog::validate_manifest(&release).is_err());
+        for bad in ["26.4", "26.05", "26.04.1", "26.04-r1", "26.04-0"] {
+            assert!(crate::catalog::Request::parse(&format!("WSX-PopOS-{bad}")).is_err());
+        }
+    }
+    #[test]
     fn official_cachyos_iso_uses_its_release_tag_and_image_digest() {
         let mut release = manifest();
         let tag = "WSX-CachyOS-261123-48334642557";

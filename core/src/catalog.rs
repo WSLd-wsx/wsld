@@ -8,7 +8,12 @@ use std::{
     io::Read,
     path::{Component, Path},
 };
-pub(crate) const DISTROS: [&str; 3] = ["WSX-cachyos-plasma", "WSX-omarchy", "WSX-ubuntu"];
+pub(crate) const DISTROS: [&str; 4] = [
+    "WSX-cachyos-plasma",
+    "WSX-omarchy",
+    "WSX-ubuntu",
+    "WSX-popos",
+];
 const CACHYOS_ISO_PREFIX: &str = "WSX-CachyOS";
 #[derive(Debug, PartialEq, Eq)]
 pub struct Request {
@@ -116,14 +121,17 @@ pub(crate) fn order_for(distro: &str, value: &str) -> Result<[u64; 4], String> {
         [major, minor, patch] => (*major, *minor, numeric(patch)?),
         _ => return Err("Expected a two- or three-part image version".into()),
     };
-    let minor = if distro == "WSX-ubuntu" {
+    if distro == "WSX-popos" && (parts.len() != 2 || value.contains("-r")) {
+        return Err("Expected Pop!_OS YY.MM or YY.MM-RUN_ID".into());
+    }
+    let minor = if matches!(distro, "WSX-ubuntu" | "WSX-popos") {
         if major.len() != 2 {
-            return Err("Invalid Ubuntu release year".into());
+            return Err("Expected a two-digit release year".into());
         }
         match minor {
             "04" => 4,
             "10" => 10,
-            _ => return Err("Expected Ubuntu release month 04 or 10".into()),
+            _ => return Err("Expected release month 04 or 10".into()),
         }
     } else {
         numeric(minor)?
@@ -132,13 +140,14 @@ pub(crate) fn order_for(distro: &str, value: &str) -> Result<[u64; 4], String> {
 }
 pub(crate) fn rolling_image(distribution: &str, version: &str) -> bool {
     !version.contains('-')
-        && (distribution == "WSX-ubuntu"
+        && (matches!(distribution, "WSX-ubuntu" | "WSX-popos")
             || (distribution == "WSX-cachyos-plasma" && cachyos_iso_order(version).is_some()))
 }
 
 pub(crate) fn image_tag(distribution: &str, version: &str) -> String {
     let prefix = match distribution {
         "WSX-cachyos-plasma" if cachyos_iso_order(version).is_some() => CACHYOS_ISO_PREFIX,
+        "WSX-popos" => "WSX-PopOS",
         "WSX-ubuntu" if !version.contains("-r") => "WSX-Ubuntu",
         "WSX-omarchy" if !version.contains("-r") => "WSX-Omarchy",
         _ => distribution,
@@ -229,6 +238,13 @@ pub(crate) fn validate_manifest(m: &Value) -> Result<(), String> {
         return Err("Manifest version components disagree".into());
     }
     let format = field(m, "archive_format")?;
+    if distro == "WSX-popos"
+        && ((v[3] != 0 && revision != v[3])
+            || format != "tar.xz"
+            || m["graphics_stack"] != "popos-system")
+    {
+        return Err("Invalid Pop!_OS COSMIC image contract".into());
+    }
     if m["architecture"] != "x86_64" || !ARCHIVE_FORMATS.contains(&format) {
         return Err("Unsupported architecture/archive format".into());
     }
@@ -244,7 +260,7 @@ pub(crate) fn validate_manifest(m: &Value) -> Result<(), String> {
         return Err("Invalid commit: build_commit".into());
     }
     let (requires_image_digest, requires_upstream_commit) = match distro {
-        "WSX-ubuntu" => (true, false),
+        "WSX-ubuntu" | "WSX-popos" => (true, false),
         "WSX-cachyos-plasma" if cachyos_iso_order(version).is_some() => (true, false),
         "WSX-omarchy" => (!version.contains("-r"), true),
         _ => (false, true),
@@ -613,6 +629,7 @@ pub fn distributions() -> Value {
     json!([
         {"id":"WSX-omarchy","ordering":"numeric MAJOR.MINOR[.PATCH][-rREVISION|-RUN_ID]","installation":"requires verified public compatibility"},
         {"id":"WSX-cachyos-plasma","ordering":"snapshot YYYY.M.D[-rREVISION] or ISO YYMMDD[-RUN_ID]","installation":"latest blocked: rolling version policy unresolved"},
+        {"id":"WSX-popos","ordering":"Pop!_OS YY.MM[-RUN_ID]","installation":"requires verified public compatibility"},
         {"id":"WSX-ubuntu","ordering":"Ubuntu YY.MM[.POINT][-rREVISION|-RUN_ID]","installation":"requires verified public compatibility"}
     ])
 }
