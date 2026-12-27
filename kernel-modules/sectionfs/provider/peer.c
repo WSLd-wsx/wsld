@@ -15,8 +15,10 @@ module_param(d1_opaque, bool, 0444);
 #include <linux/virtio_config.h>
 #include "virtio_msg_internal.h"
 #include "window.h"
+#include "resource-limits.h"
 #include "submit-limits.h"
 #include "parent.h"
+#include "identity.h"
 static struct virtio_msg_device dev;
 static struct wsx_msg_parent parent;
 static struct device *carrier;
@@ -38,7 +40,8 @@ static void release(struct virtio_msg_device *d) { complete(&done); }
 #include <linux/pid.h>
 #include <linux/delay.h>
 static struct socket *channel;
-static u8 packet[10240];
+/* One maximum-size capset reply and all outstanding retirement records. */
+static u8 packet[8192 + 4 + 12 * SFS_MAPPING_LIMIT];
 static u64 command_count;
 static int receive_reply(void)
 {
@@ -65,9 +68,9 @@ struct ticket {
 	u64 allocation;
 	bool unmap, unref;
 };
-static struct ticket tickets[128];
+static struct ticket tickets[SFS_MAPPING_LIMIT];
 struct ack { u32 id,lo,hi; };
-static struct ack acks[128];
+static struct ack acks[SFS_MAPPING_LIMIT];
 static u32 count;
 static struct ticket *find_ticket(u32 id)
 {
@@ -135,7 +138,7 @@ static int d1_failed_response(const struct vring *v, u16 head)
 
 /* CREATE can succeed before drm_mm or wsx_bind rejects the local mapping.
  * Track that exact ID until MAP succeeds or DRM cancels it with UNREF. */
-static u32 pending_map[128];
+static u32 pending_map[SFS_MAPPING_LIMIT];
 static u32 *pending_find(u32 id)
 {
     for (unsigned i=0; i<ARRAY_SIZE(pending_map); i++)
@@ -143,7 +146,7 @@ static u32 *pending_find(u32 id)
     return NULL;
 }
 
-static u32 gpu_only[128];
+static u32 gpu_only[SFS_MAPPING_LIMIT];
 static u32 *gpu_find(u32 id)
 {
     for (unsigned i=0;i<ARRAY_SIZE(gpu_only);i++)
@@ -301,7 +304,7 @@ static int bridge(struct virtqueue *vq,const struct vring *v,u16 head,
 	case VIRTIO_GPU_CMD_RESOURCE_CREATE_BLOB: {
 		struct virtio_gpu_resource_create_blob *r=(void *)cmd;
 		if (v->desc[head].len!=sizeof(*r) || r->nr_entries ||
-		    r->blob_mem!=VIRTIO_GPU_BLOB_MEM_HOST3D || !r->resource_id || r->size>((r->blob_id ? 128ULL : 16ULL)<<20))
+		    r->blob_mem!=VIRTIO_GPU_BLOB_MEM_HOST3D || !r->resource_id || r->size > SFS_BLOB_LIMIT(r->blob_id))
 			return -EINVAL;
 		id=r->resource_id;
         if (gpu_find(id) || pending_find(id) || find_ticket(id)) return -ESTALE;
@@ -818,7 +821,9 @@ static void retire_parent(void)
 {
 	lockdep_assert_held(&serial);
 	wsx_msg_parent_retire(&parent);
-	if (parent.initialized && !wsx_msg_parent_released(&parent)) {
+	wsx_identity_retire();
+	if ((parent.initialized && !wsx_msg_parent_released(&parent)) ||
+	    !wsx_identity_released()) {
 		__module_get(THIS_MODULE);
 		WRITE_ONCE(parent_pending, true);
 		return;
@@ -831,7 +836,8 @@ static bool finish_parent(void)
 	lockdep_assert_held(&serial);
 	if (!parent_pending)
 		return true;
-	if (!wsx_msg_parent_released(&parent))
+	if ((parent.initialized && !wsx_msg_parent_released(&parent)) ||
+	    !wsx_identity_released())
 		return false;
 	root_device_unregister(carrier);
 	WRITE_ONCE(parent_pending, false);
@@ -841,6 +847,7 @@ static bool finish_parent(void)
 
 static int start(struct start a)
 {
+	struct device *identity;
 	struct file *f;
 	struct wsx_window *w;
 	int ret;
@@ -859,7 +866,12 @@ static int start(struct start a)
 		ret=PTR_ERR(carrier);
 		goto sock;
 	}
-	ret=wsx_msg_parent_open(&parent,carrier);
+	identity = wsx_identity_open(carrier);
+	if (IS_ERR(identity)) {
+		ret = PTR_ERR(identity);
+		goto drop;
+	}
+	ret=wsx_msg_parent_open(&parent,identity);
 	if (ret)
 		goto drop;
 	dev.ops=&ops;

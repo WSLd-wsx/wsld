@@ -245,6 +245,35 @@ class BrowserInteropTests(unittest.TestCase):
                     self.assertEqual(env, base)
                     self.assertIn('--enable-features=ForceEnableWebGpuInterop', flags)
 
+    def test_plasma_chromium_159_uses_zink_without_changing_other_sessions(self):
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            browser = root / 'chromium'
+            browser.touch()
+            profile = root / 'profile.json'
+            profile.write_text('{"implementation":"plasma","graphics_stack":"arch-system"}')
+            base = {'VK_DRIVER_FILES': str(INTEROP.SYSTEM_VENUS_ICD), 'GALLIUM_DRIVER': 'zink',
+                    'XDG_CONFIG_HOME': directory}
+            with (patch.object(INTEROP, 'GUEST_PROFILE', profile),
+                  patch.object(INTEROP, 'active_wayland_session', return_value=True),
+                  patch.object(INTEROP.subprocess, 'run',
+                               return_value=CompletedProcess([], 0, 'Chromium 159.0')) as version):
+                def launch(env=base, args=()):
+                    return INTEROP.adapted_launch('chromium', browser, env, args)
+                _, flags, env = launch()
+                self.assertEqual(env, base)
+                self.assertIn('--use-webgpu-adapter=opengles', flags)
+                self.assertIn('--force-webgpu-compat', flags)
+                self.assertIn('--enable-features=ForceEnableWebGpuInterop', flags)
+                self.assertIsNone(launch(args=['--use-webgpu-adapter=vulkan']))
+                self.assertNotIn('--force-webgpu-compat', launch(args=['--use-angle=gl'])[1])
+                self.assertNotIn('--force-webgpu-compat', launch(dict(base, VK_DRIVER_FILES='/custom'))[1])
+                profile.write_text('{"implementation":"hyprland","graphics_stack":"arch-system"}')
+                self.assertNotIn('--force-webgpu-compat', launch()[1])
+                profile.write_text('{"implementation":"plasma","graphics_stack":"arch-system"}')
+                version.return_value = CompletedProcess([], 0, 'Chromium 160.0')
+                self.assertNotIn('--force-webgpu-compat', launch()[1])
+
     def test_omarchy_chrome_entry_and_actions_use_one_executable(self):
         with TemporaryDirectory() as directory:
             source = Path(directory) / 'system.desktop'

@@ -36,8 +36,15 @@ def card_for(instance):
         if not card.name[4:].isdigit():
             continue
         device = (card / 'device').resolve(strict=True)
-        if (device.name.startswith('wsx-virtio-msg.') and device.parent.parent == SYS / 'devices'
-                and (device.parent / 'module').resolve(strict=True) == module):
+        carrier = SYS / 'devices/wsx-d1-native'
+        if device == carrier / 'pcifff0:00/fff0:00:00.0':
+            if ((device / 'subsystem').resolve(strict=True) != SYS / 'bus/pci'
+                    or (device / 'vendor').read_text().strip() != '0x1af4'
+                    or (device / 'device').read_text().strip() != '0x1050'):
+                continue
+        elif device.parent != carrier or not device.name.startswith('wsx-virtio-msg.'):
+            continue
+        if (carrier / 'module').resolve(strict=True) == module:
             cards.append('/dev/dri/' + card.name)
     if len(cards) != 1:
         raise RuntimeError('Expected a unique instance-bound SectionFS primary node')

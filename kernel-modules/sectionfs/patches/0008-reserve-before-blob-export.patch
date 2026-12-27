@@ -1,0 +1,105 @@
+--- a/gpu/virtgpu_drv.h
++++ b/gpu/virtgpu_drv.h
+@@ -459,7 +459,8 @@
+ 				    struct virtio_gpu_object_array *objs);
+ 
+ int virtio_gpu_cmd_map(struct virtio_gpu_device *vgdev,
+-		       struct virtio_gpu_object_array *objs, uint64_t offset);
++		       struct virtio_gpu_object_array *objs, uint64_t offset,
++		       struct virtio_gpu_object_params *create);
+ 
+ void virtio_gpu_cmd_unmap(struct virtio_gpu_device *vgdev,
+ 			  struct virtio_gpu_object *bo);
+--- a/gpu/virtgpu_vq.c
++++ b/gpu/virtgpu_vq.c
+@@ -1574,7 +1574,8 @@
+ }
+ 
+ int virtio_gpu_cmd_map(struct virtio_gpu_device *vgdev,
+-		       struct virtio_gpu_object_array *objs, uint64_t offset)
++		       struct virtio_gpu_object_array *objs, uint64_t offset,
++		       struct virtio_gpu_object_params *create)
+ {
+ 	struct virtio_gpu_resource_map_blob *cmd_p;
+ 	struct virtio_gpu_object *bo = gem_to_virtio_gpu_obj(objs->objs[0]);
+@@ -1595,6 +1596,12 @@
+ 	cmd_p->offset = cpu_to_le64(offset);
+ 	vbuf->objs = objs;
+ 
++	/* A Venus allocation can only be exported once. Publish CREATE
++	 * after all fallible MAP preparation, including the response buffer.
++	 * No other command may reference this object before CREATE.
++	 */
++	if (create)
++		virtio_gpu_cmd_resource_create_blob(vgdev, bo, create, NULL, 0);
+ 	virtio_gpu_queue_ctrl_buffer(vgdev, vbuf);
+ 	return 0;
+ }
+--- a/gpu/virtgpu_vram.c
++++ b/gpu/virtgpu_vram.c
+@@ -151,7 +151,8 @@
+ 	return bo->base.base.funcs == &virtio_gpu_vram_funcs;
+ }
+ 
+-static int virtio_gpu_vram_map(struct virtio_gpu_object *bo)
++static int virtio_gpu_vram_map(struct virtio_gpu_object *bo,
++			       struct virtio_gpu_object_params *create)
+ {
+ 	int ret;
+ 	uint64_t offset;
+@@ -190,7 +191,7 @@
+ 		}
+ 		offset += vgdev->wsx_window->prefix;
+ 	}
+-	ret = virtio_gpu_cmd_map(vgdev, objs, offset);
++	ret = virtio_gpu_cmd_map(vgdev, objs, offset, create);
+ 	if (ret) {
+ 		virtio_gpu_array_put_free(objs);
+ 		goto err_remove_node;
+@@ -233,20 +234,31 @@
+ 	/* Create fake offset */
+ 	ret = drm_gem_create_mmap_offset(obj);
+ 	if (ret) {
++		drm_gem_object_release(obj);
+ 		kfree(vram);
+ 		return ret;
+ 	}
+ 
+ 	ret = virtio_gpu_resource_id_get(vgdev, &vram->base.hw_res_handle);
+ 	if (ret) {
++		drm_gem_object_release(obj);
+ 		kfree(vram);
+ 		return ret;
+ 	}
+ 
+-	virtio_gpu_cmd_resource_create_blob(vgdev, &vram->base, params, NULL,
+-					    0);
+-	if (params->blob_flags & VIRTGPU_BLOB_FLAG_USE_MAPPABLE) {
+-		ret = virtio_gpu_vram_map(&vram->base);
++	/* Reserve the logical range and SectionFS ticket before export.
++	 * A failed reservation must leave the same blob available for retry.
++	 */
++	if (vgdev->wsx_window && (params->blob_flags & VIRTGPU_BLOB_FLAG_USE_MAPPABLE)) {
++		ret = virtio_gpu_vram_map(&vram->base, params);
++		if (ret) {
++			drm_gem_object_put(obj);
++			return ret;
++		}
++	} else {
++		virtio_gpu_cmd_resource_create_blob(vgdev, &vram->base, params, NULL, 0);
++		if (params->blob_flags & VIRTGPU_BLOB_FLAG_USE_MAPPABLE)
++			ret = virtio_gpu_vram_map(&vram->base, NULL);
+ 		if (ret) {
+ 			virtio_gpu_vram_free(obj);
+ 			return ret;
+--- a/gpu/virtgpu_ioctl.c
++++ b/gpu/virtgpu_ioctl.c
+@@ -575,7 +575,7 @@
+ 
+ 	ret = drm_gem_handle_create(file, obj, &handle);
+ 	if (ret) {
+-		drm_gem_object_release(obj);
++		drm_gem_object_put(obj);
+ 		return ret;
+ 	}
+ 

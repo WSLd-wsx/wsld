@@ -5,11 +5,12 @@
 #include <linux/magic.h>
 #include "wsx_backing.h"
 #include "inode.h"
+#include "resource-limits.h"
 
 int wsx_logical_init(struct virtio_gpu_device *gpu, const struct wsx_window *window)
 {
 	if (!window || !window->acquire || !window->size ||
-	    window->size > (1ULL << 30) || !PAGE_ALIGNED(window->size) ||
+	    window->size > SFS_WINDOW_BYTES || !PAGE_ALIGNED(window->size) ||
 	    gpu->has_host_visible)
 		return -EINVAL;
 	gpu->wsx_window = window;

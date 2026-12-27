@@ -561,6 +561,24 @@ def active_wayland_session(directory):
                  or gnome_owns_instance(pinned_instance)))
 
 
+def plasma_chromium_compat(env, explicit):
+    # Chromium 159 on stock Plasma Venus can render via Zink but returns no
+    # default WebGPU adapter. Dawn's GLES compatibility backend uses that GPU.
+    if (env.get('GALLIUM_DRIVER') != 'zink'
+            or env.get('VK_DRIVER_FILES') != str(SYSTEM_VENUS_ICD)
+            or env.get('VK_ICD_FILENAMES')
+            or any(flag.split('=', 1)[0] in ('--disable-gpu', '--disable-webgpu',
+                                             '--use-angle', '--use-gl', '--use-vulkan')
+                   for flag in explicit)):
+        return False
+    try:
+        profile = json.loads(GUEST_PROFILE.read_bytes())
+    except (OSError, ValueError):
+        return False
+    return (isinstance(profile, dict) and profile.get('implementation') == 'plasma'
+            and profile.get('graphics_stack') == 'arch-system')
+
+
 def adapted_launch(kind, browser, base, arguments=()):
     directory = Path(__file__).resolve().parent
     if not active_wayland_session(directory):
@@ -623,6 +641,9 @@ def adapted_launch(kind, browser, base, arguments=()):
     if adapted and version and int(version[1]) >= CHROMIUM_INTEROP_MAJOR:
         # The installed wrapper already supplies its own non-feature flags.
         flags_to_pass = adapted if omarchy_wrapper else adapted[-1:]
+        if (kind == 'chromium' and version[1] == '159'
+                and plasma_chromium_compat(env, explicit)):
+            flags_to_pass.extend(['--use-webgpu-adapter=opengles', '--force-webgpu-compat'])
         if ozone is None:
             flags_to_pass.append('--ozone-platform=wayland')
         return executable, flags_to_pass, env

@@ -12,7 +12,7 @@ spec.loader.exec_module(display)
 class DisplayControl(unittest.TestCase):
     def setUp(self):
         self.calls = []
-        self.monitor = dict(name='Virtual-1', transform=0, disabled=False,
+        self.monitor = dict(name='Virtual-1', transform=0, disabled=False, refreshRate=60.0,
                             availableModes=['1600x900@60.00Hz', 'bad'], width=1600, height=900, scale=1)
         self.request = dict(instance='test', action='apply', signature='current',
                             fit=dict(mode=dict(width=1600, height=900, refresh=60.0), guest_scale=1))

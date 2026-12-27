@@ -7,7 +7,7 @@
 #include "window.h"
 #include "inode.h"
 
-#define WSX_SLOTS 128
+#include "resource-limits.h"
 struct wsx_slot {
 	bool submitted;
 	struct drm_gem_object *obj;
@@ -22,7 +22,7 @@ struct wsx_session {
 	u64 prefix, epoch, last;
 	spinlock_t lock;
 	bool dead;
-	struct wsx_slot slots[WSX_SLOTS];
+	struct wsx_slot slots[SFS_MAPPING_LIMIT];
 };
 static LIST_HEAD(sessions);
 static DEFINE_MUTEX(registry);
@@ -37,7 +37,7 @@ static struct file *acquire(const struct wsx_window *w, struct drm_gem_object *o
 	guard(spinlock_irqsave)(&s->lock);
 	if (s->dead)
 		return ERR_PTR(-ENOTCONN);
-	for (p = s->slots; p < s->slots + WSX_SLOTS; p++) {
+	for (p = s->slots; p < s->slots + SFS_MAPPING_LIMIT; p++) {
 		if (obj && p->obj == obj && p->off == off && p->len == len) {
 			struct file *f = p->backing;
             if (!f || len > i_size_read(file_inode(f)))
@@ -67,14 +67,14 @@ int wsx_attach(struct virtio_msg_device *d, struct file *file, u64 prefix)
 	list_for_each_entry(s, &sessions, link)
 		if (file_inode(file) == file_inode(s->file))
 			return -EBUSY;
-	s = kzalloc(sizeof(*s), GFP_KERNEL);
+	s = kvzalloc(sizeof(*s), GFP_KERNEL);
 	if (!s)
 		return -ENOMEM;
 	spin_lock_init(&s->lock);
 	s->epoch = ++generation;
 	s->prefix = s->window.prefix = prefix;
 	s->file = get_file(file);
-	s->window.size = (1ULL << 30) - prefix;
+	s->window.size = SFS_WINDOW_BYTES - prefix;
 	s->window.acquire = acquire;
 	list_add(&s->link, &sessions);
 	d->section = s;
@@ -108,7 +108,7 @@ int wsx_bind(const struct wsx_window *w, struct drm_gem_object *obj, u32 id,
 	/* drm_mm owns the local GEM offset only until removal. A host
 	 * reservation survives until its exact retirement ticket is consumed.
 	 * Keep the same offset if possible, then find a free host interval. */
-	for (p = s->slots; p < s->slots + WSX_SLOTS; p++) {
+	for (p = s->slots; p < s->slots + SFS_MAPPING_LIMIT; p++) {
 		if (!p->serial)
 			slot = p;
 		else if (id == p->id || obj == p->obj ||
@@ -118,14 +118,14 @@ int wsx_bind(const struct wsx_window *w, struct drm_gem_object *obj, u32 id,
 	if (!slot || s->last == U64_MAX)
 		return -ENOSPC;
 	u64 candidate = off;
-	for (unsigned int pass = 0; pass <= WSX_SLOTS + 1; pass++) {
+	for (unsigned int pass = 0; pass <= SFS_MAPPING_LIMIT + 1; pass++) {
 		if (candidate > w->size - len)
 			return -ENOSPC;
-		for (p = s->slots; p < s->slots + WSX_SLOTS; p++)
+		for (p = s->slots; p < s->slots + SFS_MAPPING_LIMIT; p++)
 			if (p->serial && candidate < p->host + p->len &&
 			    p->host < candidate + len)
 				break;
-		if (p == s->slots + WSX_SLOTS) {
+		if (p == s->slots + SFS_MAPPING_LIMIT) {
 			*slot = (struct wsx_slot){
 				.obj = obj, .off = off, .len = len, .id = id,
 				.serial = ++s->last, .host = candidate,
@@ -149,7 +149,7 @@ void wsx_retire(const struct wsx_window *w, struct drm_gem_object *obj)
 	struct wsx_slot *p;
 
 	guard(spinlock_irqsave)(&s->lock);
-	for (p = s->slots; p < s->slots + WSX_SLOTS; p++)
+	for (p = s->slots; p < s->slots + SFS_MAPPING_LIMIT; p++)
 		if (p->obj == obj) {
 			/* MAP holds a GEM reference through completion. If its
 			 * command allocation failed before submission, no host
@@ -174,7 +174,7 @@ int wsx_confirm(struct virtio_msg_device *d, struct wsx_ticket t, u32 id)
 	guard(spinlock_irqsave)(&s->lock);
 	if (s->dead)
 		return -ENOTCONN;
-	for (p = s->slots; p < s->slots + WSX_SLOTS; p++)
+	for (p = s->slots; p < s->slots + SFS_MAPPING_LIMIT; p++)
 		if (p->serial == t.serial && p->id == id) {
 			if (p->obj)
 				return -EBUSY;
@@ -208,13 +208,13 @@ int wsx_detach(struct virtio_msg_device *d, u64 drained_epoch)
 		return -ENOENT;
 	if (!s->dead)
 		return -EBUSY;
-	for (p = s->slots; p < s->slots + WSX_SLOTS; p++)
+	for (p = s->slots; p < s->slots + SFS_MAPPING_LIMIT; p++)
 		if (p->obj || (p->serial && drained_epoch != s->epoch))
 			return -EBUSY;
 	d->section = NULL;
 	list_del(&s->link);
 	fput(s->file);
-	kfree(s);
+	kvfree(s);
 	return 0;
 }
 EXPORT_SYMBOL_GPL(wsx_detach);
@@ -230,7 +230,7 @@ int wsx_snapshot(struct virtio_msg_device *d, u32 id, struct wsx_ticket *t)
 	guard(spinlock_irqsave)(&s->lock);
 	if (s->dead)
 		return -ENOTCONN;
-	for (p = s->slots; p < s->slots + WSX_SLOTS; p++)
+	for (p = s->slots; p < s->slots + SFS_MAPPING_LIMIT; p++)
 		if (p->obj && p->id == id) {
 			if (p->submitted) return -ESTALE;
 			p->submitted = true;
@@ -256,9 +256,9 @@ int d1_publish(struct virtio_msg_device *d, struct wsx_ticket t, u32 id, struct 
 	guard(spinlock_irqsave)(&s->lock);
 	if (s->dead || s->epoch != t.epoch || !t.serial)
 		return -ESTALE;
-	for (p=s->slots;p<s->slots+WSX_SLOTS;p++)
+	for (p=s->slots;p<s->slots+SFS_MAPPING_LIMIT;p++)
         if (p->backing && file_inode(p->backing)==file_inode(f)) return -EEXIST;
-    for (p=s->slots;p<s->slots+WSX_SLOTS;p++) {
+    for (p=s->slots;p<s->slots+SFS_MAPPING_LIMIT;p++) {
 		if (p->obj && p->id==id && p->serial==t.serial &&
 		    !p->backing && (size==p->len || size==p->len+4096) &&
             p->len <= size) {
@@ -287,17 +287,17 @@ int d1_abandon(struct virtio_msg_device *dev)
 		guard(spinlock_irqsave)(&s->lock);
 		if (!s->dead)
 			return -EBUSY;
-		for (p = s->slots; p < s->slots + WSX_SLOTS; p++)
+		for (p = s->slots; p < s->slots + SFS_MAPPING_LIMIT; p++)
 			if (p->obj)
 				return -EBUSY;
 	}
 	dev->section=NULL;
 	list_del(&s->link);
-	for (p=s->slots;p<s->slots+WSX_SLOTS;p++)
+	for (p=s->slots;p<s->slots+SFS_MAPPING_LIMIT;p++)
 		if (p->backing)
 			fput(p->backing);
 	fput(s->file);
-	kfree(s);
+	kvfree(s);
 	return 0;
 }
 EXPORT_SYMBOL_GPL(d1_abandon);

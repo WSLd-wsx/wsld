@@ -14,4 +14,4 @@ virtio-gpu-y += wsx_backing.o
 obj-m += virtio_msg.o
 virtio_msg-y := owner/virtio_msg.o
 obj-m += wsx_sectionfs.o
-wsx_sectionfs-y := peer.o owner/parent.o
+wsx_sectionfs-y := peer.o identity.o owner/parent.o

@@ -185,3 +185,42 @@ class SectionFsAdmission(unittest.TestCase):
                 self.assertFalse(check(str(uuid.UUID(int=0)), root))
                 (root / name).mkdir(parents=True)
                 self.assertFalse(check(str(instance), root))
+
+
+class SectionfsIdentity(unittest.TestCase):
+    def test_pci_card_requires_exact_carrier_module_and_id(self):
+        session = monitor.__globals__
+        instance = uuid.uuid4()
+        with tempfile.TemporaryDirectory() as temp:
+            sys = Path(temp)
+            module = sys / 'module/wsx_sectionfs'
+            params = module / 'parameters'
+            params.mkdir(parents=True)
+            (params / 'wsx_sectionfs_instance').write_text(instance.hex)
+            (params / 'session_mode').write_text('Y')
+            (module / 'initstate').write_text('live')
+            carrier = sys / 'devices/wsx-d1-native'
+            device = carrier / 'pcifff0:00/fff0:00:00.0'
+            device.mkdir(parents=True)
+            (carrier / 'module').symlink_to(module)
+            bus = sys / 'bus/pci'
+            bus.mkdir(parents=True)
+            (device / 'subsystem').symlink_to(bus)
+            (device / 'vendor').write_text('0x1af4\n')
+            (device / 'device').write_text('0x1050\n')
+            card = sys / 'class/drm/card1'
+            card.mkdir(parents=True)
+            (card / 'device').symlink_to(device)
+            with patch.dict(session, SYS=sys):
+                lookup = session['card_for']
+                self.assertEqual(lookup(instance), '/dev/dri/card1')
+                with self.assertRaises(RuntimeError):
+                    lookup(uuid.uuid4())
+                (device / 'device').write_text('0x1043\n')
+                with self.assertRaises(RuntimeError):
+                    lookup(instance)
+                (device / 'device').write_text('0x1050\n')
+                (carrier / 'module').unlink()
+                (carrier / 'module').symlink_to(bus)
+                with self.assertRaises(RuntimeError):
+                    lookup(instance)

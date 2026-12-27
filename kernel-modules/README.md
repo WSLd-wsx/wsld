@@ -104,5 +104,9 @@ licenses; this lock is not a complete distribution notice inventory.
 The release workflow builds the five-module SectionFS group using the
 reference module tree, the target kernel's DRM helpers, and the checked
 patches under `sectionfs/`. The public build-input and source archives
-record this entire recipe. The SectionFS patch and provider inputs match
-the kernel side of Host source revision `9faeaa4f0c0d5a0cc1bb669214822266c1c8d685`.
+record this entire recipe. Keep the module inputs paired with the tested Host and relay.
+Queue layout `0x36514653` reserves space for 512 release acknowledgements.
+Do not mix it with older components. The software PCI function under the
+session carrier supplies the common DRM identity for stock X11 and Vulkan.
+The existing Guest control path manages it for the session lifetime.
+No Windows elevation or application capability is required.
