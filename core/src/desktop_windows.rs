@@ -1874,6 +1874,54 @@ fn start_inner(
                         Ok((prepared, screen))
                             if screen.get("loaded_module_conflict").is_some() =>
                         {
+                            if screen["sectionfs"] == true {
+                                let conflict = &screen["loaded_module_conflict"];
+                                let module = field(conflict, "module")?;
+                                let blocked = |reason: &str| {
+                                    format!(
+                                        "WSL has a different build of {module} loaded for {release}. Cannot retire the old SectionFS modules: {reason}. Close WSX desktops in all distributions and retry. Diagnostics: {}",
+                                        dir.display()
+                                    )
+                                };
+                                if fresh_recovery
+                                    || (!device_previous.is_null()
+                                        && device_previous["native_retirement_confirmed"] != true)
+                                {
+                                    return Err(blocked("previous retirement is unconfirmed"));
+                                }
+                                let result = guest_control(
+                                    reg,
+                                    dir,
+                                    json!({
+                                        "action":"retire-idle-sectionfs",
+                                        "kernel":kernel,
+                                        "module_manifest_sha256":prepared.manifest_sha256,
+                                        "previous":device_previous,
+                                        "conflict":conflict
+                                    }),
+                                )
+                                .map_err(|e| blocked(&e))?;
+                                if result["retired"] != true {
+                                    return Err(blocked(
+                                        result["reason"].as_str().unwrap_or("retirement refused"),
+                                    ));
+                                }
+                                let checked = screen_group(
+                                    reg,
+                                    dir,
+                                    &kernel,
+                                    compatibility,
+                                    &prepared.manifest_sha256,
+                                    None,
+                                )?;
+                                if checked["loaded_module_count"] != 0
+                                    || checked.get("loaded_module_conflict").is_some()
+                                {
+                                    return Err(blocked("module state changed during upgrade"));
+                                }
+                                downloaded_manifest = Some(prepared.manifest_sha256);
+                                break;
+                            }
                             let mut detail = String::new();
                             if let Some(source) = retained_group(&device_previous) {
                                 let reuse = screen_retained_group(

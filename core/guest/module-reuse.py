@@ -1,7 +1,7 @@
 """Admit and reconfigure only a fully retired, exact-reference Guest Owner.
 
 Adapted from the prototype's normal rmmod/insmod restart contract. Never force
-unload, touch the other five modules, replace a bound owner, or infer GPU drain.
+unload, replace a bound owner, or infer GPU drain.
 Core supplies independently verified native retirement and previous receipts.
 """
 import hashlib
@@ -131,6 +131,60 @@ def inspect_loaded(root, module_directory=None, names=None):
             raise LoadedModuleMismatch(name, actual, expected)
         loaded[name] = actual.hex()
     return loaded
+
+
+def retire_idle_sectionfs(conflict, previous=None):
+    """Retire only the unbound WSX dependency stack left after provider removal."""
+    gpu = 'virtio_gpu'
+    order = [name for name, _ in reversed(SECTIONFS[:-1])]
+    modules = SYS / 'module'
+
+    def check_idle(remaining):
+        for name in ('wsx_sectionfs', 'wsx_virtio_msg_pci', 'virtio_msg_vsock'):
+            if (modules / name).exists():
+                raise RuntimeError('Transport still loaded: ' + name)
+        if (RUN / 'seatd.sock').exists():
+            raise RuntimeError('Guest seat still present')
+        if any((RUN / 'wsx').glob('*.json')):
+            retired_owner(previous, allow_peers=True)
+        if gpu in remaining:
+            driver = SYS / 'bus/virtio/drivers/virtio_gpu'
+            if any(p.is_symlink() and p.name != 'module' for p in driver.iterdir()):
+                raise RuntimeError('virtio_gpu still has bound devices')
+        notes = {}
+        for name in order:
+            path = modules / name
+            if name not in remaining:
+                if path.exists():
+                    raise RuntimeError('Module reappeared: ' + name)
+                continue
+            expected = {gpu} if gpu in remaining and name != gpu else set()
+            if ((path / 'initstate').read_text().strip() != 'live'
+                    or (path / 'taint').read_text().strip() != 'O'
+                    or {p.name for p in (path / 'holders').iterdir()} != expected
+                    or int((path / 'refcnt').read_text()) != len(expected)):
+                raise RuntimeError('Busy or unexpected module: ' + name)
+            notes[name] = (path / 'notes/.note.gnu.build-id').read_bytes()
+        return notes
+
+    # The WSX window export and the exact dependency graph distinguish this
+    # stack from generic DRM modules shared by other drivers in the WSL VM.
+    snapshot = check_idle(order)
+    with (PROC / 'kallsyms').open('rb') as symbols:
+        if not any(line.split()[2:] == [b'wsx_lookup', b'[virtio_msg]'] for line in symbols):
+            raise RuntimeError('Cannot identify WSX virtio_msg')
+    if snapshot[conflict['module']][16:].hex() != conflict['loaded']:
+        raise RuntimeError('Loaded module changed after screening')
+    tool = next((p for p in ('/usr/bin/rmmod', '/usr/sbin/rmmod', '/sbin/rmmod')
+                 if os.access(p, os.X_OK)), None)
+    if not tool:
+        raise RuntimeError('Missing rmmod')
+    for i, name in enumerate(order):
+        remaining = order[i:]
+        if check_idle(remaining) != {key: snapshot[key] for key in remaining}:
+            raise RuntimeError('Module identity changed during retirement')
+        subprocess.run([tool, name], check=True, capture_output=True, timeout=10)
+    check_idle([])
 
 
 def retired_owner(previous, allow_peers=False):

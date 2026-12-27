@@ -66,12 +66,18 @@ class BoundaryTests(unittest.TestCase):
         reuse['inspect_loaded'] = reject
         def load(path):
             if path.endswith('module-group.py'):
-                return {'verify': lambda *args: {'manifest_sha256': 'a'*64}}
+                return {'verify': lambda *args: {'manifest_sha256': 'a'*64, 'owner_configuration_abi': abi}}
             if path.endswith('kernel-exports.py'):
                 return {'audit': lambda *args: {'symbol_crc_compatibility_admitted': compatible}}
             return reuse
         with patch.object(control.os, 'geteuid', return_value=0), patch.object(control.runpy, 'run_path', side_effect=load):
             compatible = True
+            abi = 3
+            result = control.screen_module_group(Path('/isolated'), 'kernel', 'a'*64)
+            self.assertTrue(result['sectionfs'])
+            self.assertEqual(result['loaded_module_conflict'], mismatch.details)
+            self.assertNotIn('kernel', result)
+            abi = 2
             result = control.screen_module_group(Path('/isolated'), 'kernel', 'a'*64)
             self.assertFalse(result['runtime_admitted'])
             self.assertNotIn('kernel', result)

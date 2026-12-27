@@ -349,20 +349,22 @@ def screen_module_group(root, kernel, manifest_sha256, compare_manifest=None):
         directory, manifest_sha256, root / 'module-reuse.py')
     audit = runpy.run_path(str(root / 'kernel-exports.py'))['audit'](kernel, directory)
     reuse = runpy.run_path(str(root / 'module-reuse.py'))
-    if group.get('owner_configuration_abi') == 3:
+    sectionfs = group.get('owner_configuration_abi') == 3
+    if sectionfs:
         if compare_manifest is not None:
             raise RuntimeError('A retained PCI device cannot serve SectionFS')
-        loaded = reuse['inspect_loaded'](root, directory, reuse['SECTIONFS'])
-        return dict(manifest_sha256=group['manifest_sha256'], kernel=audit,
-                    loaded_module_count=len(loaded), runtime_admitted=False)
     try:
+        if sectionfs:
+            loaded = reuse['inspect_loaded'](root, directory, reuse['SECTIONFS'])
+            return dict(manifest_sha256=group['manifest_sha256'], kernel=audit,
+                        loaded_module_count=len(loaded), runtime_admitted=False)
         loaded = reuse['inspect_loaded'](root, directory)
     except reuse['LoadedModuleMismatch'] as error:
         if audit.get('symbol_crc_compatibility_admitted') is not True:
             raise
         # A conflict is a terminal rejection, never a successful CRC screen.
         return {'manifest_sha256': group['manifest_sha256'], 'runtime_admitted': False,
-                'loaded_module_conflict': error.details, 'rejected_kernel_audit': audit}
+                'loaded_module_conflict': error.details, 'sectionfs': sectionfs, 'rejected_kernel_audit': audit}
     if compare_manifest is not None:
         if len(loaded) != len(reuse['MODULES']):
             raise RuntimeError('Retained group must match every loaded module')
@@ -394,6 +396,16 @@ if __name__ == '__main__':
     elif request['action'] == 'screen-module-group':
         result = screen_module_group(root, request['kernel'], request['module_manifest_sha256'],
                                      request.get('compare_manifest'))
+    elif request['action'] == 'retire-idle-sectionfs':
+        screen = screen_module_group(root, request['kernel'], request['module_manifest_sha256'])
+        if not screen.get('sectionfs') or screen['loaded_module_conflict'] != request['conflict']:
+            raise RuntimeError('SectionFS conflict changed before retirement')
+        try:
+            runpy.run_path(str(root / 'module-reuse.py'))['retire_idle_sectionfs'](
+                request['conflict'], request.get('previous'))
+            result = {'retired': True}
+        except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as error:
+            result = {'retired': False, 'reason': str(error)}
     elif request['action'] == 'audit-default-modules':
         if os.geteuid() != 0:
             raise RuntimeError('Root control channel required')
