@@ -8,10 +8,11 @@ use std::{
     io::Read,
     path::{Component, Path},
 };
-pub(crate) const DISTROS: [&str; 4] = [
+pub(crate) const DISTROS: [&str; 5] = [
     "WSX-cachyos-plasma",
     "WSX-omarchy",
     "WSX-ubuntu",
+    "WSX-debian",
     "WSX-popos",
 ];
 const CACHYOS_ISO_PREFIX: &str = "WSX-CachyOS";
@@ -116,6 +117,9 @@ pub(crate) fn order_for(distro: &str, value: &str) -> Result<[u64; 4], String> {
         None => (value, 0),
     };
     let parts: Vec<_> = base.split('.').collect();
+    if distro == "WSX-debian" && (parts.len() != 3 || parts[0] == "0" || value.contains("-r")) {
+        return Err("Expected Debian MAJOR.MINOR.PATCH[-RUN_ID]".into());
+    }
     let (major, minor, patch) = match parts.as_slice() {
         [major, minor] => (*major, *minor, 0),
         [major, minor, patch] => (*major, *minor, numeric(patch)?),
@@ -140,13 +144,14 @@ pub(crate) fn order_for(distro: &str, value: &str) -> Result<[u64; 4], String> {
 }
 pub(crate) fn rolling_image(distribution: &str, version: &str) -> bool {
     !version.contains('-')
-        && (matches!(distribution, "WSX-ubuntu" | "WSX-popos")
+        && (matches!(distribution, "WSX-ubuntu" | "WSX-popos" | "WSX-debian")
             || (distribution == "WSX-cachyos-plasma" && cachyos_iso_order(version).is_some()))
 }
 
 pub(crate) fn image_tag(distribution: &str, version: &str) -> String {
     let prefix = match distribution {
         "WSX-cachyos-plasma" if cachyos_iso_order(version).is_some() => CACHYOS_ISO_PREFIX,
+        "WSX-debian" => "WSX-Debian",
         "WSX-popos" => "WSX-PopOS",
         "WSX-ubuntu" if !version.contains("-r") => "WSX-Ubuntu",
         "WSX-omarchy" if !version.contains("-r") => "WSX-Omarchy",
@@ -245,6 +250,13 @@ pub(crate) fn validate_manifest(m: &Value) -> Result<(), String> {
     {
         return Err("Invalid Pop!_OS COSMIC image contract".into());
     }
+    if distro == "WSX-debian"
+        && ((v[3] != 0 && revision != v[3])
+            || format != "tar.xz"
+            || m["graphics_stack"] != "debian-system")
+    {
+        return Err("Invalid Debian Live image contract".into());
+    }
     if m["architecture"] != "x86_64" || !ARCHIVE_FORMATS.contains(&format) {
         return Err("Unsupported architecture/archive format".into());
     }
@@ -260,7 +272,7 @@ pub(crate) fn validate_manifest(m: &Value) -> Result<(), String> {
         return Err("Invalid commit: build_commit".into());
     }
     let (requires_image_digest, requires_upstream_commit) = match distro {
-        "WSX-ubuntu" | "WSX-popos" => (true, false),
+        "WSX-ubuntu" | "WSX-debian" | "WSX-popos" => (true, false),
         "WSX-cachyos-plasma" if cachyos_iso_order(version).is_some() => (true, false),
         "WSX-omarchy" => (!version.contains("-r"), true),
         _ => (false, true),
@@ -630,6 +642,7 @@ pub fn distributions() -> Value {
         {"id":"WSX-omarchy","ordering":"numeric MAJOR.MINOR[.PATCH][-rREVISION|-RUN_ID]","installation":"requires verified public compatibility"},
         {"id":"WSX-cachyos-plasma","ordering":"snapshot YYYY.M.D[-rREVISION] or ISO YYMMDD[-RUN_ID]","installation":"latest blocked: rolling version policy unresolved"},
         {"id":"WSX-popos","ordering":"Pop!_OS YY.MM[-RUN_ID]","installation":"requires verified public compatibility"},
+        {"id":"WSX-debian","ordering":"Debian MAJOR.MINOR.PATCH[-RUN_ID]","installation":"requires verified public compatibility"},
         {"id":"WSX-ubuntu","ordering":"Ubuntu YY.MM[.POINT][-rREVISION|-RUN_ID]","installation":"requires verified public compatibility"}
     ])
 }
@@ -693,6 +706,25 @@ pub fn resolve_file(input: &str, index: &Path) -> Result<Value, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn debian_live_tags_accept_stable_and_run_versions() {
+        let tag = "WSX-Debian-13.8.0-52095557213";
+        let request = Request::parse(tag).unwrap();
+        assert_eq!(request.distribution, "WSX-debian");
+        let version = request.version.as_deref().unwrap();
+        assert_eq!(image_tag(&request.distribution, version), tag);
+        assert_eq!(
+            order_for(&request.distribution, version).unwrap(),
+            [13, 8, 0, 52095557213]
+        );
+        let stable = Request::parse("WSX-Debian-13.8.0").unwrap();
+        assert_eq!(stable.version.as_deref(), Some("13.8.0"));
+        assert!(rolling_image(&stable.distribution, "13.8.0"));
+        assert!(!rolling_image(&request.distribution, version));
+        for invalid in ["13.8", "13.8-1", "13.8.0-r1", "13.8.0-0"] {
+            assert!(Request::parse(&format!("WSX-Debian-{invalid}")).is_err());
+        }
+    }
     #[test]
     fn cachyos_iso_tags_use_the_compact_date_and_run_id() {
         let tag = "WSX-CachyOS-261123-48334642557";
