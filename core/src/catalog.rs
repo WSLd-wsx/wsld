@@ -8,11 +8,12 @@ use std::{
     io::Read,
     path::{Component, Path},
 };
-pub(crate) const DISTROS: [&str; 6] = [
+pub(crate) const DISTROS: [&str; 7] = [
     "WSX-cachyos-plasma",
     "WSX-omarchy",
     "WSX-ubuntu",
     "WSX-debian",
+    "WSX-fedora-workstation",
     "WSX-nixos",
     "WSX-popos",
 ];
@@ -117,6 +118,13 @@ pub(crate) fn order_for(distro: &str, value: &str) -> Result<[u64; 4], String> {
         }
         None => (value, 0),
     };
+    if distro == "WSX-fedora-workstation" {
+        let release = numeric(base)?;
+        if release == 0 || value.contains("-r") {
+            return Err("Expected Fedora Workstation RELEASE[-RUN_ID]".into());
+        }
+        return Ok([release, 0, 0, revision]);
+    }
     let parts: Vec<_> = base.split('.').collect();
     if distro == "WSX-debian" && (parts.len() != 3 || parts[0] == "0" || value.contains("-r")) {
         return Err("Expected Debian MAJOR.MINOR.PATCH[-RUN_ID]".into());
@@ -156,7 +164,7 @@ pub(crate) fn rolling_image(distribution: &str, version: &str) -> bool {
     !version.contains('-')
         && (matches!(
             distribution,
-            "WSX-ubuntu" | "WSX-popos" | "WSX-debian" | "WSX-nixos"
+            "WSX-ubuntu" | "WSX-popos" | "WSX-debian" | "WSX-fedora-workstation" | "WSX-nixos"
         ) || (distribution == "WSX-cachyos-plasma" && cachyos_iso_order(version).is_some()))
 }
 
@@ -164,6 +172,7 @@ pub(crate) fn image_tag(distribution: &str, version: &str) -> String {
     let prefix = match distribution {
         "WSX-cachyos-plasma" if cachyos_iso_order(version).is_some() => CACHYOS_ISO_PREFIX,
         "WSX-nixos" => "WSX-NixOS",
+        "WSX-fedora-workstation" => "WSX-Fedora-Workstation",
         "WSX-debian" => "WSX-Debian",
         "WSX-popos" => "WSX-PopOS",
         "WSX-ubuntu" if !version.contains("-r") => "WSX-Ubuntu",
@@ -270,6 +279,13 @@ pub(crate) fn validate_manifest(m: &Value) -> Result<(), String> {
     {
         return Err("Invalid NixOS GNOME image contract".into());
     }
+    if distro == "WSX-fedora-workstation"
+        && ((v[3] != 0 && revision != v[3])
+            || format != "tar.xz"
+            || m["graphics_stack"] != "fedora-system")
+    {
+        return Err("Invalid Fedora Workstation image contract".into());
+    }
     if distro == "WSX-debian"
         && ((v[3] != 0 && revision != v[3])
             || format != "tar.xz"
@@ -292,7 +308,9 @@ pub(crate) fn validate_manifest(m: &Value) -> Result<(), String> {
         return Err("Invalid commit: build_commit".into());
     }
     let (requires_image_digest, requires_upstream_commit) = match distro {
-        "WSX-ubuntu" | "WSX-debian" | "WSX-popos" | "WSX-nixos" => (true, false),
+        "WSX-ubuntu" | "WSX-debian" | "WSX-fedora-workstation" | "WSX-popos" | "WSX-nixos" => {
+            (true, false)
+        }
         "WSX-cachyos-plasma" if cachyos_iso_order(version).is_some() => (true, false),
         "WSX-omarchy" => (!version.contains("-r"), true),
         _ => (false, true),
@@ -663,6 +681,7 @@ pub fn distributions() -> Value {
         {"id":"WSX-cachyos-plasma","ordering":"snapshot YYYY.M.D[-rREVISION] or ISO YYMMDD[-RUN_ID]","installation":"latest blocked: rolling version policy unresolved"},
         {"id":"WSX-popos","ordering":"Pop!_OS YY.MM[-RUN_ID]","installation":"requires verified public compatibility"},
         {"id":"WSX-nixos","ordering":"NixOS YY.MM[-RUN_ID]","installation":"requires verified public compatibility"},
+        {"id":"WSX-fedora-workstation","ordering":"Fedora Workstation RELEASE[-RUN_ID]","installation":"requires verified public compatibility"},
         {"id":"WSX-debian","ordering":"Debian MAJOR.MINOR.PATCH[-RUN_ID]","installation":"requires verified public compatibility"},
         {"id":"WSX-ubuntu","ordering":"Ubuntu YY.MM[.POINT][-rREVISION|-RUN_ID]","installation":"requires verified public compatibility"}
     ])

@@ -283,6 +283,45 @@ mod tests {
         }
     }
     #[test]
+    fn fedora_workstation_stable_and_prerelease_keep_the_iso_identity() {
+        let mut release = manifest();
+        release.as_object_mut().unwrap().remove("upstream_commit");
+        release["distribution_id"] = "WSX-fedora-workstation".into();
+        release["upstream_release"] = "45".into();
+        release["upstream_image_sha256"] = "b".repeat(64).into();
+        release["archive_format"] = "tar.xz".into();
+        release["graphics_stack"] = "fedora-system".into();
+        release["wsx_revision"] = 52112900618_u64.into();
+        for (version, channel) in [
+            ("45", Channel::Stable),
+            ("45-52112900618", Channel::PreRelease),
+        ] {
+            let tag = format!("WSX-Fedora-Workstation-{version}");
+            assert_eq!(distro_name(&tag, channel).unwrap(), tag);
+            assert_eq!(
+                crate::catalog::rolling_image("WSX-fedora-workstation", version),
+                version == "45"
+            );
+            release["image_version"] = version.into();
+            release["asset_name"] = format!("{tag}-x86_64.rootfs.tar.xz").into();
+            assert!(admit_manifest(&tag, channel, &release).is_ok());
+        }
+        release["wsx_revision"] = 12.into();
+        assert!(crate::catalog::validate_manifest(&release).is_err());
+        assert_eq!(
+            crate::catalog::order_for("WSX-fedora-workstation", "45-123").unwrap(),
+            [45, 0, 0, 123]
+        );
+        release["wsx_revision"] = 52112900618_u64.into();
+        release["graphics_stack"] = "debian-system".into();
+        assert!(crate::catalog::validate_manifest(&release).is_err());
+        for bad in ["0", "045", "45.1", "45-r1", "45-0", "45-01", "45-Beta"] {
+            assert!(
+                crate::catalog::Request::parse(&format!("WSX-Fedora-Workstation-{bad}")).is_err()
+            );
+        }
+    }
+    #[test]
     fn nixos_stable_and_prerelease_keep_the_iso_identity() {
         let mut release = manifest();
         release.as_object_mut().unwrap().remove("upstream_commit");
