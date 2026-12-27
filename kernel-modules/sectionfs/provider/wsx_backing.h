@@ -10,7 +10,8 @@ struct vm_area_struct;
  * or ERR_PTR. Match the live object, session generation and exact range.
  * Retain the binding until the last GEM reference and host UNREF drain. */
 struct wsx_window {
-	bool (*admit)(bool render);
+	void *context;
+	bool (*admit)(void *context, bool render);
 	u64 size, prefix; struct pid *client, *seat, *render_pid;
 	struct file *(*acquire)(const struct wsx_window *, struct drm_gem_object *,
 				u64 offset, u64 length, u64 *file_offset);

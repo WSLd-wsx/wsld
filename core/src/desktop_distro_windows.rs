@@ -115,6 +115,7 @@ pub(super) fn verify_concurrent_peers(
     root: &Path,
     dir: &Path,
     current: &Value,
+    sectionfs: bool,
 ) -> Result<crate::graphics::MachineGraphicsPaths, String> {
     let observed = observe_windows(
         dir,
@@ -151,8 +152,11 @@ pub(super) fn verify_concurrent_peers(
         crate::graphics::verify_native_identity(exe)?;
         let identity =
             crate::graphics::verify_reference(component_dir, "6.18.54.1-microsoft-standard-WSL2")?;
-        if identity["pci_owner_configuration_abi"] != 2 {
-            return Err("Peer Host lacks the multi-owner runtime".into());
+        if !crate::graphics::concurrent_peer(sectionfs, &identity, &profile) {
+            return Err("Peer Host lacks a compatible concurrent desktop contract".into());
+        }
+        if sectionfs && process["vm"] != current["vm"] {
+            return Err("SectionFS peer belongs to another VM".into());
         }
         let path = match identity["rendering_mode"].as_str() {
             Some("zero-copy") | None => crate::graphics::OwnerPathChoice::ZeroCopy,
@@ -204,6 +208,20 @@ pub(super) fn verify_concurrent_peers(
         } else {
             super::protocol_call(name, dir, "capabilities", json!({}))?
         };
+        if sectionfs {
+            crate::guest_protocol::negotiate(&caps, &["sectionfs-multi-session-v1".into()], 0)?;
+            let instance = field(process, "instance")?;
+            let status = super::protocol_call_v2(
+                name,
+                dir,
+                instance,
+                "session.status",
+                json!({"instance":instance}),
+            )?;
+            if status["instance"] != instance || status["state"] != "running" {
+                return Err("SectionFS peer session identity or state changed".into());
+            }
+        }
         crate::guest_protocol::negotiate(
             &caps,
             &[
@@ -905,11 +923,12 @@ pub(crate) fn execute_bound(
             },
         };
         crate::compatibility::verify_runtime(&runtime, &plan)?;
-        if crate::graphics::verify_reference(&runtime, "6.18.54.1-microsoft-standard-WSL2")?
-            ["pci_owner_configuration_abi"]
-            != 2
+        let identity =
+            crate::graphics::verify_reference(&runtime, "6.18.54.1-microsoft-standard-WSL2")?;
+        if identity["pci_owner_configuration_abi"] != 2
+            && !crate::graphics::sectionfs_concurrent(&identity)
         {
-            return Err("Concurrent desktops require PCI Owner configuration ABI 2".into());
+            return Err("Concurrent desktops require PCI Owner configuration ABI 2 or sectionfs-multi-session-v1".into());
         }
     }
     let command = match command {

@@ -49,6 +49,26 @@ static struct file *acquire(const struct wsx_window *w, struct drm_gem_object *o
 	return ERR_PTR(-ESTALE);
 }
 
+/* Queue and backing inodes are exclusive across live and draining sessions.
+ * Serialize publication against attach/detach. Never nest two slot locks. */
+static bool inode_reserved(struct file *file)
+{
+	struct wsx_session *s;
+
+	lockdep_assert_held(&registry);
+	list_for_each_entry(s, &sessions, link) {
+		struct wsx_slot *p;
+
+		if (file_inode(file) == file_inode(s->file))
+			return true;
+		guard(spinlock_irqsave)(&s->lock);
+		for (p = s->slots; p < s->slots + SFS_MAPPING_LIMIT; p++)
+			if (p->backing && file_inode(file) == file_inode(p->backing))
+				return true;
+	}
+	return false;
+}
+
 int wsx_attach(struct virtio_msg_device *d, struct file *file, u64 prefix)
 {
 	struct wsx_session *s;
@@ -64,9 +84,8 @@ int wsx_attach(struct virtio_msg_device *d, struct file *file, u64 prefix)
 	guard(mutex)(&registry);
 	if (d->section || generation == U64_MAX)
 		return -EBUSY;
-	list_for_each_entry(s, &sessions, link)
-		if (file_inode(file) == file_inode(s->file))
-			return -EBUSY;
+	if (inode_reserved(file))
+		return -EBUSY;
 	s = kvzalloc(sizeof(*s), GFP_KERNEL);
 	if (!s)
 		return -ENOMEM;
@@ -253,11 +272,12 @@ int d1_publish(struct virtio_msg_device *d, struct wsx_ticket t, u32 id, struct 
 	    (f->f_mode & (FMODE_READ | FMODE_WRITE)) != (FMODE_READ | FMODE_WRITE))
 		return -EINVAL;
 	size = i_size_read(file_inode(f));
+	guard(mutex)(&registry);
+	if (inode_reserved(f))
+		return -EEXIST;
 	guard(spinlock_irqsave)(&s->lock);
 	if (s->dead || s->epoch != t.epoch || !t.serial)
 		return -ESTALE;
-	for (p=s->slots;p<s->slots+SFS_MAPPING_LIMIT;p++)
-        if (p->backing && file_inode(p->backing)==file_inode(f)) return -EEXIST;
     for (p=s->slots;p<s->slots+SFS_MAPPING_LIMIT;p++) {
 		if (p->obj && p->id==id && p->serial==t.serial &&
 		    !p->backing && (size==p->len || size==p->len+4096) &&

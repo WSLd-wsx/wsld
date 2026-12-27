@@ -443,6 +443,27 @@ pub fn direct_profile(
     )
 }
 
+/// SectionFS has a separate lifetime contract from PCI Owner ABI 2.
+pub fn sectionfs_concurrent(identity: &serde_json::Value) -> bool {
+    identity["sectionfs_session"] == true
+        && identity["sectionfs_multi_session"] == true
+        && identity["rendering_mode"] == "zero-copy"
+}
+
+pub fn concurrent_peer(
+    sectionfs: bool,
+    identity: &serde_json::Value,
+    profile: &serde_json::Value,
+) -> bool {
+    if sectionfs {
+        sectionfs_concurrent(identity)
+            && profile["guest_protocol_major"] == 2
+            && profile["sectionfs"]["concurrency"] == "sectionfs-multi-session-v1"
+    } else {
+        identity["pci_owner_configuration_abi"] == 2 && profile["sectionfs"].is_null()
+    }
+}
+
 /// Verify the exact historical reference bundle; this never admits startup.
 pub fn verify_reference(
     directory: &std::path::Path,
@@ -456,6 +477,7 @@ pub fn verify_reference(
         return Ok(
             serde_json::json!({"reference_files_verified":true,"catalogued_component_identity":true,
             "rendering_mode":identity["mode"],"supplied_kernel_matches_reference":false,
+            "sectionfs_multi_session":has("sectionfs-multi-session-v1"),
             "sectionfs_session":has("sectionfs-v1"),"pci_owner_configuration_abi":if has("sectionfs-v1"){0}else{2},"view_detach_contract":has("view-detach-v1"),"window_close_stop_contract":false,
             "external_lifetime_contract":has("external-lifetime-v1"),"vm_exit_aperture_contract":has("vm-exit-aperture-v1"),
             "native_call_trace_capable":false,"plasma_retirement_contract":has("plasma-retirement-v1"),
@@ -568,6 +590,35 @@ pub fn verify_reference(
 #[cfg(test)]
 mod tests {
     use sha2::{Digest, Sha256};
+
+    #[test]
+    fn concurrent_sectionfs_requires_matching_session_contracts() {
+        use super::concurrent_peer;
+        use serde_json::json;
+        let pci = json!({"pci_owner_configuration_abi":2});
+        let sfs = json!({"sectionfs_session":true, "sectionfs_multi_session":true,
+                         "rendering_mode":"zero-copy", "pci_owner_configuration_abi":0});
+        let profile = json!({"guest_protocol_major":2,
+                             "sectionfs":{"concurrency":"sectionfs-multi-session-v1"}});
+        assert!(concurrent_peer(true, &sfs, &profile));
+        assert!(concurrent_peer(false, &pci, &json!({})));
+        assert!(!concurrent_peer(false, &sfs, &profile));
+        assert!(!concurrent_peer(true, &pci, &profile));
+        assert!(!concurrent_peer(
+            true,
+            &sfs,
+            &json!({"guest_protocol_major":2})
+        ));
+        for key in [
+            "sectionfs_session",
+            "sectionfs_multi_session",
+            "rendering_mode",
+        ] {
+            let mut incomplete = sfs.clone();
+            incomplete.as_object_mut().unwrap().remove(key);
+            assert!(!concurrent_peer(true, &incomplete, &profile));
+        }
+    }
 
     #[test]
     fn owner_path_selection_requires_positive_evidence_and_admission() {

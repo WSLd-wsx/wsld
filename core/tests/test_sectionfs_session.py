@@ -224,3 +224,78 @@ class SectionfsIdentity(unittest.TestCase):
                 (carrier / 'module').symlink_to(bus)
                 with self.assertRaises(RuntimeError):
                     lookup(instance)
+
+
+class ConcurrentSectionFS(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name)
+        self.sys = self.root / 'sys'
+        self.module = self.sys / 'module/wsx_sectionfs'
+        self.params = self.module / 'parameters'
+        self.params.mkdir(parents=True)
+        (self.module / 'initstate').write_text('live')
+        for flag in ('multi_session', 'session_mode'):
+            (self.params / flag).write_text('Y')
+        self.records = self.params / 'sessions'
+        self.a, self.b = uuid.uuid4(), uuid.uuid4()
+        self.records.write_text(f'0 {self.a.hex} active\n1 {self.b.hex} active\n')
+        self.session = monitor.__globals__
+        self.enterContext(patch.dict(self.session, SYS=self.sys))
+        bus = self.sys / 'bus/pci'
+        bus.mkdir(parents=True)
+        for slot, card in [(0, 'card8'), (1, 'card2')]:
+            carrier = self.sys / 'devices' / ('wsx-d1-native.1' if slot else 'wsx-d1-native')
+            domain = f'{0xfff0 + slot:04x}'
+            device = carrier / f'pci{domain}:00/{domain}:00:00.0'
+            device.mkdir(parents=True)
+            (carrier / 'module').symlink_to(self.module)
+            (device / 'subsystem').symlink_to(bus)
+            (device / 'vendor').write_text('0x1af4')
+            (device / 'device').write_text('0x1050')
+            path = self.sys / 'class/drm' / card
+            path.mkdir(parents=True)
+            (path / 'device').symlink_to(device)
+
+    def test_stop_one_preserves_peer_and_slot_reuse_is_instance_bound(self):
+        lookup = self.session['card_for']
+        finish = self.session['finish_session']
+        unload = Mock()
+        self.assertEqual(lookup(self.a), '/dev/dri/card8')
+        self.assertEqual(lookup(self.b), '/dev/dri/card2')
+        with self.assertRaises(RuntimeError):
+            finish(self.a, True, unload)
+        replacement = uuid.uuid4()
+        self.records.write_text(f'0 {replacement.hex} active\n1 {self.b.hex} active\n')
+        finish(self.a, True, unload)
+        unload.assert_not_called()
+        with self.assertRaises(RuntimeError):
+            lookup(self.a)
+        self.assertEqual(lookup(self.b), '/dev/dri/card2')
+        self.assertEqual(lookup(replacement), '/dev/dri/card8')
+
+    def test_ambiguous_or_pending_identities_are_rejected(self):
+        for entry in (f'0 {self.b.hex} active', f'1 {self.a.hex} active',
+                      f'15 {self.b.hex} active', f'1 {self.b.hex} unknown'):
+            self.records.write_text(f'0 {self.a.hex} active\n{entry}\n')
+            with self.subTest(entry=entry), self.assertRaises(RuntimeError):
+                self.session['card_for'](self.a)
+        self.records.write_text(f'0 {self.a.hex} pending\n')
+        with self.assertRaises(RuntimeError):
+            self.session['card_for'](self.a)
+
+    def test_recovery_only_drains_the_disconnected_instance(self):
+        recovery = runpy.run_path(str(Path(__file__).parents[1] / 'guest/sectionfs-unbound.py'))
+        (self.root / 'dev').mkdir()
+        (self.root / 'dev/wsx_d1_drm').touch()
+        self.records.write_text(f'0 {self.a.hex} pending\n1 {self.b.hex} active\n')
+        with patch('fcntl.ioctl') as ioctl, patch('subprocess.run') as unload:
+            with self.assertRaises(recovery['RecoveryPending']):
+                recovery['recover_once'](str(self.b), self.root)
+            ioctl.assert_not_called()
+            ioctl.side_effect = lambda *_: self.records.write_text(f'1 {self.b.hex} active\n')
+            self.assertTrue(recovery['recover_once'](str(self.a), self.root))
+            self.assertEqual(ioctl.call_args.args[1:], (0x40204405, self.a.hex.encode()))
+            unload.assert_not_called()
+        self.assertEqual(self.session['card_for'](self.b), '/dev/dri/card2')

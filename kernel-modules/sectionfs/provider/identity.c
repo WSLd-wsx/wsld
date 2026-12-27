@@ -6,11 +6,9 @@
 #include <linux/virtio_ids.h>
 #include "identity.h"
 
-static struct pci_host_bridge *bridge;
-static struct pci_dev *gpu;
-static DECLARE_COMPLETION(released);
-static bool allocated;
-static struct pci_sysdata sysdata = { .domain = 0xfff0, .node = NUMA_NO_NODE };
+/* A removed bus disappears from pci_find_bus before its last DRM
+ * reference is necessarily gone. Reserve its domain through release. */
+static DECLARE_BITMAP(reserved_slots, WSX_PCI_SLOTS);
 
 #define WSX_GPU_ID (0x1040 + VIRTIO_ID_GPU)
 static const u32 config[PCI_CFG_SPACE_SIZE / 4] = {
@@ -43,35 +41,49 @@ static struct pci_ops ops = { .read = read_config, .write = write_config };
 
 static void bridge_released(struct pci_host_bridge *host)
 {
-	complete_all(&released);
+	struct wsx_identity *id = host->release_data;
+
+	clear_bit(id->sysdata.domain - WSX_PCI_DOMAIN_BASE, reserved_slots);
+	complete_all(&id->released);
 }
 
-struct device *wsx_identity_open(struct device *carrier)
+struct device *wsx_identity_open(struct wsx_identity *id, struct device *carrier,
+				 unsigned int slot)
 {
+	struct pci_host_bridge *bridge;
+	struct pci_dev *gpu;
 	int ret = -EBUSY;
 
+	if (slot >= WSX_PCI_SLOTS)
+		return ERR_PTR(-EINVAL);
 	pci_lock_rescan_remove();
+	if (id->allocated || test_and_set_bit(slot, reserved_slots))
+		goto out;
+	id->sysdata.domain = WSX_PCI_DOMAIN_BASE + slot;
+	id->sysdata.node = NUMA_NO_NODE;
 	for (int bus = 0; bus <= 255; bus++)
-		if (pci_find_bus(sysdata.domain, bus))
-			goto out;
+		if (pci_find_bus(id->sysdata.domain, bus))
+			goto unreserve;
 	bridge = pci_alloc_host_bridge(0);
 	if (!bridge) {
 		ret = -ENOMEM;
-		goto out;
+		goto unreserve;
 	}
-	allocated = true;
-	pci_set_host_bridge_release(bridge, bridge_released, NULL);
+	init_completion(&id->released);
+	id->allocated = true;
+	pci_set_host_bridge_release(bridge, bridge_released, id);
 	bridge->dev.parent = carrier;
-	bridge->sysdata = &sysdata;
+	bridge->sysdata = &id->sysdata;
 	bridge->ops = &ops;
 	bridge->busnr = 0;
 	ret = pci_scan_root_bus_bridge(bridge);
 	if (ret) {
 		pci_free_host_bridge(bridge);
-		bridge = NULL;
 		goto out;
 	}
+	id->bridge = bridge;
 	gpu = pci_get_slot(bridge->bus, 0);
+	id->gpu = gpu;
 	if (!gpu || gpu->vendor != PCI_VENDOR_ID_REDHAT_QUMRANET || gpu->device != WSX_GPU_ID) {
 		ret = -ENODEV;
 		goto out;
@@ -80,26 +92,29 @@ struct device *wsx_identity_open(struct device *carrier)
 	ret = device_set_driver_override(&gpu->dev, "wsx-sectionfs-identity");
 	if (!ret)
 		pci_bus_add_device(gpu);
+	goto out;
+unreserve:
+	clear_bit(slot, reserved_slots);
 out:
 	pci_unlock_rescan_remove();
-	return ret ? ERR_PTR(ret) : &gpu->dev;
+	return ret ? ERR_PTR(ret) : &id->gpu->dev;
 }
 
-void wsx_identity_retire(void)
+void wsx_identity_retire(struct wsx_identity *id)
 {
-	if (!bridge)
+	if (!id->bridge)
 		return;
 	pci_lock_rescan_remove();
-	pci_stop_root_bus(bridge->bus);
-	pci_remove_root_bus(bridge->bus);
-	pci_dev_put(gpu);
-	gpu = NULL;
-	pci_free_host_bridge(bridge);
-	bridge = NULL;
+	pci_stop_root_bus(id->bridge->bus);
+	pci_remove_root_bus(id->bridge->bus);
+	pci_dev_put(id->gpu);
+	id->gpu = NULL;
+	pci_free_host_bridge(id->bridge);
+	id->bridge = NULL;
 	pci_unlock_rescan_remove();
 }
 
-bool wsx_identity_released(void)
+bool wsx_identity_released(struct wsx_identity *id)
 {
-	return !allocated || completion_done(&released);
+	return !id->allocated || completion_done(&id->released);
 }

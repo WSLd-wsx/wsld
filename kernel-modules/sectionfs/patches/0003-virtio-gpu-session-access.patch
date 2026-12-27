@@ -9,8 +9,8 @@
 -        return -EACCES;
 +	if (!vgdev->wsx_window)
 +		return -EACCES;
-+	if (vgdev->wsx_window->admit) {
-+		if (!vgdev->wsx_window->admit(drm_is_render_client(file)))
++	if (smp_load_acquire(&vgdev->wsx_window->admit)) {
++		if (!vgdev->wsx_window->admit(vgdev->wsx_window->context, drm_is_render_client(file)))
 +			return -EACCES;
 +	} else if (task_tgid(current) != READ_ONCE(vgdev->wsx_window->client) &&
 +		   task_tgid(current) != (drm_is_render_client(file) ?

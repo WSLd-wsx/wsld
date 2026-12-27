@@ -1512,6 +1512,7 @@ fn start_with_registration(
         &compatibility,
         multi_owner,
         session_owner,
+        crate::graphics::sectionfs_concurrent(&reference),
         module_manifest_sha256,
         product_root.as_deref(),
     );
@@ -1536,6 +1537,7 @@ fn start_inner(
     compatibility: &Value,
     multi_owner: bool,
     session_owner: bool,
+    multi_session: bool,
     module_manifest_sha256: Option<&str>,
     product_root: Option<&Path>,
 ) -> Result<Value, String> {
@@ -1551,7 +1553,7 @@ fn start_inner(
     };
     let reg = &item.registration;
     let mut inspect_args = vec!["-Registration", reg.as_str()];
-    if multi_owner {
+    if multi_owner || multi_session {
         inspect_args.push("-AllowConcurrent");
     }
     let observed = adapter(dir, "Inspect", &inspect_args).map_err(|error| {
@@ -1720,11 +1722,17 @@ fn start_inner(
             .parent()
             .and_then(Path::parent)
             .ok_or("Invalid desktop state directory")?;
-        let peers =
-            distro::verify_concurrent_peers(root, dir, &json!({"distribution":{"name":reg}}));
-
+        machine_paths = distro::verify_concurrent_peers(
+            root,
+            dir,
+            &json!({"distribution":{"name":reg},"vm":observed["vm"]}),
+            session_owner,
+        )?;
+        if session_owner
+            && machine_paths != crate::graphics::MachineGraphicsPaths::Empty
+            && !multi_session
         {
-            machine_paths = peers?;
+            return Err("SectionFS runtime requires exclusive ownership".into());
         }
         // The acceptance build has already rejected non-check launches. Keep
         // collecting read-only evidence, but report the peer failure and never
@@ -2234,6 +2242,17 @@ fn start_inner(
                     "module_sha256":module_manifest_sha256.ok_or("Missing module pin")?,
                     "opaque":matches!(selected_path, OwnerRenderingPath::StockOpaque(_))
                 });
+                let concurrent = multi_session
+                    && manifest.supports("sectionfs-multi-session-v1")
+                    && guest_caps.iter().any(|c| c == "sectionfs-multi-session-v1")
+                    && preflight["modules"]["sectionfs_multi_session"] == true;
+                if concurrent {
+                    profile["sectionfs"]["concurrency"] = json!("sectionfs-multi-session-v1");
+                } else if machine_paths != crate::graphics::MachineGraphicsPaths::Empty
+                    || preflight["modules"]["loaded"]["wsx_sectionfs"].is_string()
+                {
+                    return Err("Concurrent SectionFS requires matching Host, Guest adapter and kernel modules".into());
+                }
             }
             native_executable = selected_directory.join("wsx-native-host.exe");
             write_new(

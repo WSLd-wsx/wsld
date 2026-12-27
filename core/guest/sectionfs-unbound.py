@@ -38,6 +38,27 @@ class RecoveryPending(RuntimeError):
     pass
 
 
+def shared_state(identity, params):
+    states = {}
+    slots = set()
+    for line in (params / 'sessions').read_text().splitlines():
+        number, name, state = line.split()
+        slot = int(number)
+        if (not 0 <= slot < 15 or slot in slots or name in states or
+                uuid.UUID(name).hex != name or state not in ('active', 'pending')):
+            raise RuntimeError('Invalid SectionFS recovery registry')
+        states[name] = state
+        slots.add(slot)
+    return states.get(identity.hex)
+
+
+def shared_unbound(identity, root, params):
+    return (shared_state(identity, params) is None and
+            not (root / 'run/seatd.sock').exists() and
+            not any((root / 'run/wsx').glob('*.json')) and
+            not (root / 'mnt/wsl' / ('wsx-' + identity.hex)).exists())
+
+
 def recover_once(instance, root):
     identity = uuid.UUID(instance)
     if not identity.int:
@@ -46,18 +67,26 @@ def recover_once(instance, root):
     if not module.exists():
         return unbound(instance, root)
     params = module / 'parameters'
-    if ((params / 'wsx_sectionfs_instance').read_text().strip() != identity.hex or
+    multi = ((params / 'multi_session').is_file() and
+             (params / 'multi_session').read_text().strip() == 'Y')
+    if ((not multi and (params / 'wsx_sectionfs_instance').read_text().strip() != identity.hex) or
             (params / 'session_mode').read_text().strip() != 'Y'):
         return False
+    if multi:
+        state = shared_state(identity, params)
+        if state is None:
+            return shared_unbound(identity, root, params)
+        if state != 'pending':
+            raise RecoveryPending('The SectionFS session is still active')
     # A stopped provider may retain just its root carrier. Only the new
     # driver can prove final parent release under its serialization lock.
     carrier = root / 'sys/devices/wsx-d1-native'
     pending = params / 'parent_pending'
     if ((root / 'run/seatd.sock').exists() or
-            (carrier.exists() and not (pending.is_file() and pending.read_text().strip() == 'Y'
+            (not multi and carrier.exists() and not (pending.is_file() and pending.read_text().strip() == 'Y'
                                        and (carrier / 'module').resolve() == module.resolve())) or
             any((root / 'run/wsx').glob('*.json')) or
-            any((root / 'sys/bus/platform/devices').glob('wsx-virtio-msg.*'))):
+            (not multi and any((root / 'sys/bus/platform/devices').glob('wsx-virtio-msg.*')))):
         raise RecoveryPending('Guest device or session teardown is still in progress')
     # _IOW('D', 5, char[32]). The driver checks this same ID under its lock.
     fd = os.open(root / 'dev/wsx_d1_drm', os.O_RDONLY | os.O_CLOEXEC | os.O_NOFOLLOW)
@@ -72,6 +101,10 @@ def recover_once(instance, root):
             raise
     finally:
         os.close(fd)
+    if multi:
+        if not shared_unbound(identity, root, params):
+            raise RecoveryPending('SectionFS session release is still pending')
+        return True
     if carrier.exists() or carrier.is_symlink():
         raise RecoveryPending('SectionFS carrier release is still pending')
     subprocess.run(['/usr/bin/rmmod', 'wsx_sectionfs'], check=True)

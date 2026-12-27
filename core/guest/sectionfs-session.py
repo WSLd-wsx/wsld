@@ -19,30 +19,60 @@ SYS = Path('/sys')
 RUN = Path('/run/wsx')
 
 
+MULTI = 'sectionfs-multi-session-v1'
+
+
+def registry(params):
+    flag = params / 'multi_session'
+    if not flag.exists() or flag.read_text().strip() == 'N':
+        return None
+    if flag.read_text().strip() != 'Y':
+        raise RuntimeError('Unknown SectionFS module mode')
+    records = {}
+    slots = set()
+    for line in (params / 'sessions').read_text().splitlines():
+        number, name, state = line.split()
+        slot = int(number)
+        identity = uuid.UUID(hex=name)
+        if (not 0 <= slot < 15 or slot in slots or identity in records or
+                not identity.int or identity.hex != name or state not in ('active', 'pending')):
+            raise RuntimeError('Invalid SectionFS session registry')
+        slots.add(slot)
+        records[identity] = (slot, state)
+    return records
+
+
 def controller(instance):
     module = SYS / 'module/wsx_sectionfs'
     params = module / 'parameters'
-    if ((params / 'wsx_sectionfs_instance').read_text().strip() != instance.hex or
-            (params / 'session_mode').read_text().strip() != 'Y' or
+    records = registry(params)
+    if ((params / 'session_mode').read_text().strip() != 'Y' or
             (module / 'initstate').read_text().strip() != 'live'):
         raise RuntimeError('Unexpected SectionFS module session')
-    return module
+    if records is None:
+        if (params / 'wsx_sectionfs_instance').read_text().strip() != instance.hex:
+            raise RuntimeError('Unexpected SectionFS module session')
+        return module, 0, False
+    if instance not in records or records[instance][1] != 'active':
+        raise RuntimeError('Missing active SectionFS session')
+    return module, records[instance][0], True
 
 
 def card_for(instance):
-    module = controller(instance)
+    module, slot, multi = controller(instance)
+    carrier = SYS / 'devices' / ('wsx-d1-native' + (f'.{slot}' if slot else ''))
+    domain = f'{0xfff0 + slot:04x}'
     cards = []
     for card in (SYS / 'class/drm').glob('card[0-9]*'):
         if not card.name[4:].isdigit():
             continue
         device = (card / 'device').resolve(strict=True)
-        carrier = SYS / 'devices/wsx-d1-native'
-        if device == carrier / 'pcifff0:00/fff0:00:00.0':
+        if device == carrier / f'pci{domain}:00/{domain}:00:00.0':
             if ((device / 'subsystem').resolve(strict=True) != SYS / 'bus/pci'
                     or (device / 'vendor').read_text().strip() != '0x1af4'
                     or (device / 'device').read_text().strip() != '0x1050'):
                 continue
-        elif device.parent != carrier or not device.name.startswith('wsx-virtio-msg.'):
+        elif multi or device.parent != carrier or not device.name.startswith('wsx-virtio-msg.'):
             continue
         if (carrier / 'module').resolve(strict=True) == module:
             cards.append('/dev/dri/' + card.name)
@@ -164,6 +194,19 @@ def control_stream(port):
         raise
 
 
+def finish_session(instance, multi, run):
+    """A shared provider remains available for its peers and future launches."""
+    if multi:
+        records = registry(SYS / 'module/wsx_sectionfs/parameters')
+        if records is None or instance in records:
+            raise RuntimeError('SectionFS session release not confirmed')
+    else:
+        controller(instance)
+        run(['/usr/bin/rmmod', 'wsx_sectionfs'])
+        if (SYS / 'module/wsx_sectionfs').exists():
+            raise RuntimeError('SectionFS owner still loaded')
+
+
 def serve(instance, tools, port=None):
     if not instance.int or os.geteuid() or not tools.is_absolute():
         raise ValueError('Invalid Guest session parameters')
@@ -177,6 +220,11 @@ def serve(instance, tools, port=None):
     admission = reuse['check'](ROOT, None, manifest_digest=pin)
     if admission.get('transport') != 'sectionfs-v1':
         raise RuntimeError('Incorrect module transport')
+    multi = profile['sectionfs'].get('concurrency') == MULTI
+    if multi and not admission.get('sectionfs_multi_session'):
+        raise RuntimeError('Missing paired SectionFS multi-session module')
+    if not multi and 'wsx_sectionfs' in admission['loaded']:
+        raise RuntimeError('A legacy session requires exclusive module ownership')
     directory = Path('/mnt/wsl') / ('wsx-' + instance.hex)
     directory.mkdir(mode=0o700)
     try:
@@ -187,17 +235,27 @@ def serve(instance, tools, port=None):
             broker = setup.enter_context(bind_broker(directory, tools))
             for name, file in reuse['SECTIONFS']:
                 if name not in admission['loaded']:
-                    args = ['session_mode=1', 'wsx_sectionfs_instance=' + instance.hex,
-                            'd1_opaque=' + str(int(profile['sectionfs']['opaque']))] if name == 'wsx_sectionfs' else []
+                    args = []
+                    if name == 'wsx_sectionfs':
+                        args = ['session_mode=1', 'multi_session=1'] if multi else [
+                            'session_mode=1', 'wsx_sectionfs_instance=' + instance.hex,
+                            'd1_opaque=' + str(int(profile['sectionfs']['opaque']))]
                     ctl['run'](['/usr/bin/insmod', str(group / file), *args])
             if len(reuse['inspect_loaded'](ROOT, group, reuse['SECTIONFS'])) != 5:
                 raise RuntimeError('Incomplete module activation')
-            controller(instance)
+            if multi:
+                params = SYS / 'module/wsx_sectionfs/parameters'
+                records = registry(params)
+                if records is None or instance in records:
+                    raise RuntimeError('Incompatible or duplicate SectionFS session')
+            else:
+                controller(instance)
             a, b = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
             with a, b:
                 relay = spawn(tools / 'wsx-sectionfs-relay', [instance.hex], [broker, a],
                               stdin=stream, stdout=stream)
-                owner = spawn(tools / 'wsx-sectionfs-owner', ['--session'], [b],
+                args = ['--' + MULTI, instance.hex, str(int(profile['sectionfs']['opaque']))] if multi else ['--session']
+                owner = spawn(tools / 'wsx-sectionfs-owner', args, [b],
                               stdin=subprocess.PIPE, stdout=subprocess.PIPE)
         try:
             if not select.select([owner.stdout], [], [], 45)[0] or owner.stdout.readline() != b'ready\n':
@@ -215,10 +273,7 @@ def serve(instance, tools, port=None):
                     owner.stdin.close()
             if owner.wait(timeout=45) or owner.stdout.read() != b'stopped\n' or relay.wait(timeout=20):
                 raise RuntimeError('Unconfirmed SectionFS drain')
-            controller(instance)
-            ctl['run'](['/usr/bin/rmmod', 'wsx_sectionfs'])
-            if (SYS / 'module/wsx_sectionfs').exists():
-                raise RuntimeError('SectionFS owner still loaded')
+            finish_session(instance, multi, ctl['run'])
     finally:
         for name in ('broker', 'files'):
             (directory / name).unlink(missing_ok=True)

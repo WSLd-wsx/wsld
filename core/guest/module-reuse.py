@@ -1,4 +1,4 @@
-"""Admit and reconfigure only a fully retired, exact-reference Guest Owner.
+"""Verify shared providers and require retirement before replacing an Owner.
 
 Adapted from the prototype's normal rmmod/insmod restart contract. Never force
 unload, replace a bound owner, or infer GPU drain.
@@ -139,8 +139,20 @@ def retire_idle_sectionfs(conflict, previous=None):
     order = [name for name, _ in reversed(SECTIONFS[:-1])]
     modules = SYS / 'module'
 
+    provider = modules / 'wsx_sectionfs'
+    if provider.exists():
+        if provider.is_symlink() or not (provider / 'parameters/multi_session').is_file():
+            raise RuntimeError('Unexpected SectionFS provider')
+        order.insert(0, 'wsx_sectionfs')
+
     def check_idle(remaining):
-        for name in ('wsx_sectionfs', 'wsx_virtio_msg_pci', 'virtio_msg_vsock'):
+        if 'wsx_sectionfs' in remaining:
+            if ((provider / 'parameters/multi_session').read_text().strip() != 'Y'
+                    or (provider / 'parameters/sessions').read_text().strip()):
+                raise RuntimeError('SectionFS sessions are still present')
+        elif provider.exists():
+            raise RuntimeError('SectionFS provider reappeared')
+        for name in ('wsx_virtio_msg_pci', 'virtio_msg_vsock'):
             if (modules / name).exists():
                 raise RuntimeError('Transport still loaded: ' + name)
         if (RUN / 'seatd.sock').exists():
@@ -158,7 +170,9 @@ def retire_idle_sectionfs(conflict, previous=None):
                 if path.exists():
                     raise RuntimeError('Module reappeared: ' + name)
                 continue
-            expected = {gpu} if gpu in remaining and name != gpu else set()
+            expected = {gpu} if gpu in remaining and name not in (gpu, 'wsx_sectionfs') else set()
+            if name == 'virtio_msg' and 'wsx_sectionfs' in remaining:
+                expected.add('wsx_sectionfs')
             if ((path / 'initstate').read_text().strip() != 'live'
                     or (path / 'taint').read_text().strip() != 'O'
                     or {p.name for p in (path / 'holders').iterdir()} != expected
@@ -252,12 +266,18 @@ def check(root, previous, module_directory=None, manifest_digest=None):
             if any((SYS / 'module' / name).exists() for name, _ in MODULES[4:]):
                 raise RuntimeError('A different Guest transport is loaded')
             loaded = inspect_loaded(root, module_directory, SECTIONFS)
+            marker = b'wsx_sectionfs_multi=sectionfs-multi-session-v1\0'
+            multi = marker in (module_directory / 'wsx_sectionfs.ko').read_bytes()
             if 'wsx_sectionfs' in loaded:
-                raise RuntimeError('SectionFS device already owned or pending recovery')
+                params = SYS / 'module/wsx_sectionfs/parameters'
+                if (not multi or len(loaded) != len(SECTIONFS)
+                        or (params / 'multi_session').read_text().strip() != 'Y'
+                        or (params / 'session_mode').read_text().strip() != 'Y'):
+                    raise RuntimeError('SectionFS device already owned or pending recovery')
             if list((RUN / 'wsx').glob('*.json')):
                 retired_owner(previous, allow_peers=True)
             return dict(loaded=loaded, reload_required=False, multi_owner=False,
-                        transport='sectionfs-v1', descriptor_archive_required=False)
+                        transport='sectionfs-v1', sectionfs_multi_session=multi, descriptor_archive_required=False)
         if group['owner_configuration_abi'] != 2:
             raise RuntimeError('Unsupported module group Owner ABI')
     loaded = inspect_loaded(root, module_directory)
@@ -350,7 +370,8 @@ def recycle(root, previous, allow_reload, manifest_digest=None):
         if (SYS / 'module/wsx_virtio_msg_pci').exists():
             raise RuntimeError('Retired Owner module still exists after normal removal')
     if previous:
-        instance, descriptor = retired_owner(previous, allow_peers=before.get('multi_owner', False))
+        instance, descriptor = retired_owner(previous, allow_peers=(before.get('multi_owner', False) or
+                                                                     before.get('sectionfs_multi_session', False)))
         if descriptor.exists():
             archive = Path('/var/lib/wsx/core-retired')
             archive.mkdir(mode=0o700, exist_ok=True)

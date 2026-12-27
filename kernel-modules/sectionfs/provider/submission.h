@@ -11,20 +11,22 @@ struct submission {
     u16 head;
     struct submission *next_ready;
 };
-static struct submission submitted[SFS_CTRL_DESCRIPTORS]; /* matches VIRTIO_MSG_GET_VQUEUE */
-static struct submission *inflight[SFS_DEPTH];
-static struct submission *held;
+struct submit_state {
+    struct submission submitted[SFS_CTRL_DESCRIPTORS]; /* matches VIRTIO_MSG_GET_VQUEUE */
+    struct submission *inflight[SFS_DEPTH];
+    struct submission *held;
+};
 
-static unsigned free_slot(unsigned size)
+static unsigned free_slot(struct submit_state *state, unsigned size)
 {
     // Slot zero alone has a large payload area. Prefer ordinary slots
     // for small work, without reserving idle capacity under pressure.
-    if (size>4096) return inflight[0] ? SFS_DEPTH : 0;
+    if (size>4096) return state->inflight[0] ? SFS_DEPTH : 0;
     if (READ_ONCE(short_window) && size<=SFS_SHORT_REQUEST) {
-        for (unsigned i=SFS_FULL_DEPTH;i<SFS_DEPTH;i++) if (!inflight[i]) return i;
+        for (unsigned i=SFS_FULL_DEPTH;i<SFS_DEPTH;i++) if (!state->inflight[i]) return i;
     }
-    for (unsigned i=1;i<SFS_FULL_DEPTH;i++) if (!inflight[i]) return i;
-    return inflight[0] ? SFS_DEPTH : 0;
+    for (unsigned i=1;i<SFS_FULL_DEPTH;i++) if (!state->inflight[i]) return i;
+    return state->inflight[0] ? SFS_DEPTH : 0;
 }
 
 static bool same_timeline(const struct submission *a,const struct submission *b)
@@ -42,15 +44,15 @@ static bool same_timeline(const struct submission *a,const struct submission *b)
  * preceding descriptor on the same timeline has its own verified reply.
  * The list uses the pinned descriptors themselves and is bounded by the
  * guest ring size. No ring walk is needed for an in-order completion. */
-static struct submission *release_prefix(struct submission *s)
+static struct submission *release_prefix(struct submit_state *state, struct submission *s)
 {
-    struct submission **link=&held, **tail=&s->next_ready;
+    struct submission **link=&state->held, **tail=&s->next_ready;
     u64 stop=0;
 
     s->next_ready=NULL;
     if (!(le32_to_cpu(s->request.flags)&VIRTIO_GPU_FLAG_FENCE)) return s;
     for (unsigned i=0;i<SFS_DEPTH;i++) {
-        struct submission *other=inflight[i];
+        struct submission *other=state->inflight[i];
         if (!other || !same_timeline(other,s)) continue;
         if (other->serial<s->serial) {
             while (*link && (*link)->serial<s->serial) link=&(*link)->next_ready;

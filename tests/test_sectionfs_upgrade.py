@@ -109,3 +109,32 @@ class UpgradeTests(unittest.TestCase):
         with self.assertRaises(subprocess.CalledProcessError):
             self.retire(busy)
         self.assertEqual(self.calls, ['virtio_gpu'])
+
+    def test_shared_provider_blocks_upgrade_until_last_session_exits(self):
+        provider = self.modules / 'wsx_sectionfs'
+        for directory in ('holders', 'notes', 'parameters'):
+            (provider / directory).mkdir(parents=True)
+        (provider / 'notes/.note.gnu.build-id').write_bytes(bytes(16) + b'old')
+        (provider / 'initstate').write_text('live')
+        (provider / 'taint').write_text('O')
+        (provider / 'refcnt').write_text('0')
+        (provider / 'parameters/multi_session').write_text('Y')
+        sessions = provider / 'parameters/sessions'
+        holder = self.modules / 'virtio_msg/holders/wsx_sectionfs'
+        holder.touch()
+        (self.modules / 'virtio_msg/refcnt').write_text('2')
+        self.order.insert(0, 'wsx_sectionfs')
+        for state in ('active', 'pending'):
+            sessions.write_text('1 ' + 'a' * 32 + ' ' + state)
+            with self.assertRaises(RuntimeError):
+                self.retire()
+            self.assertEqual(self.calls, [])
+        sessions.write_text('')
+
+        def remove(args, **kwargs):
+            self.remove(args, **kwargs)
+            if args[1] == 'wsx_sectionfs':
+                holder.unlink()
+                (self.modules / 'virtio_msg/refcnt').write_text('1')
+        self.retire(remove)
+        self.assertEqual(self.calls, self.order)

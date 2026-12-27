@@ -299,6 +299,7 @@ pub(crate) fn verify(
             "view-detach-v1",
             "vm-exit-aperture-v1",
             "sectionfs-v1",
+            "sectionfs-multi-session-v1",
             "external-lifetime-v1",
             "guest-protocol-v1",
             "plasma-retirement-v1",
@@ -314,6 +315,13 @@ pub(crate) fn verify(
         {
             return Err("Unsupported or duplicated Native capability".into());
         }
+    }
+    if native.contains("sectionfs-multi-session-v1")
+        && (!sectionfs
+            || !native.contains("guest-bootstrap-v2")
+            || !native.contains("session-profile-cwd-v1"))
+    {
+        return Err("Invalid SectionFS multi-session contract".into());
     }
     for capability in [
         "view-detach-v1",
