@@ -245,14 +245,13 @@ class BrowserInteropTests(unittest.TestCase):
                     self.assertEqual(env, base)
                     self.assertIn('--enable-features=ForceEnableWebGpuInterop', flags)
 
-    def test_plasma_chromium_159_uses_zink_without_changing_other_sessions(self):
+    def test_native_browsers_select_by_session_capabilities(self):
         with TemporaryDirectory() as directory:
             root = Path(directory)
             browser = root / 'chromium'
             browser.touch()
-            profile = root / 'profile.json'
-            profile.write_text('{"implementation":"plasma","graphics_stack":"arch-system"}')
             base = {'VK_DRIVER_FILES': str(INTEROP.SYSTEM_VENUS_ICD), 'GALLIUM_DRIVER': 'zink',
+                    'MESA_LOADER_DRIVER_OVERRIDE': 'zink',
                     'XDG_CONFIG_HOME': directory}
             instance = '12345678-1234-1234-1234-123456789abc'
             (root / 'instance').write_text(instance)
@@ -260,7 +259,6 @@ class BrowserInteropTests(unittest.TestCase):
             layer.mkdir()
             with (patch.object(INTEROP, '__file__', str(root / 'launch.py')),
                   patch.object(INTEROP, 'SESSION_ROOT', root),
-                  patch.object(INTEROP, 'GUEST_PROFILE', profile),
                   patch.object(INTEROP, 'active_wayland_session', return_value=True),
                   patch.object(INTEROP.subprocess, 'run',
                                return_value=CompletedProcess([], 0, 'Chromium 159.0')) as version):
@@ -274,7 +272,8 @@ class BrowserInteropTests(unittest.TestCase):
                 (layer / 'browser.so').touch()
                 (layer / 'browser.json').touch()
                 _, flags, env = launch(args=['--enable-features=Existing'])
-                self.assertEqual(flags, ['--enable-features=Existing,Vulkan,VulkanFromANGLE,DefaultANGLEVulkan'])
+                self.assertEqual(flags, ['--enable-features=Existing,Vulkan,VulkanFromANGLE,DefaultANGLEVulkan',
+                                         '--ozone-platform=wayland'])
                 self.assertEqual(env['VK_ADD_LAYER_PATH'], str(layer))
                 self.assertEqual(env['VK_INSTANCE_LAYERS'], 'VK_LAYER_WSX_browser')
                 self.assertNotIn('VK_INSTANCE_LAYERS', base)
@@ -284,11 +283,64 @@ class BrowserInteropTests(unittest.TestCase):
                 self.assertIsNone(launch(args=['--use-webgpu-adapter=vulkan']))
                 self.assertNotIn('--force-webgpu-compat', launch(args=['--use-angle=gl'])[1])
                 self.assertNotIn('--force-webgpu-compat', launch(dict(base, VK_DRIVER_FILES='/custom'))[1])
-                profile.write_text('{"implementation":"hyprland","graphics_stack":"arch-system"}')
-                self.assertNotIn('VK_INSTANCE_LAYERS', launch()[2])
-                profile.write_text('{"implementation":"plasma","graphics_stack":"arch-system"}')
-                version.return_value = CompletedProcess([], 0, 'Chromium 160.0')
-                self.assertNotIn('VK_INSTANCE_LAYERS', launch()[2])
+                self.assertIn('VK_INSTANCE_LAYERS', launch()[2])
+                for kind, product in [('chrome', 'Google Chrome'), ('chromium', 'Chromium')]:
+                    for major in (158, 159, 160):
+                        version.return_value = CompletedProcess([], 0, f'{product} {major}.0')
+                        for driver in ('virtio_icd.json', 'virtio_icd.x86_64.json'):
+                            env = dict(base, VK_DRIVER_FILES=str(INTEROP.SYSTEM_VENUS_ICD.with_name(driver)))
+                            _, flags, result = INTEROP.adapted_launch(kind, browser, env)
+                            self.assertEqual('VK_INSTANCE_LAYERS' in result, major == 159)
+                            self.assertEqual('--force-webgpu-compat' in flags, major > 159)
+
+    def test_stock_chrome_prewarm_keeps_user_flags_and_uses_paired_vulkan(self):
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            instance = '12345678-1234-1234-1234-123456789abc'
+            (root / 'instance').write_text(instance)
+            layer = root / f'wsx-browser-{instance}'
+            layer.mkdir()
+            (layer / 'browser.json').touch()
+            (layer / 'browser.so').touch()
+            browser = root / 'google-chrome-stable'
+            browser.write_text('exec /opt/google/chrome/google-chrome $CHROME_USER_FLAGS "$@"')
+            (root / 'chrome-flags.conf').write_text(
+                '--enable-features=Existing,ForceEnableWebGpuInterop\n--password-store=gnome-libsecret\n')
+            env = {'VK_DRIVER_FILES': str(INTEROP.SYSTEM_VENUS_ICD), 'XDG_CONFIG_HOME': directory}
+            with (patch.object(INTEROP, '__file__', str(root / 'launch.py')),
+                  patch.object(INTEROP, 'CHROME_WRAPPER', browser),
+                  patch.object(INTEROP, 'SESSION_ROOT', root),
+                  patch.object(INTEROP, 'active_wayland_session', return_value=True),
+                  patch.object(INTEROP, 'browser_major', return_value=159)):
+                _, flags, result = INTEROP.adapted_launch(
+                    'chrome', browser, env, ['--no-startup-window', '--keep-alive-for-test'])
+                self.assertIn('--password-store=gnome-libsecret', flags)
+                self.assertIn('--enable-features=Existing,Vulkan,VulkanFromANGLE,DefaultANGLEVulkan', flags)
+                self.assertNotIn('--force-webgpu-compat', flags)
+                self.assertEqual(result['VK_ADD_LAYER_PATH'], str(layer))
+                self.assertEqual(result['VK_INSTANCE_LAYERS'], 'VK_LAYER_WSX_browser')
+
+    def test_browser_compat_respects_overrides(self):
+        base = {'VK_DRIVER_FILES': str(INTEROP.SYSTEM_VENUS_ICD)}
+        for override in ({'GALLIUM_DRIVER': 'llvmpipe'}, {'VK_ICD_FILENAMES': '/custom'},
+                         {'LIBGL_ALWAYS_SOFTWARE': '1'}, {'VK_LAYER_PATH': '/user'}):
+            self.assertFalse(INTEROP.session_chromium_compat(159, {**base, **override}, []))
+        for flag in ('--headless', '--disable-webgpu', '--use-vulkan=native', '--enable-features=Vulkan'):
+            self.assertFalse(INTEROP.session_chromium_compat(159, base, [flag]))
+
+    def test_remove_only_managed_compatibility_flags(self):
+        with TemporaryDirectory() as directory:
+            home = Path(directory)
+            flags = home / '.config/chromium-flags.conf'
+            flags.parent.mkdir()
+            custom = '--use-webgpu-adapter=vulkan\n--proxy-server=127.0.0.1:10808\n'
+            flags.write_text('\n'.join(INTEROP.MANAGED_ZINK) + '\n' + custom)
+            INTEROP.retire_compat_flags(home)
+            INTEROP.retire_compat_flags(home)
+            self.assertEqual(flags.read_text(), custom)
+            flags.write_text('\n'.join(INTEROP.ZINK_FLAGS))
+            INTEROP.retire_compat_flags(home)
+            self.assertEqual(flags.read_text(), '\n'.join(INTEROP.ZINK_FLAGS))
 
     def test_omarchy_chrome_entry_and_actions_use_one_executable(self):
         with TemporaryDirectory() as directory:
@@ -305,32 +357,44 @@ class BrowserInteropTests(unittest.TestCase):
                                         f'{shim} --desktop /usr/bin/google-chrome-stable',
                                         f'{shim} --desktop /usr/bin/google-chrome-stable --incognito'])
 
-    def test_stock_omarchy_chrome_keeps_native_entry_and_gpu_defaults(self):
+    def test_omarchy_prewarm_uses_same_policy_as_menu(self):
         with TemporaryDirectory() as directory:
-            root = Path(directory)
-            home = root / 'home'
-            entry = home / '.local/share/applications/google-chrome.desktop'
-            entry.parent.mkdir(parents=True)
-            entry.write_text('[Desktop Entry]\nX-WSX-Browser-Interop=true\n')
-            stock = root / 'google-chrome.desktop'
-            wrapper = root / 'google-chrome-stable'
-            wrapper.write_text('# Reads chrome-flags.conf\n')
-            stock.write_text(f'[Desktop Entry]\nExec={wrapper} %U\n')
-            flags = home / '.config/chrome-flags.conf'
-            flags.parent.mkdir()
-            flags.write_text('--enable-features=Existing\n--proxy-server=127.0.0.1:10808\n')
-            with patch.object(INTEROP, 'OMARCHY_BROWSER', wrapper), \
-                 patch.object(INTEROP, 'OMARCHY_CHROME_ENTRY', stock), \
-                 patch.object(INTEROP, 'OMARCHY_CHROME_WRAPPER', wrapper), \
-                 patch.object(INTEROP.subprocess, 'run'):
-                INTEROP.configure_stock_omarchy_chrome(home)
-                self.assertEqual(entry.resolve(), stock)
-                self.assertIn('--enable-features=Existing,ForceEnableWebGpuInterop\n', flags.read_text())
-                self.assertIn('--proxy-server=127.0.0.1:10808\n', flags.read_text())
-                settings = home / '.config/environment.d/95-wsx-venus.conf'
-                self.assertFalse(settings.exists())
-                prewarm = home / '.config/systemd/user/omarchy-browser-prewarm.service.d/95-wsx-venus.conf'
-                self.assertFalse(prewarm.exists())
+            home = Path(directory)
+            apps = home / '.local/share/applications'
+            apps.mkdir(parents=True)
+            script = home / 'launch.py'
+            script.write_bytes(SCRIPT.read_bytes())
+            unit = home / INTEROP.PREWARM_OVERRIDE
+            with (patch.object(INTEROP, '__file__', str(script)),
+                  patch.object(INTEROP, 'OMARCHY_BROWSER', script),
+                  patch.object(INTEROP, 'OMARCHY_PREWARM', script),
+                  patch.object(INTEROP, 'run_user_systemctl'),
+                  patch.object(INTEROP.os, 'geteuid', return_value=1000),
+                  patch.object(INTEROP.os, 'execv') as fallback,
+                  patch.object(INTEROP, 'launch_desktop') as launch,
+                  patch.object(Path, 'home', return_value=home),
+                  patch.object(INTEROP.subprocess, 'run') as default):
+                for ident, (kind, browser) in INTEROP.OMARCHY_NATIVE.items():
+                    source = home / ident
+                    source.write_text(f'[Desktop Entry]\nExec={browser} %U\n')
+                    with patch.object(INTEROP, 'system_desktop_entries', return_value=[(ident, source)]):
+                        INTEROP.refresh_browser_entries(script, home)
+                    self.assertIn('--prewarm', unit.read_text())
+                    self.assertIn(f'wsx-omarchy-{kind} --desktop', (apps / ident).read_text())
+                    default.return_value = CompletedProcess([], 0, ident)
+                    INTEROP.prewarm()
+                    launch.assert_called_once_with([browser, '--no-startup-window', '--keep-alive-for-test'])
+                    launch.reset_mock()
+                    fallback.assert_not_called()
+                    (apps / ident).write_text('[Desktop Entry]\nExec=custom\n')
+                    INTEROP.prewarm()
+                    fallback.assert_called_once()
+                    fallback.reset_mock()
+                INTEROP.configure_prewarm(home, None)
+                self.assertFalse(unit.exists())
+                unit.write_text('custom')
+                INTEROP.configure_prewarm(home, script)
+                self.assertEqual(unit.read_text(), 'custom')
 
     def test_migrate_only_managed_omarchy_driver(self):
         with TemporaryDirectory() as directory:

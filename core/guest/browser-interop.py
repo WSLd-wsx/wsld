@@ -25,10 +25,16 @@ SEEDED_FIREFOX = Path('/usr/lib/wsx/launch-seeded-firefox')
 SNAP_STORE = Path('/snap/snap-store/current')
 OMARCHY_BROWSER = Path('/usr/bin/omarchy-cmd-default-browser')
 OMARCHY_CHROME_LAUNCHER = 'wsx-omarchy-chrome'
-OMARCHY_CHROME_ENTRY = Path('/usr/share/applications/google-chrome.desktop')
-OMARCHY_CHROME_WRAPPER = Path('/usr/bin/google-chrome-stable')
+OMARCHY_PREWARM = Path('/usr/bin/omarchy-launch-browser-prewarm')
+OMARCHY_NATIVE = {
+    'google-chrome.desktop': ('chrome', '/usr/bin/google-chrome-stable'),
+    'chromium.desktop': ('chromium', '/usr/bin/chromium'),
+}
+PREWARM_OVERRIDE = '.config/systemd/user/omarchy-browser-prewarm.service.d/96-wsx-browser.conf'
 FEATURE = 'ForceEnableWebGpuInterop'
 CHROMIUM_INTEROP_MAJOR = 158
+ZINK_FLAGS = ('--use-webgpu-adapter=opengles', '--force-webgpu-compat')
+MANAGED_ZINK = ['# WSX WebGPU compatibility', *ZINK_FLAGS]
 VENUS_INTEROP = {
     'WSX_VENUS_OPAQUE_SEMAPHORE': '1',
     'WSX_VENUS_PROBE_OPTIMAL_OPAQUE_IMAGE': '1',
@@ -345,46 +351,60 @@ def retire_omarchy_overrides(home):
                     run_user_systemctl(home, ['unset-environment', 'VK_DRIVER_FILES'])
 
 
-def configure_stock_omarchy_chrome(home):
-    if not OMARCHY_BROWSER.is_file() or not OMARCHY_CHROME_ENTRY.is_file():
+def without_managed_zink(rows):
+    for index, row in enumerate(rows):
+        if row == MANAGED_ZINK[0] and rows[index:index + len(MANAGED_ZINK)] == MANAGED_ZINK:
+            return rows[:index] + rows[index + len(MANAGED_ZINK):]
+    return rows.copy()
+
+
+def configure_prewarm(home, script):
+    # Omarchy only prewarms known native executables. Route our own entries
+    # through the same per-process policy as menu launches and hotkeys.
+    path = home / PREWARM_OVERRIDE
+    if path.is_symlink() or (path.exists() and not path.read_text().startswith(UNIT_MARKER)):
         return
-    entry = home / '.local/share/applications' / OMARCHY_CHROME_ENTRY.name
-    flags = home / '.config/chrome-flags.conf'
-    if (flags.is_symlink()
-            or entry.is_symlink() and entry.resolve() != OMARCHY_CHROME_ENTRY
-            or not entry.is_symlink() and entry.exists() and MARKER not in entry.read_text().splitlines()):
+    if script is None:
+        if path.exists():
+            path.unlink()
+            run_user_systemctl(home, ['daemon-reload'])
         return
-    stock = configparser.ConfigParser(interpolation=None, strict=False)
-    stock.read(OMARCHY_CHROME_ENTRY)
-    command = desktop_exec(stock.get('Desktop Entry', 'Exec', fallback=''))
-    if (not OMARCHY_CHROME_WRAPPER.is_file()
-            or b'chrome-flags.conf' not in OMARCHY_CHROME_WRAPPER.read_bytes()
-            or not command or command[1][0] != str(OMARCHY_CHROME_WRAPPER)):
+    if not OMARCHY_PREWARM.is_file():
         return
-    rows = flags.read_text().splitlines() if flags.exists() else []
-    arguments = ' '.join(row for row in rows if not row.startswith('#')).split()
-    chromium_flags = browser_options(arguments)
-    if (not chromium_flags
-            or any(flag.split('=', 1)[0] in ('--use-webgpu-adapter', '--force-webgpu-compat')
-                   for flag in arguments)
-            or any(flag.startswith('--ozone-platform=') and flag != '--ozone-platform=wayland'
-                   for flag in arguments)):
-        return
-    feature_rows = [index for index, row in enumerate(rows) if row.startswith('--enable-features=')]
-    if feature_rows:
-        rows[feature_rows[-1]] = chromium_flags[-1]
-    else:
-        rows.append(chromium_flags[-1])
-    if not any(flag.startswith('--ozone-platform=') for flag in arguments):
-        rows.append('--ozone-platform=wayland')
-    flags.parent.mkdir(parents=True, exist_ok=True)
-    replace(flags, ('\n'.join(rows) + '\n').encode())
-    if not entry.is_symlink():
-        # The symlink always resolves to the package's current desktop entry.
-        pending = entry.with_name('.wsx-stock-google-chrome.desktop')
-        if not pending.exists() and not pending.is_symlink():
-            pending.symlink_to(OMARCHY_CHROME_ENTRY)
-            pending.replace(entry)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    data = (UNIT_MARKER + '[Service]\nExecStart=\n'
+            + f'ExecStart=/usr/bin/python3 -I {script} --prewarm\n').encode()
+    if not path.exists() or path.read_bytes() != data:
+        replace(path, data)
+        run_user_systemctl(home, ['daemon-reload'])
+
+
+def prewarm():
+    if os.geteuid() == 0:
+        raise ValueError('The browser must run as the desktop user')
+    default = subprocess.run([OMARCHY_BROWSER], capture_output=True, text=True, timeout=5)
+    ident = default.stdout.strip()
+    if default.returncode == 0 and ident in OMARCHY_NATIVE:
+        kind, browser = OMARCHY_NATIVE[ident]
+        entry = Path.home() / '.local/share/applications' / ident
+        shim = Path(__file__).resolve().parent / f'wsx-omarchy-{kind}'
+        if entry.is_file() and not entry.is_symlink():
+            lines = entry.read_text().splitlines()
+            if MARKER in lines and any(line.startswith(f'Exec={shim} --desktop {browser} ')
+                                       for line in lines):
+                launch_desktop([browser, '--no-startup-window', '--keep-alive-for-test'])
+                return
+    os.execv(OMARCHY_PREWARM, [str(OMARCHY_PREWARM)])
+
+
+def retire_compat_flags(home):
+    for kind in ('chrome', 'chromium'):
+        flags = home / '.config' / f'{kind}-flags.conf'
+        if not flags.is_symlink() and flags.is_file():
+            original = flags.read_text().splitlines()
+            rows = without_managed_zink(original)
+            if rows != original:
+                replace(flags, ('\n'.join(rows) + '\n').encode())
 
 
 def stage(uid, instance, paired):
@@ -403,6 +423,7 @@ def stage(uid, instance, paired):
     os.setgid(account.pw_gid)
     os.setuid(account.pw_uid)
     home = Path(account.pw_dir)
+    os.environ['HOME'] = str(home)
     data = home / '.local/share'
     apps = data / 'applications'
     apps.mkdir(parents=True, exist_ok=True)
@@ -413,7 +434,9 @@ def stage(uid, instance, paired):
         retire_omarchy_overrides(home)
     except (OSError, ValueError, subprocess.SubprocessError) as error:
         print(f'Cannot retire legacy browser settings: {error}', file=sys.stderr)
+    retire_compat_flags(home)
     if not paired:
+        configure_prewarm(home, None)
         return 'desktop-entries-only'
     configure_firefox(home)
     runtime = data / 'wsx/browser-interop'
@@ -424,10 +447,6 @@ def stage(uid, instance, paired):
     script = version / 'launch.py'
     replace(script, launcher_source)
     replace(version / 'instance', instance.encode())
-    try:
-        configure_stock_omarchy_chrome(home)
-    except (OSError, ValueError, subprocess.SubprocessError) as error:
-        print(f'Cannot configure stock Omarchy Chrome: {error}', file=sys.stderr)
     refresh_browser_entries(script, home)
     watch_browser_entries(script, home)
     return 'ready'
@@ -440,21 +459,25 @@ def refresh_browser_entries(script, home):
     # The Desktop Entry Exec grammar does not use shell quoting.
     quoted = str(script).replace('\\', '\\\\').replace('"', '\\"').replace('`', '\\`').replace('$', '\\$').replace('%', '%%')
     launcher = f'/usr/bin/python3 -I "{quoted}"'
-    chrome_launcher = launcher
-    if OMARCHY_BROWSER.is_file():
-        # Omarchy invokes only the first token for its hotkey and Web Apps.
-        shim = script.parent / OMARCHY_CHROME_LAUNCHER
-        if re.fullmatch(r'/[a-zA-Z0-9_./-]+', str(shim)):
+    shims = {}
+    if OMARCHY_BROWSER.is_file() and re.fullmatch(r'/[a-zA-Z0-9_./-]+', str(script)):
+        # Omarchy invokes only the first token for hotkeys and Web Apps.
+        for kind, _ in OMARCHY_NATIVE.values():
+            shim = script.parent / f'wsx-omarchy-{kind}'
             if not shim.is_file():
                 replace(shim, launcher_bytes(script.read_bytes(), executable=True), 0o700)
-            chrome_launcher = str(shim)
+            shims[kind] = str(shim)
+        configure_prewarm(home, script)
     for ident, source in system_desktop_entries():
         if ident in snap_ids or source.parent == SNAP_APPS:
             continue
         try:
             destination = apps / ident
-            override_entry(source, destination,
-                           lambda kind: chrome_launcher if kind == 'chrome' else launcher)
+            # Migrate the previous link to the package's original desktop file.
+            if (shims and ident in OMARCHY_NATIVE and destination.is_symlink()
+                    and destination.resolve() == source and source.parent == Path('/usr/share/applications')):
+                destination.unlink()
+            override_entry(source, destination, lambda kind: shims.get(kind, launcher))
         except (OSError, UnicodeError):
             continue
 
@@ -562,31 +585,36 @@ def active_wayland_session(directory):
                  or gnome_owns_instance(pinned_instance)))
 
 
-def plasma_chromium_compat(env, explicit):
-    # Only use the paired mailbox layer for stock Venus and the tested
-    # Chromium backend. Respect explicit driver, feature and layer choices.
+def browser_major(browser):
+    proc = subprocess.run([browser, '--version'], capture_output=True, text=True, timeout=5)
+    match = re.match(r'(?:Google Chrome|Chromium) (\d+)\.\d+', proc.stdout.strip())
+    return int(match[1]) if match and proc.returncode == 0 else 0
+
+
+def chromium_compat(major, driver, explicit):
+    drivers = (str(SYSTEM_VENUS_ICD), str(SYSTEM_VENUS_ICD.with_name('virtio_icd.x86_64.json')),
+               '/usr/lib/wsx/runtime/venus/virtio_icd.json')
+    if major < 159 or driver not in drivers:
+        return False
+    return not any(flag.split('=', 1)[0] in (
+        '--disable-gpu', '--disable-webgpu', '--use-angle', '--use-gl', '--use-vulkan',
+        '--disable-vulkan', '--disable-vulkan-surface', '--headless',
+        '--use-webgpu-adapter', '--force-webgpu-compat',
+    ) or (flag.startswith(('--disable-features=', '--enable-features=')) and any(
+        re.split('[<:]', f)[0] in ('Vulkan', 'DefaultANGLEVulkan', 'VulkanFromANGLE', 'WebGPUService')
+        for f in flag.partition('=')[2].split(','))) for flag in explicit)
+
+
+def session_chromium_compat(major, env, explicit):
+    # Respect explicit driver, feature and layer choices across desktops.
     if any(env.get(key) for key in ('VK_INSTANCE_LAYERS', 'VK_LAYER_PATH', 'VK_ADD_LAYER_PATH',
                                     'VK_LOADER_LAYERS_DISABLE', 'VK_LOADER_LAYERS_ENABLE')):
         return False
-    for flag in explicit:
-        if flag.startswith('--disable-features=') and any(
-                re.split('[<:]', f)[0] in ('Vulkan', 'DefaultANGLEVulkan', 'VulkanFromANGLE', 'WebGPUService')
-                for f in flag.partition('=')[2].split(',')):
-            return False
-    if (env.get('GALLIUM_DRIVER') != 'zink'
-            or env.get('VK_DRIVER_FILES') != str(SYSTEM_VENUS_ICD)
-            or env.get('VK_ICD_FILENAMES')
-            or any(flag.split('=', 1)[0] in ('--disable-gpu', '--disable-webgpu',
-                                             '--use-angle', '--use-gl', '--use-vulkan',
-                                             '--disable-vulkan', '--disable-vulkan-surface', '--headless')
-                   for flag in explicit)):
-        return False
-    try:
-        profile = json.loads(GUEST_PROFILE.read_bytes())
-    except (OSError, ValueError):
-        return False
-    return (isinstance(profile, dict) and profile.get('implementation') == 'plasma'
-            and profile.get('graphics_stack') == 'arch-system')
+    return (env.get('GALLIUM_DRIVER', 'zink') == 'zink'
+            and env.get('MESA_LOADER_DRIVER_OVERRIDE', 'zink') == 'zink'
+            and env.get('LIBGL_ALWAYS_SOFTWARE', '').lower() not in ('1', 'true', 'yes', 'on')
+            and not env.get('VK_ICD_FILENAMES')
+            and chromium_compat(major, env.get('VK_DRIVER_FILES'), explicit))
 
 
 def adapted_launch(kind, browser, base, arguments=()):
@@ -646,24 +674,24 @@ def adapted_launch(kind, browser, base, arguments=()):
         return None
     if sandbox_package:
         return None
-    proc = subprocess.run([browser, '--version'], capture_output=True, text=True, timeout=5)
-    version = re.match(r'(?:Google Chrome|Chromium) (\d+)\.\d+', proc.stdout.strip())
-    if adapted and version and int(version[1]) >= CHROMIUM_INTEROP_MAJOR:
+    major = browser_major(browser)
+    if adapted and major >= CHROMIUM_INTEROP_MAJOR:
         # The installed wrapper already supplies its own non-feature flags.
         flags_to_pass = adapted if omarchy_wrapper else adapted[-1:]
-        if (kind == 'chromium' and version[1] == '159'
-                and plasma_chromium_compat(env, explicit)):
+        if session_chromium_compat(major, env, explicit):
             instance = (directory / 'instance').read_text().strip()
             layer = SESSION_ROOT / f'wsx-browser-{instance}'
-            if (re.fullmatch('[a-f0-9-]{36}', instance)
+            if (major == 159 and re.fullmatch('[a-f0-9-]{36}', instance)
                     and (layer / 'browser.json').is_file() and (layer / 'browser.so').is_file()):
                 env['VK_ADD_LAYER_PATH'] = str(layer)
                 env['VK_INSTANCE_LAYERS'] = 'VK_LAYER_WSX_browser'
                 features = [f for f in adapted[-1].partition('=')[2].split(',') if f != FEATURE]
                 features.extend(['Vulkan', 'VulkanFromANGLE', 'DefaultANGLEVulkan'])
-                return executable, ['--enable-features=' + ','.join(dict.fromkeys(features))], env
-            # Older paired guests only support Dawn's Zink compatibility path.
-            flags_to_pass.extend(['--use-webgpu-adapter=opengles', '--force-webgpu-compat'])
+                flags_to_pass[-1] = '--enable-features=' + ','.join(dict.fromkeys(features))
+            else:
+                env.setdefault('GALLIUM_DRIVER', 'zink')
+                env.setdefault('MESA_LOADER_DRIVER_OVERRIDE', 'zink')
+                flags_to_pass.extend(ZINK_FLAGS)
         if ozone is None:
             flags_to_pass.append('--ozone-platform=wayland')
         return executable, flags_to_pass, env
@@ -705,8 +733,11 @@ def launch_desktop(argv):
 if __name__ == '__main__':
     if sys.argv[1:2] == ['--desktop'] and len(sys.argv) > 2:
         launch_desktop(sys.argv[2:])
-    elif Path(sys.argv[0]).name == OMARCHY_CHROME_LAUNCHER:
-        launch('chrome', sys.argv[1:] or ['--new-window'], omarchy=True)
+    elif sys.argv[1:] == ['--prewarm']:
+        prewarm()
+    elif Path(sys.argv[0]).name in (OMARCHY_CHROME_LAUNCHER, 'wsx-omarchy-chromium'):
+        kind = Path(sys.argv[0]).name.split('-')[-1]
+        launch(kind, sys.argv[1:] or ['--new-window'], omarchy=True)
     elif sys.argv[1:] == ['--refresh-desktop']:
         script = Path(__file__).resolve()
         if os.geteuid() != 0 and active_wayland_session(script.parent):
