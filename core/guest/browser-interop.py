@@ -16,6 +16,7 @@ from tempfile import NamedTemporaryFile
 CHROME_WRAPPER = Path('/opt/google/chrome/google-chrome')
 CHROMIUM_SNAP = Path('/snap/bin/chromium')
 FIREFOX_SNAP = Path('/snap/bin/firefox')
+SESSION_ROOT = Path('/run')
 GUEST_PROFILE = Path('/usr/lib/wsx/guest-profile.json')
 NATIVE_FIREFOX = Path('/usr/lib/firefox/firefox')
 SYSTEM_VENUS_ICD = Path('/usr/share/vulkan/icd.d/virtio_icd.json')
@@ -562,13 +563,22 @@ def active_wayland_session(directory):
 
 
 def plasma_chromium_compat(env, explicit):
-    # Chromium 159 on stock Plasma Venus can render via Zink but returns no
-    # default WebGPU adapter. Dawn's GLES compatibility backend uses that GPU.
+    # Only use the paired mailbox layer for stock Venus and the tested
+    # Chromium backend. Respect explicit driver, feature and layer choices.
+    if any(env.get(key) for key in ('VK_INSTANCE_LAYERS', 'VK_LAYER_PATH', 'VK_ADD_LAYER_PATH',
+                                    'VK_LOADER_LAYERS_DISABLE', 'VK_LOADER_LAYERS_ENABLE')):
+        return False
+    for flag in explicit:
+        if flag.startswith('--disable-features=') and any(
+                re.split('[<:]', f)[0] in ('Vulkan', 'DefaultANGLEVulkan', 'VulkanFromANGLE', 'WebGPUService')
+                for f in flag.partition('=')[2].split(',')):
+            return False
     if (env.get('GALLIUM_DRIVER') != 'zink'
             or env.get('VK_DRIVER_FILES') != str(SYSTEM_VENUS_ICD)
             or env.get('VK_ICD_FILENAMES')
             or any(flag.split('=', 1)[0] in ('--disable-gpu', '--disable-webgpu',
-                                             '--use-angle', '--use-gl', '--use-vulkan')
+                                             '--use-angle', '--use-gl', '--use-vulkan',
+                                             '--disable-vulkan', '--disable-vulkan-surface', '--headless')
                    for flag in explicit)):
         return False
     try:
@@ -643,6 +653,16 @@ def adapted_launch(kind, browser, base, arguments=()):
         flags_to_pass = adapted if omarchy_wrapper else adapted[-1:]
         if (kind == 'chromium' and version[1] == '159'
                 and plasma_chromium_compat(env, explicit)):
+            instance = (directory / 'instance').read_text().strip()
+            layer = SESSION_ROOT / f'wsx-browser-{instance}'
+            if (re.fullmatch('[a-f0-9-]{36}', instance)
+                    and (layer / 'browser.json').is_file() and (layer / 'browser.so').is_file()):
+                env['VK_ADD_LAYER_PATH'] = str(layer)
+                env['VK_INSTANCE_LAYERS'] = 'VK_LAYER_WSX_browser'
+                features = [f for f in adapted[-1].partition('=')[2].split(',') if f != FEATURE]
+                features.extend(['Vulkan', 'VulkanFromANGLE', 'DefaultANGLEVulkan'])
+                return executable, ['--enable-features=' + ','.join(dict.fromkeys(features))], env
+            # Older paired guests only support Dawn's Zink compatibility path.
             flags_to_pass.extend(['--use-webgpu-adapter=opengles', '--force-webgpu-compat'])
         if ozone is None:
             flags_to_pass.append('--ozone-platform=wayland')

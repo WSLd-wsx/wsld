@@ -254,7 +254,13 @@ class BrowserInteropTests(unittest.TestCase):
             profile.write_text('{"implementation":"plasma","graphics_stack":"arch-system"}')
             base = {'VK_DRIVER_FILES': str(INTEROP.SYSTEM_VENUS_ICD), 'GALLIUM_DRIVER': 'zink',
                     'XDG_CONFIG_HOME': directory}
-            with (patch.object(INTEROP, 'GUEST_PROFILE', profile),
+            instance = '12345678-1234-1234-1234-123456789abc'
+            (root / 'instance').write_text(instance)
+            layer = root / f'wsx-browser-{instance}'
+            layer.mkdir()
+            with (patch.object(INTEROP, '__file__', str(root / 'launch.py')),
+                  patch.object(INTEROP, 'SESSION_ROOT', root),
+                  patch.object(INTEROP, 'GUEST_PROFILE', profile),
                   patch.object(INTEROP, 'active_wayland_session', return_value=True),
                   patch.object(INTEROP.subprocess, 'run',
                                return_value=CompletedProcess([], 0, 'Chromium 159.0')) as version):
@@ -265,14 +271,24 @@ class BrowserInteropTests(unittest.TestCase):
                 self.assertIn('--use-webgpu-adapter=opengles', flags)
                 self.assertIn('--force-webgpu-compat', flags)
                 self.assertIn('--enable-features=ForceEnableWebGpuInterop', flags)
+                (layer / 'browser.so').touch()
+                (layer / 'browser.json').touch()
+                _, flags, env = launch(args=['--enable-features=Existing'])
+                self.assertEqual(flags, ['--enable-features=Existing,Vulkan,VulkanFromANGLE,DefaultANGLEVulkan'])
+                self.assertEqual(env['VK_ADD_LAYER_PATH'], str(layer))
+                self.assertEqual(env['VK_INSTANCE_LAYERS'], 'VK_LAYER_WSX_browser')
+                self.assertNotIn('VK_INSTANCE_LAYERS', base)
+                for arg in ['--disable-gpu', '--use-angle=gl', '--disable-features=Vulkan']:
+                    self.assertNotIn('VK_INSTANCE_LAYERS', launch(args=[arg])[2])
+                self.assertEqual(launch(dict(base, VK_INSTANCE_LAYERS='custom'))[2]['VK_INSTANCE_LAYERS'], 'custom')
                 self.assertIsNone(launch(args=['--use-webgpu-adapter=vulkan']))
                 self.assertNotIn('--force-webgpu-compat', launch(args=['--use-angle=gl'])[1])
                 self.assertNotIn('--force-webgpu-compat', launch(dict(base, VK_DRIVER_FILES='/custom'))[1])
                 profile.write_text('{"implementation":"hyprland","graphics_stack":"arch-system"}')
-                self.assertNotIn('--force-webgpu-compat', launch()[1])
+                self.assertNotIn('VK_INSTANCE_LAYERS', launch()[2])
                 profile.write_text('{"implementation":"plasma","graphics_stack":"arch-system"}')
                 version.return_value = CompletedProcess([], 0, 'Chromium 160.0')
-                self.assertNotIn('--force-webgpu-compat', launch()[1])
+                self.assertNotIn('VK_INSTANCE_LAYERS', launch()[2])
 
     def test_omarchy_chrome_entry_and_actions_use_one_executable(self):
         with TemporaryDirectory() as directory:
