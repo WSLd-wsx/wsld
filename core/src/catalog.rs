@@ -130,8 +130,10 @@ pub(crate) fn order_for(distro: &str, value: &str) -> Result<[u64; 4], String> {
     };
     Ok([numeric(major)?, minor, patch, revision])
 }
-pub(crate) fn rolling_ubuntu(distribution: &str, version: &str) -> bool {
-    distribution == "WSX-ubuntu" && !version.contains('-')
+pub(crate) fn rolling_image(distribution: &str, version: &str) -> bool {
+    !version.contains('-')
+        && (distribution == "WSX-ubuntu"
+            || (distribution == "WSX-cachyos-plasma" && cachyos_iso_order(version).is_some()))
 }
 
 pub(crate) fn image_tag(distribution: &str, version: &str) -> String {
@@ -731,7 +733,7 @@ mod tests {
             );
             assert!(order_for(distro, &format!("{version}-0")).is_err());
         }
-        assert!(!rolling_ubuntu("WSX-ubuntu", "26.04.1-47494029732"));
+        assert!(!rolling_image("WSX-ubuntu", "26.04.1-47494029732"));
         assert_eq!(
             order_for("WSX-ubuntu", "26.10").unwrap(),
             order_for("WSX-ubuntu", "26.10.0").unwrap()

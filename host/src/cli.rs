@@ -10,7 +10,12 @@ fn requires_administrator_with(
 ) -> Result<bool, String> {
     use wsx_core::desktop::distro::{parse, Command};
     match args.first().map(String::as_str) {
-        Some("--install") => Ok(!parse_install(&args[1..])?.2),
+        Some("--install") => {
+            // WSL import belongs to the caller. Only an immediate desktop
+            // launch needs the same transport check as a standalone -d.
+            let (_, _, check, no_launch) = parse_install(&args[1..])?;
+            Ok(!check && !no_launch && !sectionfs())
+        }
         Some("-t" | "--terminate") => Ok(args.len() == 2 && !sectionfs()),
         Some("-d" | "--distribution") if args.len() == 1 => Ok(!sectionfs()),
         Some("-d" | "--distribution") => {
@@ -334,6 +339,26 @@ mod tests {
     use wsx_core::release::Channel;
 
     #[test]
+    fn install_only_checks_transport_for_first_launch() {
+        for request in [
+            vec!["--install", "wsx-cachyos-261123"],
+            vec!["--install", "wsx-omarchy"],
+            vec!["--install", "--pre-release", "wsx-omarchy-4.0.6-r11"],
+        ] {
+            let args: Vec<_> = request.into_iter().map(String::from).collect();
+            assert_eq!(requires_administrator_with(&args, || true), Ok(false));
+            assert_eq!(requires_administrator_with(&args, || false), Ok(true));
+            for flag in ["--check", "--no-launch"] {
+                let mut only = args.clone();
+                only.push(flag.into());
+                assert_eq!(requires_administrator_with(&only, || panic!()), Ok(false));
+            }
+        }
+        let invalid = ["--install", "wsx-omarchy", "--check", "--no-launch"].map(String::from);
+        assert!(requires_administrator_with(&invalid, || panic!()).is_err());
+    }
+
+    #[test]
     fn terminate_uses_desktop_transport_policy() {
         for flag in ["-t", "--terminate"] {
             let args = [flag.to_owned(), "WSX-omarchy-4.6.1".to_owned()];
@@ -353,7 +378,7 @@ mod tests {
             (&["--check-environment"][..], false),
             (&["-l", "-o"][..], false),
             (&["--install", "WSX-omarchy", "--check"][..], false),
-            (&["--install", "WSX-omarchy", "--no-launch"][..], true),
+            (&["--install", "WSX-omarchy", "--no-launch"][..], false),
             (
                 &["-d", "WSX-omarchy-4.0.6-r4", "desktop", "status"][..],
                 false,

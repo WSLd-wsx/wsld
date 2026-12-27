@@ -8,6 +8,9 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 
+#[cfg(windows)]
+pub(crate) mod superseded;
+
 const DAY: u64 = 24 * 60 * 60;
 const TAR_AGE: u64 = DAY;
 const IMPORT_LOG_AGE: u64 = 7 * DAY;

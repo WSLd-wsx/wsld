@@ -1,5 +1,13 @@
 # Release installation
 
+Once WSL 2 is configured, run `wsx.exe --install` or `wsld.exe --install`
+from a standard terminal under the Windows account that will own the
+distribution. The default first launch follows the same permission check as
+`-d`. A verified SectionFS runtime supports first launch without elevation.
+For older runtimes that require administrator access to start the desktop,
+use `--no-launch` to import as the current user and start the desktop later.
+Enabling WSL or Windows virtualization features can still require an administrator.
+
 List the current public stable releases with `wsld.exe -l -o` (or
 `wsld.exe --list --online`). The list checks completion-bound metadata, Core
 compatibility and current CPU admission; rejected releases are reported separately.
@@ -80,6 +88,27 @@ metadata verification. No rootfs network body is requested on a valid cache hit.
 Small release/metadata requests still occur to establish current publication and
 channel. Promotion can reuse the same image bytes if the completion marker is
 unchanged. Modified/corrupt completed caches fail closed and remain for diagnosis.
+
+Date-only CachyOS releases such as `WSX-CachyOS-261123` and unrevisioned
+Ubuntu releases can be republished under the same tag. If the public completion
+marker changes, WSX isolates the previous temporary cache and checks for a
+matching legacy cache before downloading the new build.
+WSX rechecks the completion asset identity before import. A change during the
+download stops installation and requires a retry.
+
+During acquisition, WSX holds the store lock and reclaims superseded downloads
+for the exact same tag under `%LOCALAPPDATA%\Temp\WSX\releases`. Normally it
+waits until the replacement image passes verification and is committed, or a
+matching cache passes verification. This includes isolated downloads from
+previous attempts. If free space falls short of the remaining download plus
+512 MiB, WSX can reclaim superseded partial downloads first, then superseded
+completed caches. It checks free space again after each removal.
+
+Only isolated directories with a different completion marker and a recognized
+asset layout qualify. Completed caches also require a matching verification
+record and unchanged file sizes and timestamps since verification. WSX skips
+unknown files, nested directories and reparse points. This process leaves
+legacy cache directories, current downloads and distribution disks alone.
 
 Interrupted downloads remain in `TAG.partial/*.download`; a later invocation
 rehashes retained bytes and resumes using HTTP Range. If the server refuses a
@@ -235,8 +264,8 @@ ownership records, interrupted imports or resumable downloads.
   requires a valid use record, unchanged completion metadata, the expected flat
   file set and no reparse points. Legacy caches without a use record are not
   deleted; a subsequent successful verification creates one. At most one
-  release cache is removed per pass. CachyOS cache eviction is deferred because
-  its latest-version ordering is not established.
+  release cache is removed per pass. This age-based maintenance skips CachyOS.
+  The same-tag replacement policy above does not depend on version ordering.
 - Native Host lifetime evidence, active or uncertain desktops, user-selected
   diagnostic files and partial downloads are never selected for automatic
   deletion by this maintenance path. An interrupted cache deletion may leave a

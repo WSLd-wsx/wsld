@@ -180,6 +180,22 @@ mod tests {
         assert_eq!(format!("sha256:{:x}", Sha256::digest(blob)), digest);
     }
 }
+fn numeric_header(request: Handle, name: &str) -> Option<u32> {
+    let mut value = 0u32;
+    let mut length = 4u32;
+    let ok = unsafe {
+        WinHttpQueryHeaders(
+            request,
+            65535 | 0x20000000, // WINHTTP_QUERY_CUSTOM | WINHTTP_QUERY_FLAG_NUMBER
+            wide(name).as_ptr(),
+            (&mut value as *mut u32).cast(),
+            &mut length,
+            ptr::null_mut(),
+        )
+    };
+    (ok != 0 && length == 4).then_some(value)
+}
+
 fn location(request: Handle) -> Result<String, String> {
     let mut length = 0u32;
     unsafe {
@@ -358,6 +374,23 @@ fn request(
         if matches!(status, 301 | 302 | 303 | 307 | 308) {
             current = location(request.0)?;
             continue;
+        }
+        if host == "api.github.com"
+            && matches!(status, 403 | 429)
+            && numeric_header(request.0, "X-RateLimit-Remaining") == Some(0)
+        {
+            let wait = numeric_header(request.0, "X-RateLimit-Reset")
+                .and_then(|reset| {
+                    let now = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .ok()?;
+                    u64::from(reset).checked_sub(now.as_secs())
+                })
+                .map(|seconds| format!(" in about {} seconds", seconds.max(1)))
+                .unwrap_or_else(|| " later".to_string());
+            return Err(format!(
+                "GitHub API rate limit reached (HTTP {status}). Retry{wait}."
+            ));
         }
         if offset > 0 {
             if status != 206 {

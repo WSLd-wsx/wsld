@@ -94,6 +94,47 @@ fn cache_has_all_files(
         .map_err(|e| format!("Inspect cached release: {e}"))
 }
 
+#[cfg(windows)]
+fn isolate_changed_partial(partial: &std::path::Path, marker: &[u8]) -> Result<(), String> {
+    if partial.try_exists().map_err(|e| e.to_string())? {
+        reject_reparse(partial)?;
+        let path = partial.join("completion.json");
+        reject_reparse(&path)?;
+        if !path.try_exists().map_err(|e| e.to_string())? || !cache_marker_matches(partial, marker)?
+        {
+            quarantine(partial)?;
+        }
+    }
+    Ok(())
+}
+
+/// A date-only CachyOS or rolling Ubuntu tag can name a newer build.
+/// Keep superseded downloads separate and never move a legacy cache.
+#[cfg(windows)]
+fn cache_ready_for_verification(
+    cached: &std::path::Path,
+    temporary: bool,
+    tag: &str,
+    entries: &serde_json::Map<String, Value>,
+    marker: &[u8],
+) -> Result<bool, String> {
+    if cache_has_all_files(cached, entries)? {
+        let request = Request::parse(tag)?;
+        let rolling = request
+            .version
+            .as_deref()
+            .is_some_and(|version| catalog::rolling_image(&request.distribution, version));
+        if !rolling || cache_marker_matches(cached, marker)? {
+            return Ok(true);
+        }
+        eprintln!("Release {tag} has a different completion marker. Preserving the old cache.");
+    }
+    if temporary {
+        quarantine(cached)?;
+    }
+    Ok(false)
+}
+
 pub(crate) fn canonical_tag(tag: &str) -> Result<String, String> {
     let request = Request::parse(tag)?;
     let version = request
@@ -342,6 +383,16 @@ pub(crate) fn payload_names_match(tag: &str, names: &std::collections::BTreeSet<
 }
 
 #[cfg(windows)]
+pub(crate) fn valid_asset_digest(row: &Value) -> bool {
+    row["sha256"].as_str().is_some_and(|hash| {
+        hash.len() == 64
+            && hash
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    })
+}
+
+#[cfg(windows)]
 pub(crate) fn fetch_release(
     tag: &str,
     token: Option<&str>,
@@ -358,6 +409,11 @@ pub(crate) fn fetch_release(
     )?;
     if marker.len() as u64 != marker_asset["size"].as_u64().unwrap() {
         return Err("Completion size mismatch".into());
+    }
+    if let Some(digest) = marker_asset["digest"].as_str() {
+        if digest != format!("sha256:{:x}", sha2::Sha256::digest(&marker)) {
+            return Err("Completion marker differs from release asset digest".into());
+        }
     }
     let completion: Value =
         serde_json::from_slice(&marker).map_err(|e| format!("Invalid completion marker: {e}"))?;
@@ -392,6 +448,10 @@ pub(crate) fn fetch_release(
                 .as_u64()
                 .filter(|n| *n > 0)
                 .ok_or("Invalid asset size")?;
+            // Validate the new marker before any low-space reclamation.
+            if !valid_asset_digest(row) {
+                return Err("Invalid asset SHA-256".into());
+            }
             if expected > 16 * 1024 * 1024 * 1024 {
                 return Err("Asset exceeds download limit".into());
             }
@@ -408,27 +468,12 @@ pub(crate) fn fetch_release(
     let final_dir = parent.join(tag);
     let partial = parent.join(format!("{tag}.partial"));
     let legacy = root.join("cache").join("releases").join(tag);
-    let request = Request::parse(tag)?;
-    let rolling_ubuntu = request
-        .version
-        .as_deref()
-        .is_some_and(|version| catalog::rolling_ubuntu(&request.distribution, version));
     for cached in [&final_dir, &legacy] {
         if !cached.try_exists().map_err(|e| e.to_string())? {
             continue;
         }
         reject_reparse(cached)?;
-        let complete = cache_has_all_files(cached, entries)?;
-        if !complete {
-            if cached == &final_dir {
-                quarantine(cached)?;
-            }
-            continue;
-        }
-        if rolling_ubuntu && !cache_marker_matches(cached, &marker)? {
-            if cached == &final_dir {
-                quarantine(cached)?;
-            }
+        if !cache_ready_for_verification(cached, cached == &final_dir, tag, entries, &marker)? {
             continue;
         }
         eprintln!("Verifying cached rootfs and metadata: {tag}");
@@ -437,33 +482,18 @@ pub(crate) fn fetch_release(
         if let Err(error) = crate::cleanup::record_cache_use(cached, tag) {
             eprintln!("Cache maintenance tracking unavailable: {error}");
         }
+        // A verified legacy hit can coexist with a stale temporary download.
+        if let Err(error) = isolate_changed_partial(&partial, &marker) {
+            eprintln!("Partial cache maintenance deferred: {error}");
+        }
+        crate::cleanup::superseded::verified(&parent, tag, &marker);
         eprintln!("Using verified cached rootfs: {tag}; no rootfs download needed");
         return Ok(
             json!({"candidate":tag,"cache":cached,"manifest":manifest,"image_and_metadata_verified":true,"source_archives_verified":false,"cache_reused":true,"installation_admitted":false,
                 "limitation":"Hashes verify integrity, not publisher signature; Core and graphics compatibility remain unresolved"}),
         );
     }
-    if partial.try_exists().map_err(|e| e.to_string())? {
-        reject_reparse(&partial)?;
-        reject_reparse(&partial.join("completion.json"))?;
-        let marker_path = partial.join("completion.json");
-        if !marker_path.try_exists().map_err(|e| e.to_string())? {
-            quarantine(&partial)?;
-        } else {
-            if std::fs::metadata(&marker_path)
-                .map_err(|e| format!("Inspect retained marker: {e}"))?
-                .len()
-                > 1024 * 1024
-            {
-                return Err("Retained completion marker exceeds size limit".into());
-            }
-            let saved = std::fs::read(&marker_path)
-                .map_err(|e| format!("Read retained completion marker: {e}"))?;
-            if saved != marker {
-                quarantine(&partial)?;
-            }
-        }
-    }
+    isolate_changed_partial(&partial, &marker)?;
     if !partial.try_exists().map_err(|e| e.to_string())? {
         std::fs::create_dir(&partial)
             .map_err(|e| format!("Create isolated candidate transaction: {e}"))?;
@@ -487,26 +517,19 @@ pub(crate) fn fetch_release(
             }
         }
     }
-    if available(&parent)?
-        < size
-            .saturating_sub(retained)
-            .saturating_add(512 * 1024 * 1024)
-    {
-        return Err("Insufficient free space for remaining release download".into());
-    }
+    crate::cleanup::superseded::reserve(
+        &parent,
+        tag,
+        &marker,
+        size.saturating_sub(retained)
+            .saturating_add(512 * 1024 * 1024),
+    )?;
     for (name, row) in entries {
         if ["component-sources.tar", "image-recipe.tar.gz"].contains(&name.as_str()) {
             continue;
         }
         let expected_size = row["size"].as_u64().unwrap();
         let expected_hash = row["sha256"].as_str().ok_or("Missing asset digest")?;
-        if expected_hash.len() != 64
-            || !expected_hash
-                .bytes()
-                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-        {
-            return Err("Invalid asset SHA-256".into());
-        }
         let path = partial.join(format!("{name}.download"));
         let committed = partial.join(name);
         if committed.exists() {
@@ -632,6 +655,7 @@ pub(crate) fn fetch_release(
         return Err("Candidate tag and manifest differ".into());
     }
     std::fs::rename(&partial, &final_dir).map_err(|e| format!("Commit candidate cache: {e}"))?;
+    crate::cleanup::superseded::verified(&parent, tag, &marker);
     if let Err(error) = crate::cleanup::record_cache_use(&final_dir, tag) {
         eprintln!("Cache maintenance tracking unavailable: {error}");
     }
@@ -749,6 +773,60 @@ mod storage_tests {
         );
         assert!(temporary_root(&local.join("other")).is_err());
     }
+    #[cfg(windows)]
+    #[test]
+    fn republished_cachyos_preserves_old_bytes_and_starts_fresh() {
+        let parent = std::env::temp_dir().join(format!(
+            "wsx-republished-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let tag = "WSX-CachyOS-261123";
+        let cache = parent.join(tag);
+        std::fs::create_dir_all(&cache).unwrap();
+        std::fs::write(cache.join("completion.json"), b"old").unwrap();
+        std::fs::write(cache.join("rootfs"), b"payload").unwrap();
+        let entries = serde_json::json!({"rootfs": {}});
+        let ready = |temporary, tag: &str, marker: &[u8]| {
+            cache_ready_for_verification(
+                &cache,
+                temporary,
+                tag,
+                entries.as_object().unwrap(),
+                marker,
+            )
+            .unwrap()
+        };
+        assert!(ready(true, tag, b"old"));
+        assert!(!ready(false, tag, b"new"));
+        assert!(cache.exists());
+        // A pinned build still goes through strict marker verification.
+        assert!(ready(true, "WSX-CachyOS-261123-12345", b"new"));
+        assert!(verify_cached_image(&cache, "WSX-CachyOS-261123-12345", b"new").is_err());
+        assert!(!ready(true, tag, b"new"));
+        assert!(!cache.exists());
+        let old = std::fs::read_dir(&parent)
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap()
+            .path();
+        assert_eq!(std::fs::read(old.join("rootfs")).unwrap(), b"payload");
+        let partial = parent.join(format!("{tag}.partial"));
+        std::fs::create_dir(&partial).unwrap();
+        let download = partial.join("rootfs.download");
+        std::fs::write(&download, b"half").unwrap();
+        std::fs::write(partial.join("completion.json"), b"old").unwrap();
+        isolate_changed_partial(&partial, b"old").unwrap();
+        assert_eq!(std::fs::read(&download).unwrap(), b"half");
+        isolate_changed_partial(&partial, b"new").unwrap();
+        assert!(!partial.exists());
+        std::fs::remove_dir_all(parent).unwrap();
+    }
+
     #[cfg(windows)]
     #[test]
     fn shared_cache_prefers_temporary_and_retains_legacy() {

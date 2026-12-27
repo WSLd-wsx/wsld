@@ -17,7 +17,7 @@ fn main() -> ExitCode {
         }
         #[cfg(windows)]
         match name.as_str() {
-            "wsld.exe" | "wsx.exe" if cli_requires_administrator(&args) => {
+            "wsld.exe" | "wsx.exe" if cli_requires_administrator(&args)? => {
                 if !elevation::is_elevated()
                     .map_err(|error| format!("Cannot check Windows elevation: {error}"))?
                 {
@@ -60,19 +60,19 @@ fn check_distribution(args: &[String]) -> Result<(), String> {
 }
 
 #[cfg(windows)]
-fn cli_requires_administrator(args: &[String]) -> bool {
+fn cli_requires_administrator(args: &[String]) -> Result<bool, String> {
     if wsx_host::is_list_command(args) {
-        return false;
+        return Ok(false);
     }
     if matches!(args.first().map(String::as_str), Some("-d" | "--distribution" | "-t" | "--terminate" | "--install" | "--check-environment")) {
-        return wsx_host::requires_administrator(args).unwrap_or(true);
+        return wsx_host::requires_administrator(args);
     }
-    match args {
+    Ok(match args {
         [] => false,
         [flag, kind] if flag == "--internal-graphics-identity" && matches!(kind.as_str(), "display" | "vulkan") => false,
         [flag] if matches!(flag.as_str(), "--help" | "-h" | "help" | "--version") => false,
         _ => true,
-    }
+    })
 }
 
 #[cfg(all(windows, test))]
@@ -86,11 +86,12 @@ fn install_inspection_uses_shared_cli_policy() {
         (vec!["--internal-graphics-identity", "vulkan"], false),
         (vec!["--internal-graphics-identity", "unknown"], true),
         (vec!["--install", "WSX-omarchy", "--check"], false),
-        (vec!["--install", "WSX-omarchy"], true),
-        (vec!["--install", "WSX-omarchy", "--no-launch"], true),
-        (vec!["--install", "--check"], true),
+        (vec!["--install", "wsx-cachyos-261123"], !wsx_core::desktop::sectionfs_desktop()),
+        (vec!["--install", "WSX-omarchy", "--no-launch"], false),
     ] {
         let args = args.into_iter().map(String::from).collect::<Vec<_>>();
-        assert_eq!(cli_requires_administrator(&args), required, "{args:?}");
+        assert_eq!(cli_requires_administrator(&args), Ok(required), "{args:?}");
     }
+    let invalid = ["--install", "--check"].map(String::from);
+    assert!(cli_requires_administrator(&invalid).unwrap_err().starts_with("Usage:"));
 }

@@ -49,13 +49,14 @@ convert arbitrary existing WSL installations into WSX desktops. See
 
 - **Windows:** 64-bit Windows on an x86-64 PC, with hardware virtualization
   enabled and WSL 2 available. The installer checks for WSL **3.0.3 or later**.
-- **Windows permissions (Community Edition)** — Launch a SectionFS desktop
-  from a standard or elevated terminal under the account that owns the WSL
-  distribution. WSX prefers a standard user graphics process and can retain
+- **Windows permissions (Community Edition)** — With WSL 2 already configured,
+  install and launch a SectionFS desktop from a standard terminal under the
+  Windows account that will own the distribution. WSX prefers a standard user graphics process and can retain
   the caller's level when restricted launch is unavailable. Desktop startup
   does not request elevation. The same account can run `wsx.exe -t <distribution>`
   or `--terminate <distribution>` without elevation to stop the desktop and all
-  processes in that distribution. Installation can still require administrator access.
+  processes in that distribution. Enabling Windows features or setting up WSL
+  itself can require administrator access.
 - **Graphics:** a Windows GPU and driver with the Vulkan capabilities required by
   the selected WSX graphics path, plus a compatible WSL kernel, WSX modules and
   matching Host/Guest components. The current desktop requires Vulkan
@@ -71,7 +72,7 @@ convert arbitrary existing WSL installations into WSX desktops. See
   the release metadata and image. Space requirements vary by image.
 
 Install or update WSL using Microsoft's instructions, then restart Windows if
-its setup asks you to. Open PowerShell with **Run as administrator**, change
+its setup asks you to. Open a standard PowerShell window, change
 to the extracted WSX directory, and run:
 
 ```powershell
@@ -119,8 +120,8 @@ systems and untested Windows/WSL versions need independent validation. See
    Extract the Windows ZIP to a local fixed drive. Keep the extracted files and
    directories together because the paired runtime needs more than the executables.
 
-3. **Check the environment.** Open Command Prompt or PowerShell with **Run as
-   administrator**, using the Windows account that owns the WSL distribution.
+3. **Check the environment.** Open a standard Command Prompt or PowerShell
+   window using the Windows account that will own the WSL distribution.
    Change to the extracted directory and run the environment check.
 
    ```powershell

@@ -67,13 +67,13 @@ fn import_only(input: &str, channel: Channel) -> Result<Value, String> {
         // download must not turn a candidate request into a stable installation.
         let current = release::exact(tag, channel, None)?;
         let manifest = &acquired["manifest"];
-        if crate::catalog::rolling_ubuntu(
+        if crate::catalog::rolling_image(
             manifest["distribution_id"].as_str().unwrap_or(""),
             manifest["image_version"].as_str().unwrap_or(""),
         ) && crate::candidate::asset(&selected, "completion.json")?["id"]
             != crate::candidate::asset(&current, "completion.json")?["id"]
         {
-            return Err("Ubuntu release changed during download; retry installation".into());
+            return Err("Release changed during download; retry installation".into());
         }
         let cache = acquired["cache"]
             .as_str()
