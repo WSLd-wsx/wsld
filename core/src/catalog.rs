@@ -8,11 +8,12 @@ use std::{
     io::Read,
     path::{Component, Path},
 };
-pub(crate) const DISTROS: [&str; 5] = [
+pub(crate) const DISTROS: [&str; 6] = [
     "WSX-cachyos-plasma",
     "WSX-omarchy",
     "WSX-ubuntu",
     "WSX-debian",
+    "WSX-nixos",
     "WSX-popos",
 ];
 const CACHYOS_ISO_PREFIX: &str = "WSX-CachyOS";
@@ -128,7 +129,16 @@ pub(crate) fn order_for(distro: &str, value: &str) -> Result<[u64; 4], String> {
     if distro == "WSX-popos" && (parts.len() != 2 || value.contains("-r")) {
         return Err("Expected Pop!_OS YY.MM or YY.MM-RUN_ID".into());
     }
-    let minor = if matches!(distro, "WSX-ubuntu" | "WSX-popos") {
+    let minor = if distro == "WSX-nixos" {
+        if major.len() != 2 || parts.len() != 2 || value.contains("-r") {
+            return Err("Expected NixOS YY.MM[-RUN_ID]".into());
+        }
+        match minor {
+            "05" => 5,
+            "11" => 11,
+            _ => return Err("Expected NixOS release month 05 or 11".into()),
+        }
+    } else if matches!(distro, "WSX-ubuntu" | "WSX-popos") {
         if major.len() != 2 {
             return Err("Expected a two-digit release year".into());
         }
@@ -144,13 +154,16 @@ pub(crate) fn order_for(distro: &str, value: &str) -> Result<[u64; 4], String> {
 }
 pub(crate) fn rolling_image(distribution: &str, version: &str) -> bool {
     !version.contains('-')
-        && (matches!(distribution, "WSX-ubuntu" | "WSX-popos" | "WSX-debian")
-            || (distribution == "WSX-cachyos-plasma" && cachyos_iso_order(version).is_some()))
+        && (matches!(
+            distribution,
+            "WSX-ubuntu" | "WSX-popos" | "WSX-debian" | "WSX-nixos"
+        ) || (distribution == "WSX-cachyos-plasma" && cachyos_iso_order(version).is_some()))
 }
 
 pub(crate) fn image_tag(distribution: &str, version: &str) -> String {
     let prefix = match distribution {
         "WSX-cachyos-plasma" if cachyos_iso_order(version).is_some() => CACHYOS_ISO_PREFIX,
+        "WSX-nixos" => "WSX-NixOS",
         "WSX-debian" => "WSX-Debian",
         "WSX-popos" => "WSX-PopOS",
         "WSX-ubuntu" if !version.contains("-r") => "WSX-Ubuntu",
@@ -250,6 +263,13 @@ pub(crate) fn validate_manifest(m: &Value) -> Result<(), String> {
     {
         return Err("Invalid Pop!_OS COSMIC image contract".into());
     }
+    if distro == "WSX-nixos"
+        && ((v[3] != 0 && revision != v[3])
+            || format != "tar.xz"
+            || m["graphics_stack"] != "nixos-system")
+    {
+        return Err("Invalid NixOS GNOME image contract".into());
+    }
     if distro == "WSX-debian"
         && ((v[3] != 0 && revision != v[3])
             || format != "tar.xz"
@@ -272,7 +292,7 @@ pub(crate) fn validate_manifest(m: &Value) -> Result<(), String> {
         return Err("Invalid commit: build_commit".into());
     }
     let (requires_image_digest, requires_upstream_commit) = match distro {
-        "WSX-ubuntu" | "WSX-debian" | "WSX-popos" => (true, false),
+        "WSX-ubuntu" | "WSX-debian" | "WSX-popos" | "WSX-nixos" => (true, false),
         "WSX-cachyos-plasma" if cachyos_iso_order(version).is_some() => (true, false),
         "WSX-omarchy" => (!version.contains("-r"), true),
         _ => (false, true),
@@ -642,6 +662,7 @@ pub fn distributions() -> Value {
         {"id":"WSX-omarchy","ordering":"numeric MAJOR.MINOR[.PATCH][-rREVISION|-RUN_ID]","installation":"requires verified public compatibility"},
         {"id":"WSX-cachyos-plasma","ordering":"snapshot YYYY.M.D[-rREVISION] or ISO YYMMDD[-RUN_ID]","installation":"latest blocked: rolling version policy unresolved"},
         {"id":"WSX-popos","ordering":"Pop!_OS YY.MM[-RUN_ID]","installation":"requires verified public compatibility"},
+        {"id":"WSX-nixos","ordering":"NixOS YY.MM[-RUN_ID]","installation":"requires verified public compatibility"},
         {"id":"WSX-debian","ordering":"Debian MAJOR.MINOR.PATCH[-RUN_ID]","installation":"requires verified public compatibility"},
         {"id":"WSX-ubuntu","ordering":"Ubuntu YY.MM[.POINT][-rREVISION|-RUN_ID]","installation":"requires verified public compatibility"}
     ])

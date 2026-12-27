@@ -283,6 +283,43 @@ mod tests {
         }
     }
     #[test]
+    fn nixos_stable_and_prerelease_keep_the_iso_identity() {
+        let mut release = manifest();
+        release.as_object_mut().unwrap().remove("upstream_commit");
+        release["distribution_id"] = "WSX-nixos".into();
+        release["upstream_release"] = "26.11".into();
+        release["upstream_image_sha256"] = "b".repeat(64).into();
+        release["archive_format"] = "tar.xz".into();
+        release["graphics_stack"] = "nixos-system".into();
+        release["wsx_revision"] = 52101673452_u64.into();
+        for (version, channel) in [
+            ("26.11", Channel::Stable),
+            ("26.11-52101673452", Channel::PreRelease),
+        ] {
+            let tag = format!("WSX-NixOS-{version}");
+            assert_eq!(distro_name(&tag, channel).unwrap(), tag);
+            assert_eq!(
+                crate::catalog::rolling_image("WSX-nixos", version),
+                version == "26.11"
+            );
+            release["image_version"] = version.into();
+            release["asset_name"] = format!("{tag}-x86_64.rootfs.tar.xz").into();
+            assert!(admit_manifest(&tag, channel, &release).is_ok());
+        }
+        release["wsx_revision"] = 12.into();
+        assert!(crate::catalog::validate_manifest(&release).is_err());
+        assert_eq!(
+            crate::catalog::order_for("WSX-nixos", "26.05").unwrap(),
+            [26, 5, 0, 0]
+        );
+        release["wsx_revision"] = 52101673452_u64.into();
+        release["graphics_stack"] = "debian-system".into();
+        assert!(crate::catalog::validate_manifest(&release).is_err());
+        for bad in ["26.5", "26.04", "26.11.1", "26.11-r1", "26.11-0"] {
+            assert!(crate::catalog::Request::parse(&format!("WSX-NixOS-{bad}")).is_err());
+        }
+    }
+    #[test]
     fn official_cachyos_iso_uses_its_release_tag_and_image_digest() {
         let mut release = manifest();
         let tag = "WSX-CachyOS-261123-48334642557";
