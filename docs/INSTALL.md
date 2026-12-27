@@ -243,10 +243,10 @@ disposable app cache.
 The packaged GUI stores its WebView data in the package's `LocalCacheFolder`
 under `webview`. An unpackaged GUI uses `%LOCALAPPDATA%\WSX\webview` instead.
 Existing WebView directories are not migrated or deleted. Windows does not
-promise to clean `LocalCacheFolder` under disk pressure. A status query can
-produce recovery evidence, so WSX retains its files in shared diagnostics until
-completion checks establish that the result is safe to move to temporary storage.
-Failures and uncertain results remain in persistent diagnostics.
+promise to clean `LocalCacheFolder` under disk pressure. WSX removes recognized scratch files
+after successful desktop queries, account initialization and graphics prechecks.
+A cleaned query returns `diagnostics: null`. Failed or ambiguous status queries,
+nonempty error output, unknown files and desktop session journals are retained.
 
 WSX performs conservative maintenance during inventory refresh and after a
 successful import, at most once an hour per process. It holds the cross-process
@@ -257,8 +257,9 @@ ownership records, interrupted imports or resumable downloads.
 - Import TARs become eligible 24 hours after a completed import, only when the
   current WSL registration, disk and immutable import receipt still match. The
   same verified import's stdout/stderr become eligible after seven days.
-- Completed, unambiguous status queries for a stopped distro may be removed
-  after seven days. Failed, ambiguous and older unmarked queries are retained.
+- After seven days, maintenance can remove legacy marked status queries and
+  up to 256 legacy WSL discovery output pairs per pass with empty stderr.
+  Unmarked legacy desktop queries are retained.
 - Omarchy release caches become eligible 90 days after their last recorded full
   verification. The highest known cached Omarchy version is retained. Deletion
   requires a valid use record, unchanged completion metadata, the expected flat

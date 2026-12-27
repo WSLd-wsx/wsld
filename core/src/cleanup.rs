@@ -41,7 +41,10 @@ fn old_enough(time: SystemTime, now: u64, age: u64) -> bool {
         .is_some_and(|elapsed| elapsed >= age)
 }
 pub(crate) fn safe_id(id: &str) -> bool {
-    let Some(rest) = id.strip_prefix("install-") else {
+    has_pid_nonce(id, "install-")
+}
+fn has_pid_nonce(id: &str, prefix: &str) -> bool {
+    let Some(rest) = id.strip_prefix(prefix) else {
         return false;
     };
     let Some((pid, nonce)) = rest.split_once('-') else {
@@ -221,49 +224,114 @@ fn cleanup_import_files(
     Ok(removed)
 }
 
-/// Status queries are eligible only after a complete, unambiguous observation.
 #[cfg(windows)]
-pub(crate) fn mark_status_complete(dir: &Path, snapshot: &serde_json::Value) -> bool {
-    if snapshot["desktop_observation"] != "distro_stopped_native_not_observed"
-        || !snapshot["vm_query_error"].is_null()
-        || snapshot["guest"]["state"] == "query_failed"
-        || snapshot["unresolved_native_hosts"]
+pub(crate) fn clean_observation(snapshot: &serde_json::Value) -> bool {
+    // desktop-discovery.ps1 skips the VM lookup for stopped distributions.
+    let stopped = snapshot["desktop_observation"] == "distro_stopped_native_not_observed"
+        && snapshot["distribution"]["running"] == false
+        && snapshot["vm_query_error"] == "Distribution is stopped";
+    matches!(
+        snapshot["desktop_observation"].as_str(),
+        Some("distro_stopped_native_not_observed" | "native_not_observed" | "native_running")
+    ) && (stopped || snapshot.get("vm_query_error").is_some_and(|v| v.is_null()))
+        && snapshot["guest"]["state"] != "query_failed"
+        && snapshot["last_session_error"].is_null()
+        && snapshot["observed_lifecycle"] != "failed_retained"
+        && snapshot["unresolved_native_hosts"]
             .as_array()
-            .is_none_or(|v| !v.is_empty())
-        || snapshot["native_hosts"]
-            .as_array()
-            .is_none_or(|v| v.iter().any(|host| host["lifecycle"] == "failed_retained"))
-    {
+            .is_some_and(Vec::is_empty)
+        && snapshot["native_hosts"].as_array().is_some_and(|hosts| {
+            if snapshot["desktop_observation"] == "native_running" {
+                hosts.len() == 1 && hosts[0]["lifecycle"] == "native_running"
+            } else {
+                hosts.is_empty()
+            }
+        })
+}
+
+// Only call for a just-completed operation or a verified legacy completion marker.
+// Validate the whole flat directory before removing any files.
+#[cfg(windows)]
+pub(crate) fn discard_captures(dir: &Path) -> bool {
+    let Some(name) = dir.file_name().and_then(|n| n.to_str()) else {
+        return false;
+    };
+    let graphics = has_pid_nonce(name, "install-graphics-");
+    if (!graphics && !valid_query_name(name)) || crate::candidate::reject_reparse(dir).is_err() {
         return false;
     }
     let Ok(children) = fs::read_dir(dir) else {
         return false;
     };
+    let mut files = Vec::new();
     for child in children {
-        let Ok(child) = child else {
+        let Ok(child) = child else { return false };
+        let path = child.path();
+        let Some(n) = path.file_name().and_then(|n| n.to_str()) else {
             return false;
         };
-        if child.path().extension().is_some_and(|ext| ext == "stderr")
-            && !regular_file(&child.path()).is_ok_and(|m| m.len() == 0)
-        {
+        let Ok(meta) = regular_file(&path) else {
             return false;
+        };
+        let allowed = if graphics {
+            matches!(n, "opaque-query.exe" | "staging-capability-probe.exe")
+        } else {
+            matches!(n, QUERY_MARKER | "discovery.ps1")
+        };
+        if !allowed {
+            let Some((stem, ext)) = n.rsplit_once('.') else {
+                return false;
+            };
+            let Some((label, nonce)) = stem.rsplit_once('-') else {
+                return false;
+            };
+            let known = if graphics {
+                matches!(
+                    label,
+                    "display" | "vulkan" | "opaque-image-query" | "staging-capability-probe"
+                )
+            } else {
+                matches!(
+                    label,
+                    "distro-observation"
+                        | "guest-observation"
+                        | "guest-protocol"
+                        | "guest-protocol-v2"
+                        | "guest-profile"
+                        | "guest-bootstrap-v2"
+                        | "initialization-observation"
+                        | "guest-compatibility"
+                        | "wsl-terminate"
+                )
+            };
+            if !known
+                || nonce.is_empty()
+                || !nonce.bytes().all(|b| b.is_ascii_digit())
+                || !matches!(ext, "stdout" | "stderr" | "pid")
+                || (ext == "stderr" && meta.len() != 0)
+            {
+                return false;
+            }
         }
+        files.push(path);
     }
-    let marker = dir.join(QUERY_MARKER);
-    if crate::candidate::reject_reparse(&marker).is_err() {
-        return false;
-    }
-    let Ok(mut f) = fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(marker)
-    else {
-        return false;
+    files.sort_by_key(|p| p.file_name().is_some_and(|n| n == QUERY_MARKER));
+    files.iter().all(|p| fs::remove_file(p).is_ok()) && fs::remove_dir(dir).is_ok()
+}
+
+#[cfg(windows)]
+fn expired_discovery_pair(output: &Path, now: u64) -> bool {
+    let error = output.with_extension("stderr");
+    let old = |path: &Path| {
+        regular_file(path).ok().filter(|m| {
+            m.modified()
+                .is_ok_and(|time| old_enough(time, now, QUERY_AGE))
+        })
     };
-    use std::io::Write;
-    f.write_all(b"WSX status query completed, schema 1\n")
-        .and_then(|_| f.sync_all())
-        .is_ok()
+    old(&error).is_some_and(|m| m.len() == 0)
+        && old(output).is_some_and(|m| m.len() % 2 == 0 && m.len() <= 1024 * 1024)
+        && fs::remove_file(output).is_ok()
+        && fs::remove_file(error).is_ok()
 }
 
 #[cfg(windows)]
@@ -275,10 +343,19 @@ fn cleanup_queries(parent: &Path, now: u64) -> Result<usize, String> {
         Err(e) => return Err(e.to_string()),
     };
     let mut removed = 0;
+    let mut pairs = 0;
     for entry in entries {
         let entry = entry.map_err(|e| e.to_string())?;
         let name = entry.file_name();
         let name = name.to_string_lossy();
+        if pairs < 256
+            && name
+                .strip_suffix(".utf16")
+                .is_some_and(|id| has_pid_nonce(id, "wsl-discovery-"))
+        {
+            pairs += usize::from(expired_discovery_pair(&entry.path(), now));
+            continue;
+        }
         if !valid_query_name(&name) {
             continue;
         }
@@ -296,55 +373,16 @@ fn cleanup_queries(parent: &Path, now: u64) -> Result<usize, String> {
         {
             continue;
         }
-        let mut files = Vec::new();
-        let mut safe = true;
-        for child in fs::read_dir(&dir).map_err(|e| e.to_string())? {
-            let child = child.map_err(|e| e.to_string())?;
-            let n = child.file_name();
-            let n = n.to_string_lossy();
-            let capture = n
-                .strip_prefix("distro-observation-")
-                .and_then(|v| v.rsplit_once('.'))
-                .is_some_and(|(nonce, ext)| {
-                    !nonce.is_empty()
-                        && nonce.bytes().all(|b| b.is_ascii_digit())
-                        && matches!(ext, "stdout" | "stderr" | "pid")
-                });
-            let allowed = n == QUERY_MARKER || n == "discovery.ps1" || capture;
-            if !allowed || regular_file(&child.path()).is_err() {
-                safe = false;
-                break;
-            }
-            files.push(child.path());
-        }
-        if !safe {
-            continue;
-        }
-        // Remove only this exact set of flat WSX files, with the marker last.
-        files.sort_by_key(|p| p.file_name().is_some_and(|n| n == QUERY_MARKER));
-        for path in files {
-            fs::remove_file(&path).map_err(|e| format!("Remove {}: {e}", path.display()))?;
-        }
-        fs::remove_dir(&dir).map_err(|e| format!("Remove {}: {e}", dir.display()))?;
-        removed += 1;
+        removed += usize::from(discard_captures(&dir));
         if removed >= 8 {
             break;
         }
     }
-    Ok(removed)
+    Ok(removed + pairs)
 }
 
 fn valid_query_name(name: &str) -> bool {
-    let Some(rest) = name.strip_prefix("desktop-query-") else {
-        return false;
-    };
-    let Some((pid, nonce)) = rest.split_once('-') else {
-        return false;
-    };
-    !pid.is_empty()
-        && !nonce.is_empty()
-        && pid.bytes().all(|b| b.is_ascii_digit())
-        && nonce.bytes().all(|b| b.is_ascii_digit())
+    has_pid_nonce(name, "desktop-query-")
 }
 
 /// Cache records are created only after the complete payload was verified.
@@ -779,13 +817,37 @@ mod tests {
             fs::write(dir.join("discovery.ps1"), b"test").unwrap();
         }
         let snapshot = serde_json::json!({"desktop_observation":"distro_stopped_native_not_observed","vm_query_error":null,"guest":{"state":"not_queried"},"unresolved_native_hosts":[],"native_hosts":[]});
-        mark_status_complete(&good, &snapshot);
-        mark_status_complete(&unknown, &snapshot);
+        assert!(clean_observation(&snapshot));
+        let mut stopped = snapshot.clone();
+        stopped["distribution"]["running"] = serde_json::json!(false);
+        stopped["vm_query_error"] = serde_json::json!("Distribution is stopped");
+        assert!(clean_observation(&stopped));
+        stopped["vm_query_error"] = serde_json::json!("WSL VM query failed");
+        assert!(!clean_observation(&stopped));
+        for dir in [&good, &unknown] {
+            fs::write(
+                dir.join(QUERY_MARKER),
+                b"WSX status query completed, schema 1\n",
+            )
+            .unwrap();
+        }
         fs::write(unknown.join("user-data.txt"), b"keep").unwrap();
-        mark_status_complete(
-            &failed,
-            &serde_json::json!({"desktop_observation":"failed_retained"}),
-        );
+        assert!(!discard_captures(&unknown));
+        fs::write(failed.join("guest-protocol-v2-123.stderr"), b"failure").unwrap();
+        assert!(!discard_captures(&failed));
+        let mut live = snapshot.clone();
+        live["desktop_observation"] = serde_json::json!("native_running");
+        live["native_hosts"] = serde_json::json!([{"lifecycle":"native_running"}]);
+        assert!(clean_observation(&live));
+        live["guest"]["state"] = serde_json::json!("query_failed");
+        assert!(!clean_observation(&live));
+        let fresh = parent.join("desktop-query-7-8");
+        fs::create_dir(&fresh).unwrap();
+        fs::write(fresh.join("guest-protocol-v2-123.stdout"), b"ok").unwrap();
+        fs::write(fresh.join("guest-profile-124.stdout"), b"ok").unwrap();
+        fs::write(fresh.join("guest-bootstrap-v2-125.pid"), b"42").unwrap();
+        assert!(discard_captures(&fresh));
+        assert!(!fresh.exists());
         let timestamp = now().unwrap();
         let old = UNIX_EPOCH + Duration::from_secs(timestamp - 8 * DAY);
         for dir in [&good, &unknown] {
@@ -796,7 +858,23 @@ mod tests {
                 .set_times(fs::FileTimes::new().set_modified(old))
                 .unwrap();
         }
+        let graphics = parent.join("install-graphics-1-2");
+        fs::create_dir(&graphics).unwrap();
+        fs::write(graphics.join("opaque-query.exe"), b"probe").unwrap();
+        fs::write(graphics.join("opaque-image-query-123.stderr"), b"").unwrap();
+        assert!(discard_captures(&graphics));
+        let output = parent.join("wsl-discovery-1-2.utf16");
+        let error = output.with_extension("stderr");
+        fs::write(&output, b"a\0").unwrap();
+        fs::write(&error, b"").unwrap();
         assert_eq!(cleanup_queries(&parent, timestamp).unwrap(), 1);
+        assert!(output.exists() && error.exists());
+        let future = timestamp + 8 * DAY;
+        fs::write(&error, b"failed").unwrap();
+        assert_eq!(cleanup_queries(&parent, future).unwrap(), 0);
+        fs::write(&error, b"").unwrap();
+        assert_eq!(cleanup_queries(&parent, future).unwrap(), 1);
+        assert!(!output.exists() && !error.exists());
         assert!(!good.exists());
         assert!(unknown.join("user-data.txt").exists());
         assert!(failed.exists());

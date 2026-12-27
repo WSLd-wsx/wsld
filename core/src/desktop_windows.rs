@@ -662,6 +662,7 @@ pub(crate) fn install_graphics_preflight() -> Result<(), String> {
         .is_ok_and(|image| image["linear_bgra8"] == true && image["linear_rgba8"] == true)
     {
         eprintln!("Graphics capability precheck: zero-copy image requirements observed; final admission occurs at desktop startup.");
+        crate::cleanup::discard_captures(&dir);
         return Ok(());
     }
     let opaque =
@@ -670,6 +671,7 @@ pub(crate) fn install_graphics_preflight() -> Result<(), String> {
         .map(|result| result["staging_necessary_conditions_observed"] == true);
     let path = crate::install_preflight::graphics_decision(opaque, staging)?;
     eprintln!("Graphics capability precheck: {path} requirements observed; final admission occurs at desktop startup.");
+    crate::cleanup::discard_captures(&dir);
     Ok(())
 }
 

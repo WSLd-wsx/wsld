@@ -68,7 +68,7 @@ fn native_log_path(session: &Path, executable: &Path, instance: &str) -> PathBuf
     ))
 }
 
-fn query_directory(root: &Path) -> Result<PathBuf, String> {
+fn query_directory(root: &Path, discovery: bool) -> Result<PathBuf, String> {
     crate::candidate::reject_reparse(root)?;
     let diagnostics = root.join("diagnostics");
     crate::candidate::reject_reparse(&diagnostics)?;
@@ -79,10 +79,12 @@ fn query_directory(root: &Path) -> Result<PathBuf, String> {
         .as_nanos();
     let dir = diagnostics.join(format!("desktop-query-{}-{nonce}", std::process::id()));
     fs::create_dir(&dir).map_err(|e| e.to_string())?;
-    write_new(
-        &dir.join("discovery.ps1"),
-        include_bytes!("platform/desktop-discovery.ps1"),
-    )?;
+    if discovery {
+        write_new(
+            &dir.join("discovery.ps1"),
+            include_bytes!("platform/desktop-discovery.ps1"),
+        )?;
+    }
     Ok(dir)
 }
 
@@ -422,7 +424,7 @@ fn live_status(snapshot: &Value) -> Option<&'static str> {
 
 pub(super) fn candidate_live_status(distro: &str, record: &Value) -> Option<&'static str> {
     let root = crate::store::data_root().ok()?;
-    let dir = query_directory(&root).ok()?;
+    let dir = query_directory(&root, true).ok()?;
     let status = snapshot(&root, &dir, distro, Observation::Full).ok()?;
     let host = &status["native_hosts"][0];
     if record["pid"] != host["pid"]
@@ -432,7 +434,11 @@ pub(super) fn candidate_live_status(distro: &str, record: &Value) -> Option<&'st
     {
         return None;
     }
-    live_status(&status)
+    let state = live_status(&status)?;
+    if state == "native_running" {
+        crate::cleanup::discard_captures(&dir);
+    }
+    Some(state)
 }
 
 // Select the newest recorded lifetime before looking for retirement evidence.
@@ -619,7 +625,15 @@ fn terminate_registration(name: &str, guid: &str, dir: &Path) -> Result<Value, S
             ));
         }
     }
-    Ok(json!({"distro_name":name,"diagnostics":dir}))
+    let mut result = json!({"distro_name":name,"diagnostics":dir});
+    finish_query(dir, &mut result);
+    Ok(result)
+}
+
+fn finish_query(dir: &Path, result: &mut Value) {
+    if crate::cleanup::discard_captures(dir) {
+        result["diagnostics"] = Value::Null;
+    }
 }
 
 pub(crate) fn execute(distro: &str, command: DesktopCommand) -> Result<Value, String> {
@@ -632,32 +646,14 @@ pub(crate) fn execute_bound(
     expected_guid: Option<&str>,
 ) -> Result<Value, String> {
     let root = crate::store::data_root()?;
-    let dir = query_directory(&root)?;
     if command == DesktopCommand::Status {
-        let mut result = snapshot(&root, &dir, distro, Observation::Full);
-        if let Ok(snapshot) = &mut result {
-            reconcile_status(&root, snapshot);
-            if crate::cleanup::mark_status_complete(&dir, snapshot) {
-                // Only a fully observed, stopped query is disposable. Leave all
-                // failures and uncertain evidence in the persistent directory.
-                let moved = (|| -> Result<PathBuf, String> {
-                    let parent = crate::candidate::temporary_root(&root)?.join("diagnostics");
-                    crate::candidate::reject_reparse(&parent)?;
-                    fs::create_dir_all(&parent).map_err(|e| e.to_string())?;
-                    crate::candidate::reject_reparse(&parent)?;
-                    let target = parent.join(dir.file_name().ok_or("Missing query name")?);
-                    if target.try_exists().map_err(|e| e.to_string())? {
-                        return Err("Temporary query already exists".into());
-                    }
-                    crate::candidate::move_no_replace(&dir, &target)?;
-                    Ok(target)
-                })();
-                if let Ok(target) = moved {
-                    snapshot["diagnostics"] = json!(target);
-                }
-            }
+        let dir = query_directory(&root, true)?;
+        let mut status = snapshot(&root, &dir, distro, Observation::Full)?;
+        reconcile_status(&root, &mut status);
+        if crate::cleanup::clean_observation(&status) {
+            finish_query(&dir, &mut status);
         }
-        return result;
+        return Ok(status);
     }
     // Find the lock identity without performing a full Guest/Host discovery
     // twice. The authoritative snapshot is still taken after acquiring it.
@@ -674,6 +670,7 @@ pub(crate) fn execute_bound(
         return Err("The WSL registration changed; refresh the list".into());
     }
     let _lock = crate::platform::desktop_lock::Lock::acquire(&registration_id)?;
+    let dir = query_directory(&root, true)?;
     let terminate = command == DesktopCommand::Terminate;
     let current = snapshot(
         &root,
@@ -723,10 +720,10 @@ pub(crate) fn execute_bound(
         } else {
             json!({"skipped":"Distro is stopped; no Guest was started"})
         };
-        return Ok(
-            json!({"distro_name":item.registration,"compatibility":plan,"runtime":runtime,
-            "runtime_verified":true,"guest":guest,"desktop_acceptance":false,"diagnostics":dir}),
-        );
+        let mut result = json!({"distro_name":item.registration,"compatibility":plan,"runtime":runtime,
+            "runtime_verified":true,"guest":guest,"desktop_acceptance":false,"diagnostics":dir});
+        finish_query(&dir, &mut result);
+        return Ok(result);
     }
     let hosts = current["native_hosts"]
         .as_array()
@@ -781,6 +778,9 @@ pub(crate) fn execute_bound(
             result["reason"] = json!(
                 "No verified live Native Host observed; absence does not prove GPU retirement"
             );
+            if crate::cleanup::clean_observation(&result) {
+                finish_query(&dir, &mut result);
+            }
             return Ok(result);
         };
         if host["registration_binding"] != "matched" {
@@ -814,6 +814,7 @@ pub(crate) fn execute_bound(
         result["distro_name"] = current["distribution"]["name"].clone();
         result["native_retirement_confirmed"] = json!(false);
         result["diagnostics"] = json!(dir);
+        finish_query(&dir, &mut result);
         return Ok(result);
     }
     if command == DesktopCommand::Launch {
@@ -838,10 +839,10 @@ pub(crate) fn execute_bound(
             let window =
                 crate::platform::display::Window::open(pid, field(host, "creation_filetime")?)?;
             window.attach_view()?;
-            return Ok(
-                json!({"distro_name":distro,"view_attached":true,"native":host,
-                "new_host_created":false,"guest_session_restarted":false,"diagnostics":dir}),
-            );
+            let mut result = json!({"distro_name":distro,"view_attached":true,"native":host,
+                "new_host_created":false,"guest_session_restarted":false,"diagnostics":dir});
+            finish_query(&dir, &mut result);
+            return Ok(result);
         }
     }
     if !hosts.is_empty() {
@@ -959,6 +960,8 @@ pub(crate) fn execute_bound(
         {
             result["installation_id"] = id;
         }
+        // The returned diagnostics belong to the separate desktop session.
+        crate::cleanup::discard_captures(&dir);
         Ok(result)
     } else {
         unreachable!()
@@ -1042,12 +1045,12 @@ pub(crate) fn initialize_owned(
         )?;
     }
     drop(store);
-    let dir = query_directory(&root)?;
     let current = find()?;
     if current.guid != registration.guid || current.disk != registration.disk {
         return Err("WSL registration changed before first launch".into());
     }
     let plan = import_compatibility(&item, &registration.guid)?;
+    let dir = query_directory(&root, false)?;
     ensure_initialized(&registration.name, &dir, &plan)?;
     let current = find()?;
     if current.guid != registration.guid || current.disk != registration.disk {
@@ -1055,6 +1058,7 @@ pub(crate) fn initialize_owned(
             "WSL registration changed during initialization; inspect retained diagnostics".into(),
         );
     }
+    crate::cleanup::discard_captures(&dir);
     Ok(())
 }
 
@@ -1173,7 +1177,7 @@ mod tests {
         // Exercise the actual discovery branch without starting a WSL distribution.
         let root = std::env::temp_dir().join(format!("wsx-discovery-{}", std::process::id()));
         fs::create_dir(&root).unwrap();
-        let dir = query_directory(&root).unwrap();
+        let dir = query_directory(&root, true).unwrap();
         let script = include_str!("platform/desktop-discovery.ps1");
         let (_, discovery) = script
             .split_once("if($request.action -ne 'discover')")
@@ -1219,7 +1223,12 @@ if($request.action -ne 'discover')"#;
                 usize::from(allow_vm)
             );
         }
-        fs::remove_dir_all(root).unwrap();
+        let mut reply = json!({"diagnostics":dir});
+        finish_query(&dir, &mut reply);
+        assert!(reply["diagnostics"].is_null());
+        assert!(!dir.exists());
+        fs::remove_dir(root.join("diagnostics")).unwrap();
+        fs::remove_dir(root).unwrap();
     }
 
     #[test]
