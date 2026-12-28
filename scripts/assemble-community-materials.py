@@ -31,8 +31,9 @@ def adapter_checks(product, component):
                  if name.startswith('runtime/' + prefix)}
     expected = {prefix + mode + '/' + name for mode in ('hyprland', 'plasma')
                 for name in ('manifest.json', 'wsx-guest')}
-    if any(name.startswith(prefix + 'cosmic/') for name in delivered):
-        expected.update((prefix + 'cosmic/manifest.json', prefix + 'cosmic/wsx-guest'))
+    for mode in ('cosmic', 'xfce'):
+        if any(name.startswith(prefix + mode + '/') for name in delivered):
+            expected.update((prefix + mode + '/manifest.json', prefix + mode + '/wsx-guest'))
     expected.update(name for name in delivered if name.startswith(prefix + 'mutter/'))
     if delivered != expected or {name for name in product if name.startswith(prefix)} != expected:
         raise ValueError('Guest adapter file set differs from the runtime')

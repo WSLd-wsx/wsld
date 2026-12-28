@@ -1,6 +1,6 @@
 param([string]$Toolchain, [Parameter(Mandatory=$true)][string]$Evidence, [switch]$Acceptance,
       [Parameter(Mandatory=$true)][string[]]$GraphicsReference,
-      [string]$GuestAdapterCatalog, [string]$HyprlandAdapter, [string]$PlasmaAdapter, [string]$MutterAdapter, [string]$CosmicAdapter,
+      [string]$GuestAdapterCatalog, [string]$HyprlandAdapter, [string]$PlasmaAdapter, [string]$MutterAdapter, [string]$CosmicAdapter, [string]$XfceAdapter,
       [string]$GuestAdapterNotices, [string]$GraphicsProductDirectory, [string]$GraphicsRuntimeCatalog,
       [switch]$DiagnosticSimulateOpaqueUnavailable)
 $ErrorActionPreference = 'Stop'
@@ -52,15 +52,16 @@ try {
         }
         $catalogPath = (Resolve-Path -LiteralPath $GuestAdapterCatalog).ProviderPath
         $catalog = Get-Content -LiteralPath $catalogPath -Raw | ConvertFrom-Json
-        if ($catalog.schema_version -ne 1 -or @($catalog.adapters).Count -eq 0 -or @($catalog.adapters).Count -gt 4) { throw 'Invalid Guest adapter catalog' }
+        if ($catalog.schema_version -ne 1 -or @($catalog.adapters).Count -eq 0 -or @($catalog.adapters).Count -gt 5) { throw 'Invalid Guest adapter catalog' }
         foreach ($entry in $catalog.adapters) {
             $name = $entry.implementation
-            if ($name -cnotin @('hyprland','plasma','mutter','cosmic') -or $guestBundles.ContainsKey($name) -or $entry.manifest_sha256 -cnotmatch '^[0-9a-f]{64}$') { throw 'Invalid Guest adapter catalog entry' }
+            if ($name -cnotin @('hyprland','plasma','mutter','cosmic','xfce') -or $guestBundles.ContainsKey($name) -or $entry.manifest_sha256 -cnotmatch '^[0-9a-f]{64}$') { throw 'Invalid Guest adapter catalog entry' }
             $source = switch -CaseSensitive ($name) {
                 'hyprland' { $HyprlandAdapter }
                 'plasma' { $PlasmaAdapter }
                 'mutter' { $MutterAdapter }
                 'cosmic' { $CosmicAdapter }
+                'xfce' { $XfceAdapter }
             }
             if (-not $source) { throw "Missing Guest adapter bundle: $name" }
             $source = (Resolve-Path -LiteralPath $source).ProviderPath
@@ -85,9 +86,9 @@ try {
             $guestBundles[$name] = $source
             $guestFiles[$name] = $expectedFiles
         }
-        if (($HyprlandAdapter -and -not $guestBundles.ContainsKey('hyprland')) -or ($PlasmaAdapter -and -not $guestBundles.ContainsKey('plasma')) -or ($CosmicAdapter -and -not $guestBundles.ContainsKey('cosmic')) -or ($MutterAdapter -and -not $guestBundles.ContainsKey('mutter'))) { throw 'Adapter bundle is absent from the catalog' }
+        if (($HyprlandAdapter -and -not $guestBundles.ContainsKey('hyprland')) -or ($PlasmaAdapter -and -not $guestBundles.ContainsKey('plasma')) -or ($XfceAdapter -and -not $guestBundles.ContainsKey('xfce')) -or ($CosmicAdapter -and -not $guestBundles.ContainsKey('cosmic')) -or ($MutterAdapter -and -not $guestBundles.ContainsKey('mutter'))) { throw 'Adapter bundle is absent from the catalog' }
         $env:WSX_GUEST_ADAPTER_CATALOG = $catalogPath
-    } elseif ($HyprlandAdapter -or $PlasmaAdapter -or $MutterAdapter -or $CosmicAdapter -or $GuestAdapterNotices -or $env:WSX_GUEST_ADAPTER_CATALOG) {
+    } elseif ($HyprlandAdapter -or $PlasmaAdapter -or $MutterAdapter -or $CosmicAdapter -or $XfceAdapter -or $GuestAdapterNotices -or $env:WSX_GUEST_ADAPTER_CATALOG) {
         throw 'Guest adapter bundles require an explicit catalog build argument'
     }
     $licenseInventory = Get-Content 'licenses\dependency-inventory.json' -Raw | ConvertFrom-Json

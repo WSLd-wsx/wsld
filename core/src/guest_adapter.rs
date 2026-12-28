@@ -29,7 +29,7 @@ const MUTTER_FILES: &[&str] = &[
 fn adapter_files(implementation: &str, schema: u32) -> Result<&'static [&'static str], String> {
     match (implementation, schema) {
         ("hyprland" | "plasma", 1) => Ok(&FILES),
-        ("hyprland" | "plasma" | "cosmic", 2) => Ok(&NATIVE_FILES),
+        ("hyprland" | "plasma" | "cosmic" | "xfce", 2) => Ok(&NATIVE_FILES),
         ("mutter", 1) => Ok(MUTTER_FILES),
         _ => Err("Unsupported adapter contract".into()),
     }
@@ -424,7 +424,7 @@ mod tests {
     use super::*;
     #[test]
     fn adapter_selection_is_bound_to_verified_profile_bytes() {
-        for name in ["mutter", "hyprland", "plasma", "cosmic"] {
+        for name in ["mutter", "hyprland", "plasma", "cosmic", "xfce"] {
             let raw = format!("{{\"schema_version\":1,\"implementation\":\"{name}\"}}\n");
             let sha = digest(raw.as_bytes());
             assert_eq!(
@@ -476,6 +476,8 @@ mod tests {
         .unwrap();
         assert!(catalog_allows(&catalog, "mutter", &pin).is_ok());
         assert!(verify(&raw, &pin, "mutter", &files).is_ok());
+        assert!(adapter_files("xfce", 1).is_err());
+        assert_eq!(adapter_files("xfce", 2).unwrap(), NATIVE_FILES);
         assert!(adapter_files("cosmic", 1).is_err());
         assert_eq!(adapter_files("cosmic", 2).unwrap(), NATIVE_FILES);
         assert!(adapter_files("mutter", 2).is_err());

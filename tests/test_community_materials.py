@@ -11,6 +11,7 @@ class CommunityAdapterTests(unittest.TestCase):
         product = {f'guest-adapters/{mode}/{name}' for mode in ('hyprland', 'plasma')
                    for name in ('manifest.json', 'wsx-guest')}
         for optional in (set(), {'guest-adapters/mutter/manifest.json', 'guest-adapters/mutter/session.py'},
+                         {'guest-adapters/xfce/manifest.json', 'guest-adapters/xfce/wsx-guest'},
                          {'guest-adapters/cosmic/manifest.json', 'guest-adapters/cosmic/wsx-guest'}):
             product.update(optional)
             mapping = {name: 'runtime/' + name for name in product}

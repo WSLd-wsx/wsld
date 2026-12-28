@@ -54,11 +54,11 @@ foreach ($entry in $runtime.bundles) {
     }
 }
 $adapters = Get-Content -LiteralPath $GuestAdapterCatalog -Raw | ConvertFrom-Json
-if ($adapters.schema_version -ne 1 -or @($adapters.adapters).Count -notin @(2,3,4)) { throw 'Invalid Guest adapter catalog' }
+if ($adapters.schema_version -ne 1 -or @($adapters.adapters).Count -notin @(2,3,4,5)) { throw 'Invalid Guest adapter catalog' }
 $seen = @{}
 foreach ($entry in $adapters.adapters) {
     $implementation = $entry.implementation
-    if ($implementation -cnotin @('hyprland','plasma','mutter','cosmic') -or $seen.ContainsKey($implementation) -or $entry.manifest_sha256 -cnotmatch '^[0-9a-f]{64}$') { throw 'Invalid Guest adapter catalog entry' }
+    if ($implementation -cnotin @('hyprland','plasma','mutter','cosmic','xfce') -or $seen.ContainsKey($implementation) -or $entry.manifest_sha256 -cnotmatch '^[0-9a-f]{64}$') { throw 'Invalid Guest adapter catalog entry' }
     $seen[$implementation] = $true
     $dir = Join-Path $RuntimePackage "guest-adapters\$implementation"
     $manifest = Verify-Manifest $dir 'manifest.json' $entry.manifest_sha256
