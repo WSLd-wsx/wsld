@@ -119,17 +119,30 @@ fn stable_catalog(
         let Some(tag) = release["tag_name"].as_str() else {
             continue;
         };
-        let Ok(request) = Request::parse(tag) else {
+        if !tag
+            .get(..4)
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case("WSX-"))
+        {
             continue;
-        };
-        let Some(version) = request.version else {
-            continue;
+        }
+        let (distribution, version) = match Request::parse(tag) {
+            Ok(Request {
+                distribution,
+                version: Some(version),
+            }) => (distribution, version),
+            result => {
+                let reason = result
+                    .err()
+                    .unwrap_or_else(|| "Missing release version".into());
+                rejected.push(serde_json::json!({"tag":tag,"reason":format!("{reason}. Check for a WSX update.")}));
+                continue;
+            }
         };
         if !seen.insert(tag.to_owned()) {
             return Err("Duplicate release tag in catalog".into());
         }
         match admit(&release) {
-            Ok(()) => items.push(serde_json::json!({"distribution_id": request.distribution, "version": version, "tag": tag})),
+            Ok(()) => items.push(serde_json::json!({"distribution_id": distribution, "version": version, "tag": tag})),
             Err(error) => rejected.push(serde_json::json!({"tag":tag,"reason":error})),
         }
     }
@@ -326,6 +339,64 @@ mod tests {
         let selected = choices("wsx-cachyos-261123", Channel::Stable, &rows).unwrap();
         assert_eq!(selected.len(), 1);
         assert_eq!(selected[0]["tag_name"], stable);
+    }
+
+    #[test]
+    fn kali_orders_point_releases_and_validates_legacy_weeks() {
+        let versions = [
+            "2026-W53",
+            "2026.4",
+            "2026.4-123",
+            "2026.4a",
+            "2026.10",
+            "2027.1",
+        ];
+        let orders = versions.map(|v| catalog::order_for("WSX-kali", v).unwrap());
+        assert!(orders.windows(2).all(|pair| pair[0] < pair[1]));
+        for bad in [
+            "2025-W53",
+            "2026-W00",
+            "2026-W01-0",
+            "2026.0",
+            "2026.04",
+            "2026.4-0",
+            "2026.4-r1",
+            "2026.4aa",
+            "26.4",
+            "2026.4.1",
+        ] {
+            assert!(Request::parse(&format!("WSX-Kali-{bad}")).is_err(), "{bad}");
+        }
+        let rows = ["2026.4", "2026.10", "2026.4a"]
+            .map(|v| json!({"tag_name":format!("WSX-Kali-{v}"),"draft":false,"prerelease":false}));
+        assert_eq!(
+            choices("wsx-kali", Channel::Stable, &rows).unwrap()[0]["tag_name"],
+            "WSX-Kali-2026.10"
+        );
+    }
+
+    #[test]
+    fn unsupported_stable_tags_are_reported_without_admitting_them() {
+        let rows = [
+            "WSX-Kali-2026.4",
+            "WSX-Future-1",
+            "WSX-Kali-2026.04",
+            "WSX-Kali",
+            "other",
+        ]
+        .map(|tag| json!({"tag_name":tag,"draft":false,"prerelease":false}));
+        let result = stable_catalog(rows.into(), |row| {
+            assert_eq!(row["tag_name"], "WSX-Kali-2026.4");
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(result["releases"][0]["distribution_id"], "WSX-kali");
+        assert_eq!(result["rejected"].as_array().unwrap().len(), 3);
+        assert_eq!(result["rejected"][0]["tag"], "WSX-Future-1");
+        assert!(result["rejected"][0]["reason"]
+            .as_str()
+            .unwrap()
+            .contains("WSX update"));
     }
 
     #[test]

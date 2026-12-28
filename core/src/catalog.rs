@@ -8,7 +8,7 @@ use std::{
     io::Read,
     path::{Component, Path},
 };
-pub(crate) const DISTROS: [&str; 7] = [
+pub(crate) const DISTROS: [&str; 8] = [
     "WSX-cachyos-plasma",
     "WSX-omarchy",
     "WSX-ubuntu",
@@ -16,6 +16,7 @@ pub(crate) const DISTROS: [&str; 7] = [
     "WSX-fedora-workstation",
     "WSX-nixos",
     "WSX-popos",
+    "WSX-kali",
 ];
 const CACHYOS_ISO_PREFIX: &str = "WSX-CachyOS";
 #[derive(Debug, PartialEq, Eq)]
@@ -41,7 +42,10 @@ impl Request {
                 });
             }
             if let Some(version) = version_suffix(input, distro) {
-                let version = version.to_ascii_lowercase();
+                let mut version = version.to_ascii_lowercase();
+                if distro == "WSX-kali" && version.get(4..6) == Some("-w") {
+                    version.replace_range(5..6, "W");
+                }
                 order_for(distro, &version)?;
                 return Ok(Self {
                     distribution: distro.into(),
@@ -102,7 +106,58 @@ pub(crate) fn semver(value: &str) -> Result<[u64; 3], String> {
     }
     Ok([numeric(items[0])?, numeric(items[1])?, numeric(items[2])?])
 }
+fn kali_point(value: &str) -> Result<[u64; 3], String> {
+    let (year, point) = value.split_once('.').ok_or("Expected Kali YYYY.POINT")?;
+    let (point, letter) = match point.as_bytes().last().copied() {
+        Some(c @ b'a'..=b'z') => (&point[..point.len() - 1], u64::from(c - b'a' + 1)),
+        _ => (point, 0),
+    };
+    let year = numeric(year)?;
+    let point = numeric(point)?;
+    if !(2000..=2099).contains(&year) || point == 0 {
+        return Err("Invalid Kali Live ISO release".into());
+    }
+    Ok([year, point, letter])
+}
+
+fn kali_order(value: &str) -> Result<[u64; 4], String> {
+    let (base, run) = match value.rsplit_once('-') {
+        Some((_, week)) if week.starts_with('W') => (value, 0),
+        Some((base, run)) => {
+            let run = numeric(run)?;
+            if run == 0 {
+                return Err("Kali run ID must be positive".into());
+            }
+            (base, run)
+        }
+        None => (value, 0),
+    };
+    // Historical ISO weeks sort below point releases in the same year.
+    if let Some((year, week)) = base.split_once("-W") {
+        let year = numeric(year)?;
+        if !(2000..=2099).contains(&year)
+            || week.len() != 2
+            || !week.bytes().all(|c| c.is_ascii_digit())
+        {
+            return Err("Expected Kali YYYY-Www".into());
+        }
+        let week = week.parse::<u64>().map_err(|_| "Invalid Kali week")?;
+        let prev = year - 1;
+        let jan1 = (prev + prev / 4 - prev / 100 + prev / 400) % 7; // Monday = 0
+        let long = jan1 == 3 || (jan1 == 2 && year % 4 == 0);
+        if !(1..=52 + u64::from(long)).contains(&week) {
+            return Err("Invalid Kali ISO week".into());
+        }
+        return Ok([year, 0, week, run]);
+    }
+    let [year, point, letter] = kali_point(base)?;
+    Ok([year, point, letter, run])
+}
+
 pub(crate) fn order_for(distro: &str, value: &str) -> Result<[u64; 4], String> {
+    if distro == "WSX-kali" {
+        return kali_order(value);
+    }
     if distro == "WSX-cachyos-plasma" {
         if let Some(order) = cachyos_iso_order(value) {
             return Ok(order);
@@ -161,6 +216,9 @@ pub(crate) fn order_for(distro: &str, value: &str) -> Result<[u64; 4], String> {
     Ok([numeric(major)?, minor, patch, revision])
 }
 pub(crate) fn rolling_image(distribution: &str, version: &str) -> bool {
+    if distribution == "WSX-kali" {
+        return kali_order(version).is_ok_and(|order| order[3] == 0);
+    }
     !version.contains('-')
         && (matches!(
             distribution,
@@ -171,6 +229,7 @@ pub(crate) fn rolling_image(distribution: &str, version: &str) -> bool {
 pub(crate) fn image_tag(distribution: &str, version: &str) -> String {
     let prefix = match distribution {
         "WSX-cachyos-plasma" if cachyos_iso_order(version).is_some() => CACHYOS_ISO_PREFIX,
+        "WSX-kali" => "WSX-Kali",
         "WSX-nixos" => "WSX-NixOS",
         "WSX-fedora-workstation" => "WSX-Fedora-Workstation",
         "WSX-debian" => "WSX-Debian",
@@ -259,12 +318,22 @@ pub(crate) fn validate_manifest(m: &Value) -> Result<(), String> {
     let v = order_for(distro, version)?;
     let upstream = version.split_once('-').map_or(version, |(base, _)| base);
     let revision = size(m, "wsx_revision")?;
-    if (version.contains("-r") && revision != v[3])
+    let format = field(m, "archive_format")?;
+    if distro == "WSX-kali" {
+        let iso = field(m, "upstream_release")?;
+        kali_point(iso)?;
+        if (v[1] != 0 && iso != upstream)
+            || (v[3] != 0 && revision != v[3])
+            || format != "tar.xz"
+            || m["graphics_stack"] != "kali-system"
+        {
+            return Err("Invalid Kali Live image contract".into());
+        }
+    } else if (version.contains("-r") && revision != v[3])
         || field(m, "upstream_release")?.trim_start_matches('v') != upstream
     {
         return Err("Manifest version components disagree".into());
     }
-    let format = field(m, "archive_format")?;
     if distro == "WSX-popos"
         && ((v[3] != 0 && revision != v[3])
             || format != "tar.xz"
@@ -308,9 +377,12 @@ pub(crate) fn validate_manifest(m: &Value) -> Result<(), String> {
         return Err("Invalid commit: build_commit".into());
     }
     let (requires_image_digest, requires_upstream_commit) = match distro {
-        "WSX-ubuntu" | "WSX-debian" | "WSX-fedora-workstation" | "WSX-popos" | "WSX-nixos" => {
-            (true, false)
-        }
+        "WSX-ubuntu"
+        | "WSX-debian"
+        | "WSX-fedora-workstation"
+        | "WSX-popos"
+        | "WSX-nixos"
+        | "WSX-kali" => (true, false),
         "WSX-cachyos-plasma" if cachyos_iso_order(version).is_some() => (true, false),
         "WSX-omarchy" => (!version.contains("-r"), true),
         _ => (false, true),
@@ -680,6 +752,7 @@ pub fn distributions() -> Value {
         {"id":"WSX-omarchy","ordering":"numeric MAJOR.MINOR[.PATCH][-rREVISION|-RUN_ID]","installation":"requires verified public compatibility"},
         {"id":"WSX-cachyos-plasma","ordering":"snapshot YYYY.M.D[-rREVISION] or ISO YYMMDD[-RUN_ID]","installation":"latest blocked: rolling version policy unresolved"},
         {"id":"WSX-popos","ordering":"Pop!_OS YY.MM[-RUN_ID]","installation":"requires verified public compatibility"},
+        {"id":"WSX-kali","ordering":"Kali YYYY.POINT[letter] or legacy YYYY-Www, optional -RUN_ID","installation":"requires verified public compatibility"},
         {"id":"WSX-nixos","ordering":"NixOS YY.MM[-RUN_ID]","installation":"requires verified public compatibility"},
         {"id":"WSX-fedora-workstation","ordering":"Fedora Workstation RELEASE[-RUN_ID]","installation":"requires verified public compatibility"},
         {"id":"WSX-debian","ordering":"Debian MAJOR.MINOR.PATCH[-RUN_ID]","installation":"requires verified public compatibility"},

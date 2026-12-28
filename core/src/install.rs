@@ -253,6 +253,49 @@ mod tests {
             "wsl_boot":"passed","gpu_first_frame":"passed","desktop":"passed","stability":"not_run"}})
     }
     #[test]
+    fn kali_live_manifest_binds_iso_run_and_archive() {
+        let mut release = manifest();
+        release.as_object_mut().unwrap().remove("upstream_commit");
+        release["distribution_id"] = "WSX-kali".into();
+        release["upstream_release"] = "2026.4".into();
+        release["upstream_image_sha256"] = "b".repeat(64).into();
+        release["archive_format"] = "tar.xz".into();
+        release["graphics_stack"] = "kali-system".into();
+        release["wsx_revision"] = 52238121251_u64.into();
+        for (version, channel) in [
+            ("2026-W52", Channel::Stable),
+            ("2026.4", Channel::Stable),
+            ("2026.4-52238121251", Channel::PreRelease),
+        ] {
+            let tag = format!("WSX-Kali-{version}");
+            assert_eq!(distro_name(&tag, channel).unwrap(), tag);
+            assert_eq!(
+                crate::catalog::rolling_image("WSX-kali", version),
+                channel == Channel::Stable
+            );
+            release["image_version"] = version.into();
+            release["asset_name"] = format!("{tag}-x86_64.rootfs.tar.xz").into();
+            admit_manifest(&tag, channel, &release).unwrap();
+            for (key, value) in [
+                ("graphics_stack", "debian-system"),
+                ("upstream_image_sha256", "bad"),
+                ("upstream_release", "2026.04"),
+                ("asset_name", "other.tar.xz"),
+                ("archive_format", "tar.zst"),
+            ] {
+                let mut invalid = release.clone();
+                invalid[key] = value.into();
+                assert!(admit_manifest(&tag, channel, &invalid).is_err(), "{key}");
+            }
+        }
+        release["upstream_release"] = "2026.3".into();
+        assert!(crate::catalog::validate_manifest(&release).is_err());
+        release["upstream_release"] = "2026.4".into();
+        release["wsx_revision"] = 12.into();
+        assert!(crate::catalog::validate_manifest(&release).is_err());
+    }
+
+    #[test]
     fn popos_stable_and_prerelease_keep_the_iso_identity() {
         let mut release = manifest();
         release.as_object_mut().unwrap().remove("upstream_commit");
