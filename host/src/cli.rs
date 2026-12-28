@@ -184,13 +184,14 @@ pub fn execute(args: &[String]) -> Result<(), String> {
         }
         [s] if s == "list" || s == "status" => println!("{}", wsx_core::inventory()?),
         _ if is_online_list(args) => {
+            let executable = std::env::current_exe().map_err(|e| e.to_string())?;
+            let launcher = executable.file_name().and_then(|name| name.to_str()).ok_or("Invalid executable name")?;
             let result = wsx_core::release::online()?;
             println!("{:<28} {:<20} INSTALL COMMAND", "DISTRIBUTION", "VERSION");
             for row in result["releases"].as_array().ok_or("Invalid release catalog")? {
-                let id = row["distribution_id"].as_str().ok_or("Invalid distribution")?;
                 let version = row["version"].as_str().ok_or("Invalid version")?;
                 let tag = row["tag"].as_str().ok_or("Invalid tag")?;
-                println!("{id:<28} {version:<20} wsld.exe --install {tag}");
+                println!("{}", online_row(launcher, tag, version)?);
             }
             for row in result["rejected"].as_array().ok_or("Invalid release catalog")? {
                 eprintln!("Unavailable {}: {}", row["tag"].as_str().unwrap_or("unknown"), row["reason"].as_str().unwrap_or("unknown error"));
@@ -250,6 +251,16 @@ fn local_list_mode(args: &[String]) -> Option<bool> {
         [a, b] if (is_list(a) && is_verbose(b)) || (is_verbose(a) && is_list(b)) => Some(true),
         _ => None,
     }
+}
+
+fn online_row(launcher: &str, tag: &str, version: &str) -> Result<String, String> {
+    let name = tag
+        .get(..tag.len().saturating_sub(version.len()))
+        .and_then(|prefix| prefix.strip_suffix('-'))
+        .ok_or("Invalid release tag")?;
+    Ok(format!(
+        "{name:<28} {version:<20} {launcher} --install {tag}"
+    ))
 }
 
 fn is_online_list(args: &[String]) -> bool {
@@ -337,6 +348,23 @@ fn parse_install(
 mod tests {
     use super::*;
     use wsx_core::release::Channel;
+
+    #[test]
+    fn online_rows_preserve_tag_spelling_and_launcher() {
+        for launcher in ["wsx.exe", "wsld.exe"] {
+            for (name, version) in [
+                ("WSX-CachyOS", "261123"),
+                ("WSX-Fedora-Workstation", "45"),
+                ("WSX-Omarchy", "4.0.6-r11"),
+            ] {
+                let tag = format!("{name}-{version}");
+                assert_eq!(
+                    online_row(launcher, &tag, version).unwrap(),
+                    format!("{name:<28} {version:<20} {launcher} --install {tag}")
+                );
+            }
+        }
+    }
 
     #[test]
     fn install_only_checks_transport_for_first_launch() {
