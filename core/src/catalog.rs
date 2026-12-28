@@ -57,6 +57,21 @@ impl Request {
     }
 }
 
+/// Display only. An unregistered tag cannot authorize installation.
+pub(crate) fn pending_version(tag: &str) -> Option<&str> {
+    if DISTROS
+        .iter()
+        .chain([&CACHYOS_ISO_PREFIX])
+        .any(|id| tag.eq_ignore_ascii_case(id) || version_suffix(tag, id).is_some())
+    {
+        return None;
+    }
+    let (offset, _) = tag
+        .match_indices('-')
+        .find(|(i, _)| *i > 4 && tag.as_bytes().get(i + 1).is_some_and(u8::is_ascii_digit))?;
+    Some(&tag[offset + 1..])
+}
+
 fn version_suffix<'a>(input: &'a str, prefix: &str) -> Option<&'a str> {
     let (head, suffix) = (input.get(..prefix.len())?, input.get(prefix.len()..)?);
     head.eq_ignore_ascii_case(prefix).then_some(())?;

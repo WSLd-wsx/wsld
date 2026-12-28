@@ -134,7 +134,11 @@ fn stable_catalog(
                 let reason = result
                     .err()
                     .unwrap_or_else(|| "Missing release version".into());
-                rejected.push(serde_json::json!({"tag":tag,"reason":format!("{reason}. Check for a WSX update.")}));
+                let mut entry = serde_json::json!({"tag":tag,"reason":format!("{reason}. Check for a WSX update.")});
+                if let Some(version) = catalog::pending_version(tag) {
+                    entry["pending_version"] = version.into();
+                }
+                rejected.push(entry);
                 continue;
             }
         };
@@ -393,6 +397,16 @@ mod tests {
         assert_eq!(result["releases"][0]["distribution_id"], "WSX-kali");
         assert_eq!(result["rejected"].as_array().unwrap().len(), 3);
         assert_eq!(result["rejected"][0]["tag"], "WSX-Future-1");
+        assert_eq!(result["rejected"][0]["pending_version"], "1");
+        assert!(result["rejected"][1].get("pending_version").is_none());
+        assert_eq!(
+            catalog::pending_version("WSX-Bazzite-45.20261221"),
+            Some("45.20261221")
+        );
+        assert_eq!(
+            catalog::pending_version("WSX-Future-Desktop-2.0-12"),
+            Some("2.0-12")
+        );
         assert!(result["rejected"][0]["reason"]
             .as_str()
             .unwrap()

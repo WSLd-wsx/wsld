@@ -188,13 +188,23 @@ pub fn execute(args: &[String]) -> Result<(), String> {
             let launcher = executable.file_name().and_then(|name| name.to_str()).ok_or("Invalid executable name")?;
             let result = wsx_core::release::online()?;
             println!("{:<28} {:<20} INSTALL COMMAND", "DISTRIBUTION", "VERSION");
+            let mut rows = Vec::new();
             for row in result["releases"].as_array().ok_or("Invalid release catalog")? {
                 let version = row["version"].as_str().ok_or("Invalid version")?;
                 let tag = row["tag"].as_str().ok_or("Invalid tag")?;
-                println!("{}", online_row(launcher, tag, version)?);
+                rows.push((tag, online_row(Some(launcher), tag, version)?));
             }
             for row in result["rejected"].as_array().ok_or("Invalid release catalog")? {
+                if let Some(version) = row["pending_version"].as_str() {
+                    let tag = row["tag"].as_str().ok_or("Invalid tag")?;
+                    rows.push((tag, online_row(None, tag, version)?));
+                    continue;
+                }
                 eprintln!("Unavailable {}: {}", row["tag"].as_str().unwrap_or("unknown"), row["reason"].as_str().unwrap_or("unknown error"));
+            }
+            rows.sort_by_key(|(tag, _)| *tag);
+            for (_, line) in rows {
+                println!("{line}");
             }
         }
         [s] if s == "catalog" => println!("{}", wsx_core::catalog::distributions()),
@@ -253,14 +263,15 @@ fn local_list_mode(args: &[String]) -> Option<bool> {
     }
 }
 
-fn online_row(launcher: &str, tag: &str, version: &str) -> Result<String, String> {
+fn online_row(launcher: Option<&str>, tag: &str, version: &str) -> Result<String, String> {
     let name = tag
         .get(..tag.len().saturating_sub(version.len()))
         .and_then(|prefix| prefix.strip_suffix('-'))
         .ok_or("Invalid release tag")?;
-    Ok(format!(
-        "{name:<28} {version:<20} {launcher} --install {tag}"
-    ))
+    Ok(match launcher {
+        Some(exe) => format!("{name:<28} {version:<20} {exe} --install {tag}"),
+        None => format!("{name:<28} {version}"),
+    })
 }
 
 fn is_online_list(args: &[String]) -> bool {
@@ -351,6 +362,10 @@ mod tests {
 
     #[test]
     fn online_rows_preserve_tag_spelling_and_launcher() {
+        assert_eq!(
+            online_row(None, "WSX-Bazzite-45.20261221", "45.20261221").unwrap(),
+            "WSX-Bazzite                  45.20261221"
+        );
         for launcher in ["wsx.exe", "wsld.exe"] {
             for (name, version) in [
                 ("WSX-CachyOS", "261123"),
@@ -359,7 +374,7 @@ mod tests {
             ] {
                 let tag = format!("{name}-{version}");
                 assert_eq!(
-                    online_row(launcher, &tag, version).unwrap(),
+                    online_row(Some(launcher), &tag, version).unwrap(),
                     format!("{name:<28} {version:<20} {launcher} --install {tag}")
                 );
             }
