@@ -3,6 +3,7 @@
 #include <linux/module.h>
 #include <linux/ctype.h>
 #include "gpu/wsx-opaque-uapi.h"
+#include "wsx-cursor.h"
 static bool d1_opaque;
 module_param(d1_opaque, bool, 0444);
 #include <drm/drm_gem.h>
@@ -63,6 +64,9 @@ module_param(parent_pending, bool, 0444);
 
 /* Private device and transport storage. Only the registry and module
  * policy are shared. Each worker owns its reply and submission buffers. */
+/* Replies keep the original cap. Only cursor requests exceed 4 KiB. */
+#define SFS_REPLY_LIMIT (8192 + 4 + 12 * SFS_MAPPING_LIMIT)
+static_assert(SFS_REPLY_LIMIT <= sizeof(struct virtio_gpu_update_cursor) + WSX_CURSOR_BYTES);
 struct wsx_peer {
 	unsigned int slot;
 	struct completion done;
@@ -76,7 +80,7 @@ struct wsx_peer {
 	struct get_vqueue_resp queues[2];
 	u32 status;
 	struct socket *channel;
-	u8 packet[8192 + 4 + 12 * SFS_MAPPING_LIMIT];
+	u8 packet[sizeof(struct virtio_gpu_update_cursor) + WSX_CURSOR_BYTES];
 	u64 command_count;
 	struct ticket tickets[SFS_MAPPING_LIMIT];
 	struct ack acks[SFS_MAPPING_LIMIT];
@@ -86,7 +90,7 @@ struct wsx_peer {
 	u32 pending_map[SFS_MAPPING_LIMIT];
 	u32 gpu_only[SFS_MAPPING_LIMIT];
 	struct pid *client, *seat, *render_pid;
-	bool opaque, attempted, active, stopping, draining, retained;
+	bool cursor, opaque, attempted, active, stopping, draining, retained;
 	int stop_result;
 	struct file *owner;
 	struct file *session_file;
@@ -109,8 +113,8 @@ static void release(struct virtio_msg_device *d) { complete(&container_of(d, str
 static int receive_reply(struct wsx_peer *peer)
 {
     struct msghdr msg={};
-    struct kvec io={peer->packet,sizeof(peer->packet)};
-    int n=kernel_recvmsg(peer->channel,&msg,&io,1,sizeof(peer->packet),0);
+    struct kvec io={peer->packet,SFS_REPLY_LIMIT};
+    int n=kernel_recvmsg(peer->channel,&msg,&io,1,SFS_REPLY_LIMIT,0);
 
     return msg.msg_flags & MSG_TRUNC ? -EMSGSIZE : n;
 }
@@ -172,7 +176,7 @@ static int d1_failed_response(struct wsx_peer *peer, const struct vring *v, u16 
         struct vring_desc *d=&v->desc[i];
         if (d->flags==VRING_DESC_F_WRITE) {
             struct virtio_gpu_ctrl_hdr *resp;
-            if (d->len<sizeof(*resp) || d->len>sizeof(peer->packet)) return -EINVAL;
+            if (d->len<sizeof(*resp) || d->len>SFS_REPLY_LIMIT) return -EINVAL;
             resp=phys_to_virt(d->addr);
             memset(resp,0,d->len);
             resp->type=cpu_to_le32(VIRTIO_GPU_RESP_ERR_UNSPEC);
@@ -201,7 +205,7 @@ static u32 *gpu_find(struct wsx_peer *peer, u32 id)
 }
 /* Snapshot one readable chain. The writable descriptor stays owned by
  * this worker until its used entry is published. */
-static int copy_request(const struct vring *v, u16 head, u8 *out, struct vring_desc **response)
+static int copy_bounded(const struct vring *v, u16 head, u8 *out, struct vring_desc **response, unsigned limit)
 {
     unsigned i=head, len=0;
 
@@ -214,12 +218,17 @@ static int copy_request(const struct vring *v, u16 head, u8 *out, struct vring_d
             *response=d;
             return len;
         }
-        if (d->flags!=VRING_DESC_F_NEXT || d->len>4096-len) break;
+        if (d->flags!=VRING_DESC_F_NEXT || d->len>limit-len) break;
         memcpy(out+len,phys_to_virt(d->addr),d->len);
         len+=d->len;
         i=d->next;
     }
     return -EINVAL;
+}
+
+static int copy_request(const struct vring *v, u16 head, u8 *out, struct vring_desc **response)
+{
+    return copy_bounded(v, head, out, response, 4096);
 }
 
 struct control_tag { u32 magic, first, second; };
@@ -378,6 +387,11 @@ static int bridge(struct wsx_peer *peer, struct virtqueue *vq,const struct vring
 	case WSX_OPAQUE_COMMAND:
         if (type==WSX_OPAQUE_COMMAND && !peer->opaque) return -EOPNOTSUPP;
         break;
+    case VIRTIO_GPU_CMD_UPDATE_CURSOR:
+    case VIRTIO_GPU_CMD_MOVE_CURSOR:
+        if (!peer->cursor || v->desc[head].len != sizeof(struct virtio_gpu_update_cursor))
+            return -EOPNOTSUPP;
+        break;
     case VIRTIO_GPU_CMD_GET_DISPLAY_INFO:
     case VIRTIO_GPU_CMD_SET_SCANOUT:
     case VIRTIO_GPU_CMD_SET_SCANOUT_BLOB:
@@ -392,7 +406,16 @@ static int bridge(struct wsx_peer *peer, struct virtqueue *vq,const struct vring
 		break;
 	default: return -EOPNOTSUPP;
 	}
-    len=copy_request(v,head,peer->packet,&in);
+    if (type == VIRTIO_GPU_CMD_UPDATE_CURSOR || type == VIRTIO_GPU_CMD_MOVE_CURSOR) {
+        const struct virtio_gpu_update_cursor *r = (void *)peer->packet;
+        len = copy_bounded(v, head, peer->packet, &in, sizeof(*r) + WSX_CURSOR_BYTES);
+        if (len < (int)sizeof(*r) || in->len != sizeof(*resp) || r->hdr.type != cmd->type || r->hdr.flags ||
+            r->hdr.ctx_id || r->hdr.fence_id || r->hdr.ring_idx || r->pos.scanout_id ||
+            r->pos.padding || r->padding || r->hot_x >= 64 || r->hot_y >= 64 ||
+            (r->resource_id ? (type != VIRTIO_GPU_CMD_UPDATE_CURSOR ||
+             r->resource_id != 1 || len != sizeof(*r) + WSX_CURSOR_BYTES) :
+             (len != sizeof(*r) || r->hot_x || r->hot_y))) return -EINVAL;
+    } else len=copy_request(v,head,peer->packet,&in);
     if (len<0) return len;
     if (scanout && !scanout_request(peer, peer->packet,len)) return -EPROTO;
 	if (type==WSX_OPAQUE_COMMAND &&
@@ -400,7 +423,7 @@ static int bridge(struct wsx_peer *peer, struct virtqueue *vq,const struct vring
          in->len!=sizeof(*resp)+sizeof(struct wsx_opaque_reply))) return -EPROTO;
     if (in->len<sizeof(*resp))
 		return -EINVAL;
-    if (in->len>sizeof(peer->packet)) return -EINVAL;
+    if (in->len>SFS_REPLY_LIMIT) return -EINVAL;
     if (pair->head<v->num && control_lane(cmd) &&
         ((type==VIRTIO_GPU_CMD_RESOURCE_CREATE_BLOB && pending) ||
          type==VIRTIO_GPU_CMD_RESOURCE_UNMAP_BLOB ||
@@ -440,7 +463,7 @@ static int bridge(struct wsx_peer *peer, struct virtqueue *vq,const struct vring
     } else {
         size=unpack(peer, exchange(peer, len));
     }
-    if (size<(int)sizeof(*resp) || size>in->len || size>sizeof(peer->packet))
+    if (size<(int)sizeof(*resp) || size>in->len || size>SFS_REPLY_LIMIT)
         return -EPROTO;
     if ((type==VIRTIO_GPU_CMD_RESOURCE_MAP_BLOB ||
          (second && type==VIRTIO_GPU_CMD_RESOURCE_CREATE_BLOB)) &&
@@ -448,6 +471,10 @@ static int bridge(struct wsx_peer *peer, struct virtqueue *vq,const struct vring
 	resp=phys_to_virt(in->addr);
 	memset(resp,0,in->len);
 	memcpy(resp,peer->packet,size);
+	if ((type == VIRTIO_GPU_CMD_UPDATE_CURSOR || type == VIRTIO_GPU_CMD_MOVE_CURSOR) &&
+	    (size != sizeof(*resp) || resp->type != VIRTIO_GPU_RESP_OK_NODATA ||
+	     resp->flags || resp->ctx_id || resp->fence_id || resp->ring_idx))
+		return -EPROTO;
 	pr_debug("D1 cmd=%x response=%x id=%u\n",type,resp->type,id);
 	if (resp->type==VIRTIO_GPU_RESP_OK_NODATA && type==VIRTIO_GPU_CMD_RESOURCE_UNMAP_BLOB)
 		find_ticket(peer, id)->unmap=true;
@@ -707,6 +734,7 @@ static int transfer(struct virtio_msg_device *d, struct virtio_msg *q, struct vi
 		((struct get_features_resp *)out)->num=2;
 		memcpy(((struct get_features_resp *)out)->features,
 		       &(u64){BIT_ULL(VIRTIO_F_VERSION_1) | BIT_ULL(VIRTIO_GPU_F_VIRGL) |
+		       (peer->cursor ? BIT_ULL(WSX_CURSOR_FEATURE) : 0) |
 		       (peer->opaque ? BIT_ULL(WSX_OPAQUE_FEATURE) | BIT_ULL(WSX_IMPLICIT_SCANOUT_FEATURE) : 0) |
                BIT_ULL(VIRTIO_GPU_F_CONTEXT_INIT) | BIT_ULL(VIRTIO_GPU_F_RESOURCE_BLOB)},sizeof(u64));
 		break;
@@ -1152,7 +1180,7 @@ static long dispatch_peer(struct wsx_peer *peer, struct file *file,unsigned int 
 }
 /* The registry holds an entry until both the owner and all deferred
  * references are gone. A file may have only one role across all slots. */
-struct multi_start { struct start gpu; char instance[32]; __u32 opaque; };
+struct multi_start { struct start gpu; char instance[32]; __u32 flags; };
 
 static int sessions_get(char *buf, const struct kernel_param *kp)
 {
@@ -1201,7 +1229,7 @@ static long dispatch(struct file *file, unsigned int cmd, unsigned long arg)
 			return -EOPNOTSUPP;
 		if (copy_from_user(&req, (void __user *)arg, sizeof(req)))
 			return -EFAULT;
-		if (req.opaque > 1 || req.gpu.pid != task_tgid_vnr(current) ||
+		if (req.flags > 3 || req.gpu.pid != task_tgid_vnr(current) ||
 		    !memcmp(req.instance, "00000000000000000000000000000000", 32))
 			return -EINVAL;
 		for (unsigned int i = 0; i < 32; i++)
@@ -1247,7 +1275,8 @@ static long dispatch(struct file *file, unsigned int cmd, unsigned long arg)
 			return -ENOMEM;
 		memcpy(p->instance_hex, req.instance, 32);
 		p->slot = slot;
-		p->opaque = create ? req.opaque : d1_opaque;
+		p->opaque = create ? (req.flags & 1) : d1_opaque;
+		p->cursor = create && (req.flags & 2);
 		init_completion(&p->done);
 		init_waitqueue_head(&p->progress);
 		INIT_WORK(&p->worker, serve);

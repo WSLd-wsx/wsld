@@ -1,0 +1,169 @@
+--- a/gpu/virtgpu_drv.c
++++ b/gpu/virtgpu_drv.c
+@@ -188,4 +188,5 @@
+ 	WSX_OPAQUE_FEATURE,
+ 	WSX_IMPLICIT_SCANOUT_FEATURE,
++	WSX_CURSOR_FEATURE,
+ };
+ static struct virtio_driver virtio_gpu_driver = {
+--- a/gpu/virtgpu_drv.h
++++ b/gpu/virtgpu_drv.h
+@@ -109,4 +109,5 @@
+ 
+ #include "wsx-opaque-uapi.h"
++#include "wsx-cursor.h"
+ struct virtio_gpu_object {
+ 	struct drm_gem_shmem_object base;
+@@ -245,4 +246,5 @@
+ 	struct drm_gem_object *cpu_image;
+ 	u64 cpu_serial;
++	void *cursor_pixels;
+ };
+ #define to_virtio_gpu_plane_state(x) \
+@@ -342,4 +344,5 @@
+ 
+ /* virtgpu_ioctl.c */
++void wsx_cursor_submit(struct virtio_gpu_device *, struct drm_plane_state *);
+ void wsx_cpu_close(struct virtio_gpu_device *, struct drm_file *);
+ int wsx_cpu_prepare(struct virtio_gpu_device *, struct drm_plane_state *);
+--- a/gpu/virtgpu_vq.c
++++ b/gpu/virtgpu_vq.c
+@@ -717,4 +717,29 @@
+ }
+ 
++/* Queue zero orders cursor snapshots with modesets and display updates.
++ * The vbuffer owns the pixels through completion or cancellation. */
++void wsx_cursor_submit(struct virtio_gpu_device *vgdev, struct drm_plane_state *s)
++{
++	struct virtio_gpu_vbuffer *vbuf;
++	struct virtio_gpu_update_cursor *cmd;
++	void *pixels = to_virtio_gpu_plane_state(s)->cursor_pixels;
++
++	cmd = virtio_gpu_alloc_cmd(vgdev, &vbuf, sizeof(*cmd));
++	cmd->hdr.type = cpu_to_le32(s->fb && !pixels ?
++			VIRTIO_GPU_CMD_MOVE_CURSOR : VIRTIO_GPU_CMD_UPDATE_CURSOR);
++	cmd->pos.x = cpu_to_le32(s->crtc_x);
++	cmd->pos.y = cpu_to_le32(s->crtc_y);
++	if (pixels) {
++		cmd->resource_id = cpu_to_le32(1); /* inline image present */
++		cmd->hot_x = cpu_to_le32(s->hotspot_x);
++		cmd->hot_y = cpu_to_le32(s->hotspot_y);
++		vbuf->data_buf = pixels;
++		vbuf->data_size = WSX_CURSOR_BYTES;
++		to_virtio_gpu_plane_state(s)->cursor_pixels = NULL;
++	}
++	if (!virtio_gpu_queue_ctrl_buffer(vgdev, vbuf))
++		virtio_gpu_notify(vgdev);
++}
++
+ static void virtio_gpu_queue_cursor(struct virtio_gpu_device *vgdev,
+ 				    struct virtio_gpu_vbuffer *vbuf)
+--- a/gpu/virtgpu_display.c
++++ b/gpu/virtgpu_display.c
+@@ -304,7 +304,12 @@
+ 	if (IS_ERR(primary))
+ 		return PTR_ERR(primary);
+-	cursor = virtio_gpu_plane_init(vgdev, DRM_PLANE_TYPE_CURSOR, index);
+-	if (IS_ERR(cursor))
+-		return PTR_ERR(cursor);
++	/* Only output zero has a negotiated SectionFS pointer channel. */
++	cursor = NULL;
++	if (!vgdev->wsx_window ||
++	    (!index && virtio_has_feature(vgdev->vdev, WSX_CURSOR_FEATURE))) {
++		cursor = virtio_gpu_plane_init(vgdev, DRM_PLANE_TYPE_CURSOR, index);
++		if (IS_ERR(cursor))
++			return PTR_ERR(cursor);
++	}
+ 	drm_crtc_init_with_planes(dev, crtc, primary, cursor,
+ 				  &virtio_gpu_crtc_funcs, NULL);
+--- a/gpu/virtgpu_plane.c
++++ b/gpu/virtgpu_plane.c
+@@ -120,6 +120,18 @@
+ 	 * full plane update should happen because uploads are done per-buffer.
+ 	 */
+-	/* Never submit a local shmem object as host resource zero (disable). */
+-	if (new_plane_state->fb->obj[0] &&
++	/* SectionFS uploads a private BGRA snapshot, never a GEM resource ID. */
++	if (is_cursor && ((struct virtio_gpu_device *)plane->dev->dev_private)->wsx_window) {
++		struct drm_framebuffer *fb = new_plane_state->fb;
++
++		if (!fb->obj[0] || !gem_to_virtio_gpu_obj(fb->obj[0])->dumb ||
++		    gem_to_virtio_gpu_obj(fb->obj[0])->hw_res_handle ||
++		    fb->format->format != DRM_FORMAT_ARGB8888 || fb->modifier ||
++		    fb->width != 64 || fb->height != 64 || fb->pitches[0] < 256 ||
++		    (u64)fb->offsets[0] + 63ULL * fb->pitches[0] + 256 > fb->obj[0]->size ||
++		    new_plane_state->src_x || new_plane_state->src_y ||
++		    new_plane_state->src_w != (64 << 16) || new_plane_state->src_h != (64 << 16) ||
++		    (u32)new_plane_state->hotspot_x >= 64 || (u32)new_plane_state->hotspot_y >= 64)
++			return -EINVAL;
++	} else if (new_plane_state->fb->obj[0] &&
+ 	    gem_to_virtio_gpu_obj(new_plane_state->fb->obj[0])->dumb &&
+ 	    !gem_to_virtio_gpu_obj(new_plane_state->fb->obj[0])->hw_res_handle &&
+@@ -395,4 +407,43 @@
+ }
+ 
++static int wsx_cursor_prepare(struct drm_plane_state *s)
++{
++	struct drm_plane_state *old = s->plane->state;
++	struct drm_framebuffer *fb = s->fb;
++	struct drm_gem_object *obj = fb->obj[0];
++	struct iosys_map map = {};
++	void *pixels;
++	int ret, y;
++
++	if (old && old->fb == fb && !s->fb_damage_clips && !s->fence &&
++	    old->hotspot_x == s->hotspot_x && old->hotspot_y == s->hotspot_y &&
++	    (old->crtc_x != s->crtc_x || old->crtc_y != s->crtc_y))
++		return 0;
++	if (s->fence) {
++		long wait = dma_fence_wait_timeout(s->fence, true, 5 * HZ);
++
++		if (wait <= 0)
++			return wait ? wait : -ETIMEDOUT;
++		ret = dma_fence_get_status(s->fence);
++		if (ret < 0)
++			return ret;
++	}
++	pixels = kmalloc(WSX_CURSOR_BYTES, GFP_KERNEL);
++	if (!pixels)
++		return -ENOMEM;
++	ret = drm_gem_vmap(obj, &map);
++	if (!ret) {
++		for (y = 0; y < 64; y++)
++			iosys_map_memcpy_from(pixels + y * 256, &map,
++					      fb->offsets[0] + (size_t)y * fb->pitches[0], 256);
++		drm_gem_vunmap(obj, &map);
++	}
++	if (ret)
++		kfree(pixels);
++	else
++		to_virtio_gpu_plane_state(s)->cursor_pixels = pixels;
++	return ret;
++}
++
+ static int virtio_gpu_plane_prepare_fb(struct drm_plane *plane,
+ 				       struct drm_plane_state *new_state)
+@@ -416,4 +467,6 @@
+ 	if (ret)
+ 		return ret;
++	if (vgdev->wsx_window && plane->type == DRM_PLANE_TYPE_CURSOR)
++		return wsx_cursor_prepare(new_state);
+ 	if (bo && bo->dumb && !bo->hw_res_handle)
+ 		return wsx_cpu_prepare(vgdev, new_state);
+@@ -468,4 +521,7 @@
+ 
+ 	vgplane_st = to_virtio_gpu_plane_state(state);
++	/* A failed atomic transaction never handed its snapshot to the queue. */
++	kfree(vgplane_st->cursor_pixels);
++	vgplane_st->cursor_pixels = NULL;
+ 	wsx_cpu_end(plane->dev->dev_private, vgplane_st, 1);
+ 	if (vgplane_st->fence) {
+@@ -492,4 +548,8 @@
+ 	uint32_t handle;
+ 
++	if (vgdev->wsx_window) {
++		wsx_cursor_submit(vgdev, plane->state);
++		return;
++	}
+ 	if (plane->state->crtc)
+ 		output = drm_crtc_to_virtio_gpu_output(plane->state->crtc);
