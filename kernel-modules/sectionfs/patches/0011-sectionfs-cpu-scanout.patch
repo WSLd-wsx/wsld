@@ -1,0 +1,220 @@
+--- a/gpu/virtgpu_drv.h
++++ b/gpu/virtgpu_drv.h
+@@ -223,9 +223,27 @@
+ #define to_virtio_gpu_framebuffer(x) \
+ 	container_of(x, struct virtio_gpu_framebuffer, base)
+ 
++enum wsx_cpu_phase {
++	WSX_FRAME_IDLE, WSX_FRAME_REQUEST, WSX_FRAME_COPIED, WSX_FRAME_READY, WSX_FRAME_FAILED,
++	WSX_FRAME_ARMED, WSX_FRAME_RETIRED, WSX_FRAME_LOST
++};
++
++struct wsx_cpu_queue {
++	struct mutex lock;
++	wait_queue_head_t wait;
++	struct drm_file *owner;
++	enum wsx_cpu_phase phase;
++	u32 flush_count;
++	u64 serial;
++	struct drm_framebuffer *source;
++	struct drm_gem_object *image;
++};
++
+ struct virtio_gpu_plane_state {
+ 	struct drm_plane_state base;
+ 	struct virtio_gpu_fence *fence;
++	struct drm_gem_object *cpu_image;
++	u64 cpu_serial;
+ };
+ #define to_virtio_gpu_plane_state(x) \
+ 	container_of(x, struct virtio_gpu_plane_state, base)
+@@ -307,6 +325,7 @@
+ 	spinlock_t resource_export_lock;
+ 	/* protects map state and host_visible_mm */
+ 	spinlock_t host_visible_lock;
++	struct wsx_cpu_queue cpu;
+ };
+ 
+ struct virtio_gpu_fpriv {
+@@ -322,7 +341,11 @@
+ };
+ 
+ /* virtgpu_ioctl.c */
+-#define DRM_VIRTIO_NUM_IOCTLS 16
++void wsx_cpu_close(struct virtio_gpu_device *, struct drm_file *);
++int wsx_cpu_prepare(struct virtio_gpu_device *, struct drm_plane_state *);
++void wsx_cpu_end(struct virtio_gpu_device *, struct virtio_gpu_plane_state *, int);
++int wsx_cpu_flush(struct virtio_gpu_device *, struct drm_gem_object *, struct drm_plane_state *);
++#define DRM_VIRTIO_NUM_IOCTLS 17
+ extern struct drm_ioctl_desc virtio_gpu_ioctls[DRM_VIRTIO_NUM_IOCTLS];
+ void virtio_gpu_create_context(struct drm_device *dev, struct drm_file *file);
+ 
+--- a/gpu/virtgpu_ioctl.c
++++ b/gpu/virtgpu_ioctl.c
+@@ -35,6 +35,7 @@
+ #include <drm/virtgpu_drm.h>
+ 
+ #include "virtgpu_drv.h"
++#include "wsx-cpu.h"
+ #include "submit-limits.h"
+ #include "resource-limits.h"
+ 
+@@ -97,6 +98,13 @@
+ 	int value;
+ 
+ 	switch (param->param) {
++	case WSX_CPU_FLUSH_COUNT:
++		if (!READ_ONCE(vgdev->cpu.owner))
++			return -ENODEV;
++		if (READ_ONCE(vgdev->cpu.phase) == WSX_FRAME_LOST)
++			return -EIO;
++		value = READ_ONCE(vgdev->cpu.flush_count);
++		break;
+ 	case WSX_OPAQUE_CONSUMER_GETPARAM:
+ 		value = virtio_has_feature(vgdev->vdev, WSX_OPAQUE_FEATURE) ? WSX_OPAQUE_CONSUMER_ABI : 0;
+ 		break;
+@@ -777,7 +785,9 @@
+ }
+ 
+ #include "kernel-ioctl.inc"
++#include "wsx-cpu.inc"
+ struct drm_ioctl_desc virtio_gpu_ioctls[DRM_VIRTIO_NUM_IOCTLS] = {
++	DRM_IOCTL_DEF_DRV(VIRTGPU_WSX_CPU, wsx_cpu_ioctl, DRM_RENDER_ALLOW),
+ 	DRM_IOCTL_DEF_DRV(VIRTGPU_WSX_FENCE_KEY, virtio_gpu_wsx_fence_key_ioctl, DRM_RENDER_ALLOW),
+ 	DRM_IOCTL_DEF_DRV(VIRTGPU_WSX_OPAQUE, wsx_opaque_query_ioctl, DRM_RENDER_ALLOW),
+ 	DRM_IOCTL_DEF_DRV(VIRTGPU_WSX_OPAQUE_LOOKUP, wsx_opaque_lookup_ioctl, DRM_RENDER_ALLOW),
+--- a/gpu/virtgpu_kms.c
++++ b/gpu/virtgpu_kms.c
+@@ -156,6 +156,8 @@
+ 	vgdev->vdev = vdev;
+ 	vgdev->wsx_query_only = wsx_query;
+ 
++	mutex_init(&vgdev->cpu.lock);
++	init_waitqueue_head(&vgdev->cpu.wait);
+ 	spin_lock_init(&vgdev->display_info_lock);
+ 	spin_lock_init(&vgdev->resource_export_lock);
+ 	spin_lock_init(&vgdev->host_visible_lock);
+@@ -393,6 +395,7 @@
+ 	if (!vgdev->has_virgl_3d)
+ 		return;
+ 
++	wsx_cpu_close(vgdev, file);
+ 	if (vfpriv->context_created) {
+ 		virtio_gpu_cmd_context_destroy(vgdev, vfpriv->ctx_id);
+ 		virtio_gpu_notify(vgdev);
+--- a/gpu/virtgpu_plane.c
++++ b/gpu/virtgpu_plane.c
+@@ -88,6 +88,8 @@
+ 	return &new->base;
+ }
+ 
++/* The generic plane destructor frees the address of the base. */
++static_assert(offsetof(struct virtio_gpu_plane_state, base) == 0);
+ #include "kernel-plane.inc"
+ static const struct drm_plane_funcs virtio_gpu_plane_funcs = {
+ 	.format_mod_supported = wsx_plane_format_supported,
+@@ -120,7 +122,9 @@
+ 	/* Never submit a local shmem object as host resource zero (disable). */
+ 	if (new_plane_state->fb->obj[0] &&
+ 	    gem_to_virtio_gpu_obj(new_plane_state->fb->obj[0])->dumb &&
+-	    !gem_to_virtio_gpu_obj(new_plane_state->fb->obj[0])->hw_res_handle)
++	    !gem_to_virtio_gpu_obj(new_plane_state->fb->obj[0])->hw_res_handle &&
++	    (is_cursor || !READ_ONCE(((struct virtio_gpu_device *)plane->dev->dev_private)->cpu.owner) ||
++	     drm_crtc_to_virtio_gpu_output(new_plane_state->crtc)->index))
+ 		return -EOPNOTSUPP;
+ 
+ 	ret = wsx_plane_check_opaque(plane, new_plane_state->fb);
+@@ -262,6 +266,7 @@
+ 		return;
+ 
+ 	if (!plane->state->fb || !output->crtc.state->active) {
++		wsx_cpu_end(vgdev, to_virtio_gpu_plane_state(plane->state), 1);
+ 		DRM_DEBUG("nofb\n");
+ 		virtio_gpu_cmd_set_scanout(vgdev, output->index, 0,
+ 					   plane->state->src_w >> 16,
+@@ -271,10 +276,33 @@
+ 		return;
+ 	}
+ 
++	bo = gem_to_virtio_gpu_obj(plane->state->fb->obj[0]);
++	if (bo->dumb && !bo->hw_res_handle) {
++		struct virtio_gpu_plane_state *s = to_virtio_gpu_plane_state(plane->state);
++		struct drm_framebuffer packed = {
++			.width = plane->state->fb->width,
++			.height = plane->state->fb->height,
++			.format = plane->state->fb->format,
++		};
++		int ret;
++
++		if (WARN_ON(!s->cpu_image))
++			return;
++		ret = wsx_opaque_scanout(vgdev, output->index, gem_to_virtio_gpu_obj(s->cpu_image),
++					 &packed, plane->state->src_w >> 16, plane->state->src_h >> 16,
++					 plane->state->src_x >> 16, plane->state->src_y >> 16);
++		if (!ret)
++			ret = wsx_cpu_flush(vgdev, s->cpu_image, plane->state);
++		output->needs_modeset = ret != 0;
++		if (ret)
++			drm_err(dev, "CPU scanout retirement unconfirmed: %d\n", ret);
++		wsx_cpu_end(vgdev, s, ret);
++		return;
++	}
++
+ 	if (!drm_atomic_helper_damage_merged(old_state, plane->state, &rect))
+ 		return;
+ 
+-	bo = gem_to_virtio_gpu_obj(plane->state->fb->obj[0]);
+ 	if (bo->dumb)
+ 		virtio_gpu_update_dumb_bo(vgdev, plane->state, &rect);
+ 
+@@ -384,7 +412,11 @@
+ 	vgplane_st = to_virtio_gpu_plane_state(new_state);
+ 	bo = gem_to_virtio_gpu_obj(vgfb->base.obj[0]);
+ 
+-	drm_gem_plane_helper_prepare_fb(plane, new_state);
++	ret = drm_gem_plane_helper_prepare_fb(plane, new_state);
++	if (ret)
++		return ret;
++	if (bo && bo->dumb && !bo->hw_res_handle)
++		return wsx_cpu_prepare(vgdev, new_state);
+ 
+ 	if (!bo || (plane->type == DRM_PLANE_TYPE_PRIMARY && !bo->guest_blob))
+ 		return 0;
+@@ -435,6 +467,7 @@
+ 		return;
+ 
+ 	vgplane_st = to_virtio_gpu_plane_state(state);
++	wsx_cpu_end(plane->dev->dev_private, vgplane_st, 1);
+ 	if (vgplane_st->fence) {
+ 		dma_fence_put(&vgplane_st->fence->f);
+ 		vgplane_st->fence = NULL;
+@@ -571,6 +604,8 @@
+ 	bo = gem_to_virtio_gpu_obj(plane->state->fb->obj[0]);
+ 
+ 	if (bo->dumb) {
++		if (!bo->hw_res_handle)
++			return;
+ 		if (virtio_gpu_panic_update_dumb_bo(vgdev, plane->state,
+ 						    &rect))
+ 			return;
+--- a/gpu/virtgpu_vq.c
++++ b/gpu/virtgpu_vq.c
+@@ -482,7 +482,12 @@
+ 
+ 		if (le32_to_cpu(cmd->flags) & VIRTIO_GPU_FLAG_FENCE)
+ 			d1_cancel_fence(vgdev, le64_to_cpu(cmd->fence_id));
+-		if (type == VIRTIO_GPU_CMD_RESOURCE_MAP_BLOB && vbuf->resp_cb) {
++		if ((type == WSX_OPAQUE_COMMAND || type == VIRTIO_GPU_CMD_RESOURCE_FLUSH) &&
++		    vbuf->resp_cb) {
++			/* Cancelled without a used entry. Wake with a protocol error. */
++			vbuf->wsx_response_length = 0;
++			vbuf->resp_cb(vgdev, vbuf);
++		} else if (type == VIRTIO_GPU_CMD_RESOURCE_MAP_BLOB && vbuf->resp_cb) {
+ 			/* Local error for the driver's MAP waiter. No used entry. */
+ 			struct virtio_gpu_ctrl_hdr *resp = (void *)vbuf->resp_buf;
+ 
+@@ -1690,3 +1695,4 @@
+ }
+ 
+ #include "kernel-vq.inc"
++#include "wsx-cpu-flush.inc"

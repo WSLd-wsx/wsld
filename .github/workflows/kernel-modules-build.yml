@@ -34,6 +34,8 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
           persist-credentials: false
+      - name: Test graphics lifecycle evidence checks
+        run: python3 -m unittest discover -s tests -p "test_graphics_runs.py"
       - name: Prepare build tools
         run: |
           bash scripts/runner-dns-fallback.sh

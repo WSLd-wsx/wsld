@@ -149,6 +149,23 @@ can affect later cases in the same browser process. Reproduce individual
 cases with `?case=RGBA8%20presentation%20only` and a fresh browser process
 to distinguish an independent failure from a cascade.
 
+For an automated run, launch the installed Firefox from the admitted desktop
+user's graphical environment. Use `--firefox` to select the distribution's
+executable when its path differs. The runner serves the local page on an
+ephemeral loopback port and starts a new instance with a temporary profile.
+It leaves browser preferences and the user's normal profile alone.
+
+```sh
+python3 -I integration/venus-webgpu/firefox-regression.py
+python3 -I integration/venus-webgpu/firefox-regression.py --level compatibility
+```
+
+Keep the JSON result and check the exit status for each run. Both runs
+require the complete case list, no unhandled errors and correct pixel values
+for each readback. The compatibility level can skip the two core view cases.
+BGRA8 storage may be unavailable when the adapter lacks that optional feature.
+Verify native presentation separately.
+
 Also run the built-in demo at
 [Stem Visualizer](https://jewgah.github.io/stem-visualizer/) and observe moving
 particles while it plays. This exercises a real WebGPU canvas with

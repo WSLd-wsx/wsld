@@ -1,0 +1,40 @@
+// SPDX-License-Identifier: MIT
+#ifndef WSX_PROBE_PATTERN_H
+#define WSX_PROBE_PATTERN_H
+#include <fcntl.h>
+#include <stdint.h>
+#include <stdlib.h>
+#include <unistd.h>
+
+// The host observer may sample only during a dedicated test pattern.
+// The caller binds the optional path to the session identity.
+static inline int hold_pattern(unsigned phase)
+{
+    const char *marker = getenv("WSX_PATTERN_MARKER");
+    if (!marker) {
+        usleep(850000);
+        return 0;
+    }
+    if (!*marker || phase > 5) return -1;
+    int fd = open(marker, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
+    if (fd < 0) return -1;
+    const char value = '0' + phase;
+    int ok = write(fd, &value, 1) == 1;
+    if (close(fd)) ok = 0;
+    if (ok) usleep(1400000);
+    return unlink(marker) || !ok ? -1 : 0;
+}
+
+// Non-symmetric 3x3 pattern. A stale frame, channel swap, or vertical flip
+// changes several samples even if the client is scaled by the host.
+static inline uint32_t pattern(unsigned phase, unsigned x, unsigned y,
+                               unsigned width, unsigned height)
+{
+    static const uint32_t colors[] = {
+        0xffe02040, 0xff20e060, 0xff2040e0,
+        0xffe0c020, 0xffe020c0, 0xff20c0e0,
+        0xff303030, 0xff909090, 0xffe0e0e0,
+    };
+    return colors[(phase + 3 * (y * 3 / height) + x * 3 / width) % 9];
+}
+#endif

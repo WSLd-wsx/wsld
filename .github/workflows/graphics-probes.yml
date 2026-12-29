@@ -1,0 +1,67 @@
+name: Build Linux graphics probes
+on:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - 'integration/graphics-kms/**'
+      - 'integration/venus-webgpu/canvas-regression.html'
+      - 'integration/venus-webgpu/firefox-regression.py'
+      - 'scripts/check-graphics-runs.py'
+      - 'tests/test_firefox_regression.py'
+      - 'tests/test_graphics_runs.py'
+      - 'kernel-modules/sectionfs/**'
+      - '.github/workflows/graphics-probes.yml'
+permissions:
+  contents: read
+jobs:
+  receipts:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - run: |
+          python3 -m unittest discover -s tests -p test_graphics_runs.py
+          python3 -m unittest discover -s tests -p test_firefox_regression.py
+  build:
+    runs-on: ubuntu-24.04
+    strategy:
+      matrix:
+        image: ['debian:stable-slim', 'ubuntu:24.04', 'fedora:latest']
+    container: ${{ matrix.image }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - name: Install development headers
+        run: |
+          if command -v apt-get >/dev/null; then
+            apt-get update
+            apt-get install -y --no-install-recommends gcc libc6-dev libdrm-dev libgbm-dev libvulkan-dev libxcb1-dev libxcb-dri3-dev pkg-config
+          else
+            dnf install -y gcc libdrm-devel mesa-libgbm-devel vulkan-loader-devel libxcb-devel pkgconf-pkg-config
+          fi
+      - name: Compile probes and reject invalid inputs without a GPU
+        working-directory: integration/graphics-kms
+        run: |
+          set -eu
+          cc -std=c11 -Wall -Wextra -Werror $(pkg-config --cflags libdrm) dumb.c -o dumb
+          cc -std=c11 -Wall -Wextra -Werror $(pkg-config --cflags libdrm gbm) gbm-share.c -o gbm-share $(pkg-config --libs gbm)
+          cc -std=c11 -Wall -Wextra -Werror $(pkg-config --cflags libdrm) cpu-scanout.c -o cpu-scanout $(pkg-config --libs libdrm)
+          cc -std=c11 -Wall -Wextra -Werror $(pkg-config --cflags libdrm gbm xcb-dri3 xcb) dri3.c -o dri3 $(pkg-config --libs libdrm gbm xcb-dri3 xcb)
+          cc -std=c11 -Wall -Wextra -Werror $(pkg-config --cflags vulkan xcb) vulkan-xcb.c -o vulkan-xcb $(pkg-config --libs vulkan xcb)
+          cc -std=c11 -Wall -Wextra -Werror $(pkg-config --cflags vulkan) vulkan-dmabuf.c -o vulkan-dmabuf $(pkg-config --libs vulkan)
+          for probe in dri3 vulkan-xcb vulkan-dmabuf; do
+            result=0
+            env -u DISPLAY "./$probe" /dev/null || result=$?
+            test "$result" = 2
+          done
+          result=0
+          ./cpu-scanout --isolated-inactive-card /dev/null || result=$?
+          test "$result" = 1
+          result=0
+          ./dumb /dev/null || result=$?
+          test "$result" = 1
+          result=0
+          ./gbm-share /dev/null invalid || result=$?
+          test "$result" = 2

@@ -1,0 +1,173 @@
+--- a/gpu/virtgpu_display.c
++++ b/gpu/virtgpu_display.c
+@@ -398,6 +398,18 @@
+ 		ret = -ENOENT;
+ 		goto put;
+ 	}
++	if (vgdev->wsx_window && !opaque) {
++		u64 row = (u64)mode_cmd->width * 4;
++		u64 end = (u64)(mode_cmd->height - 1) * mode_cmd->pitches[0] +
++			  mode_cmd->offsets[0] + row;
++
++		if (!mode_cmd->width || !mode_cmd->height || info->num_planes != 1 ||
++		    mode_cmd->modifier[0] != DRM_FORMAT_MOD_LINEAR ||
++		    row > mode_cmd->pitches[0] || end > obj->size) {
++			ret = -EINVAL;
++			goto put;
++		}
++	}
+ 	fb = kzalloc(sizeof(*fb), GFP_KERNEL);
+ 	if (!fb) {
+ 		ret = -ENOMEM;
+--- a/gpu/virtgpu_gem.c
++++ b/gpu/virtgpu_gem.c
+@@ -68,7 +68,31 @@
+ 	int ret;
+ 	uint32_t pitch;
+ 
+-	if (vgdev->wsx_window) return -EOPNOTSUPP;
++	/* SectionFS has no guest physical backing on the transport. Keep
++	 * CPU buffers in GEM shmem with no host resource or context ID.
++	 */
++	if (vgdev->wsx_window) {
++		struct drm_gem_shmem_object *shmem;
++		u32 bytes;
++
++		if (args->flags || args->bpp != 32 || !args->width || !args->height ||
++		    check_mul_overflow(args->width, 4U, &pitch) ||
++		    check_mul_overflow(pitch, args->height, &bytes) ||
++		    bytes > U32_MAX - (PAGE_SIZE - 1))
++			return -EINVAL;
++		shmem = drm_gem_shmem_create(dev, PAGE_ALIGN(bytes));
++		if (IS_ERR(shmem))
++			return PTR_ERR(shmem);
++		gem_to_virtio_gpu_obj(&shmem->base)->dumb = true;
++		ret = drm_gem_handle_create(file_priv, &shmem->base, &args->handle);
++		if (!ret) {
++			args->pitch = pitch;
++			args->size = shmem->base.size;
++		}
++		drm_gem_object_put(&shmem->base);
++		return ret;
++	}
++
+ 	if (args->bpp != 32)
+ 		return -EINVAL;
+ 
+@@ -107,6 +131,8 @@
+ 	struct virtio_gpu_fpriv *vfpriv = file->driver_priv;
+ 	struct virtio_gpu_object_array *objs;
+ 
++	if (vgdev->wsx_window && gem_to_virtio_gpu_obj(obj)->dumb)
++		return 0;
+ 	if (!vgdev->has_virgl_3d)
+ 		goto out_notify;
+ 
+@@ -137,6 +163,8 @@
+ 	struct virtio_gpu_fpriv *vfpriv = file->driver_priv;
+ 	struct virtio_gpu_object_array *objs;
+ 
++	if (vgdev->wsx_window && gem_to_virtio_gpu_obj(obj)->dumb)
++		return;
+ 	if (!vgdev->has_virgl_3d)
+ 		return;
+ 
+@@ -196,7 +224,10 @@
+ 
+ 	for (i = 0; i < nents; i++) {
+ 		objs->objs[i] = drm_gem_object_lookup(drm_file, handles[i]);
+-		if (!objs->objs[i]) {
++		if (!objs->objs[i] ||
++		    (gem_to_virtio_gpu_obj(objs->objs[i])->dumb &&
++		     !gem_to_virtio_gpu_obj(objs->objs[i])->hw_res_handle)) {
++			drm_gem_object_put(objs->objs[i]);
+ 			objs->nents = i;
+ 			virtio_gpu_array_put_free(objs);
+ 			return NULL;
+--- a/gpu/virtgpu_ioctl.c
++++ b/gpu/virtgpu_ioctl.c
+@@ -222,6 +222,10 @@
+ 
+ 	qobj = gem_to_virtio_gpu_obj(gobj);
+ 
++	if (qobj->dumb && !qobj->hw_res_handle) {
++		drm_gem_object_put(gobj);
++		return -EOPNOTSUPP;
++	}
+ 	ri->size = qobj->base.base.size;
+ 	ri->res_handle = qobj->hw_res_handle;
+ 	if (qobj->host3d_blob || qobj->guest_blob)
+--- a/gpu/virtgpu_object.c
++++ b/gpu/virtgpu_object.c
+@@ -65,7 +65,8 @@
+ {
+ 	struct virtio_gpu_device *vgdev = bo->base.base.dev->dev_private;
+ 
+-	virtio_gpu_resource_id_put(vgdev, bo->hw_res_handle);
++	if (bo->hw_res_handle)
++		virtio_gpu_resource_id_put(vgdev, bo->hw_res_handle);
+ 	if (virtio_gpu_is_shmem(bo)) {
+ 		drm_gem_shmem_free(&bo->base);
+ 	} else if (virtio_gpu_is_vram(bo)) {
+--- a/gpu/virtgpu_plane.c
++++ b/gpu/virtgpu_plane.c
+@@ -117,6 +117,12 @@
+ 	 * has changed since the last plane update (page-flip). In this case, a
+ 	 * full plane update should happen because uploads are done per-buffer.
+ 	 */
++	/* Never submit a local shmem object as host resource zero (disable). */
++	if (new_plane_state->fb->obj[0] &&
++	    gem_to_virtio_gpu_obj(new_plane_state->fb->obj[0])->dumb &&
++	    !gem_to_virtio_gpu_obj(new_plane_state->fb->obj[0])->hw_res_handle)
++		return -EOPNOTSUPP;
++
+ 	ret = wsx_plane_check_opaque(plane, new_plane_state->fb);
+ 	if (ret) return ret;
+ 
+--- a/gpu/virtgpu_prime.c
++++ b/gpu/virtgpu_prime.c
+@@ -127,12 +127,24 @@
+ 	.release = drm_gem_dmabuf_release,
+ };
+ 
++/* Shmem is CPU accessible, but never exposes guest PFNs to a peer. */
++static const struct dma_buf_ops wsx_shmem_ops = {
++	.attach = d1_no_attach,
++	.map_dma_buf = d1_no_dma,
++	.unmap_dma_buf = d1_no_unmap,
++	.release = drm_gem_dmabuf_release,
++	.mmap = drm_gem_dmabuf_mmap,
++	.vmap = drm_gem_dmabuf_vmap,
++	.vunmap = drm_gem_dmabuf_vunmap,
++};
++
+ static struct dma_buf *d1_export(struct drm_gem_object *obj, int flags)
+ {
+ 	DEFINE_DMA_BUF_EXPORT_INFO(info);
+ 	struct dma_buf *buf;
+ 
+-	info.ops = &d1_local_ops;
++	info.ops = gem_to_virtio_gpu_obj(obj)->dumb ?
++		&wsx_shmem_ops : &d1_local_ops;
+ 	info.size = obj->size;
+ 	info.flags = flags;
+ 	info.priv = obj;
+@@ -155,6 +167,9 @@
+ 	bool blob = bo->host3d_blob || bo->guest_blob;
+ 	DEFINE_DMA_BUF_EXPORT_INFO(exp_info);
+ 
++	if (vgdev->wsx_window && bo->dumb)
++		return d1_export(obj, flags);
++
+ 	if (vgdev->wsx_window && virtio_gpu_is_vram(bo) &&
+ 	    (bo->blob_flags & (VIRTGPU_BLOB_FLAG_USE_MAPPABLE | VIRTGPU_BLOB_FLAG_USE_SHAREABLE)))
+ 		return d1_export(obj, flags);
+@@ -346,7 +361,7 @@
+ 	struct drm_gem_object *obj;
+ 	int ret;
+ 
+-	if (buf->ops == &d1_local_ops) {
++	if (buf->ops == &d1_local_ops || buf->ops == &wsx_shmem_ops) {
+         obj = buf->priv;
+         if (obj->dev != dev || !vgdev->wsx_window)
+             return ERR_PTR(-EXDEV);
