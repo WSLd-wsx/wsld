@@ -369,6 +369,7 @@ mod tests {
         for launcher in ["wsx.exe", "wsld.exe"] {
             for (name, version) in [
                 ("WSX-CachyOS", "261123"),
+                ("WSX-Fedora-KDE", "45"),
                 ("WSX-Fedora-Workstation", "45"),
                 ("WSX-Omarchy", "4.0.6-r11"),
             ] {

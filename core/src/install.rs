@@ -326,10 +326,15 @@ mod tests {
         }
     }
     #[test]
-    fn fedora_workstation_stable_and_prerelease_keep_the_iso_identity() {
+    fn fedora_stable_and_prerelease_keep_the_iso_identity() {
+        check_fedora("WSX-fedora-workstation", "WSX-Fedora-Workstation");
+        check_fedora("WSX-fedora-kde", "WSX-Fedora-KDE");
+    }
+
+    fn check_fedora(distro: &str, prefix: &str) {
         let mut release = manifest();
         release.as_object_mut().unwrap().remove("upstream_commit");
-        release["distribution_id"] = "WSX-fedora-workstation".into();
+        release["distribution_id"] = distro.into();
         release["upstream_release"] = "45".into();
         release["upstream_image_sha256"] = "b".repeat(64).into();
         release["archive_format"] = "tar.xz".into();
@@ -339,10 +344,10 @@ mod tests {
             ("45", Channel::Stable),
             ("45-52112900618", Channel::PreRelease),
         ] {
-            let tag = format!("WSX-Fedora-Workstation-{version}");
+            let tag = format!("{prefix}-{version}");
             assert_eq!(distro_name(&tag, channel).unwrap(), tag);
             assert_eq!(
-                crate::catalog::rolling_image("WSX-fedora-workstation", version),
+                crate::catalog::rolling_image(distro, version),
                 version == "45"
             );
             release["image_version"] = version.into();
@@ -352,16 +357,14 @@ mod tests {
         release["wsx_revision"] = 12.into();
         assert!(crate::catalog::validate_manifest(&release).is_err());
         assert_eq!(
-            crate::catalog::order_for("WSX-fedora-workstation", "45-123").unwrap(),
+            crate::catalog::order_for(distro, "45-123").unwrap(),
             [45, 0, 0, 123]
         );
         release["wsx_revision"] = 52112900618_u64.into();
         release["graphics_stack"] = "debian-system".into();
         assert!(crate::catalog::validate_manifest(&release).is_err());
         for bad in ["0", "045", "45.1", "45-r1", "45-0", "45-01", "45-Beta"] {
-            assert!(
-                crate::catalog::Request::parse(&format!("WSX-Fedora-Workstation-{bad}")).is_err()
-            );
+            assert!(crate::catalog::Request::parse(&format!("{prefix}-{bad}")).is_err());
         }
     }
     #[test]
