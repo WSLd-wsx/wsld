@@ -266,8 +266,104 @@ pub fn restart_rejection(observed: &str) -> Option<&'static str> {
     }
 }
 
+// Windows timestamps are quantized in multiples of 100 ns. Taking their
+// low digits directly restricts selection to at most 200 of 20,000 pairs.
+// The instance distinguishes concurrent launches on the same clock tick.
+#[cfg(any(windows, test))]
+fn candidate_port(instance: &str, nonce: u128) -> u64 {
+    use std::hash::{DefaultHasher, Hash, Hasher};
+    let mut hasher = DefaultHasher::new();
+    (instance, nonce).hash(&mut hasher);
+    20_000 + (hasher.finish() % 20_000) * 2
+}
+
+// A shared log read can end in the middle of a write. Only complete records
+// from this launch's companion can establish listener readiness.
+#[cfg(any(windows, test))]
+fn input_listener_ready(text: &str, port: u64, pid: u64, instance: &str) -> Result<bool, String> {
+    let expected = format!("listening port={port} owner={pid} instance={instance}");
+    let mut ready = false;
+    let complete = text.rsplit_once('\n').map_or("", |(lines, _)| lines);
+    for line in complete.lines() {
+        let Some(message) = line.trim_end_matches('\r').strip_prefix("WSX_INPUT: ") else {
+            continue;
+        };
+        if !ready && message.eq_ignore_ascii_case(&expected) {
+            ready = true;
+            continue;
+        }
+        if let Some(reason) = message.strip_prefix("Input Hyper-V ") {
+            if matches!(reason, "bind/listen" | "socket") {
+                return Err(format!("Input Hyper-V {reason} failed on port {port}"));
+            }
+            for op in ["bind", "listen"] {
+                let prefix = format!("{op} port={port} error=");
+                if let Some(code) = reason
+                    .strip_prefix(&prefix)
+                    .and_then(|s| s.parse::<i32>().ok())
+                {
+                    return Err(format!(
+                        "Input Hyper-V {op} failed on port {port} (Winsock {code})"
+                    ));
+                }
+            }
+        }
+        return Err(format!(
+            "Unexpected input state before Guest preparation on port {port}"
+        ));
+    }
+    Ok(ready)
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn input_requires_complete_matching_listener_before_prepare() {
+        let check = |log: &str| super::input_listener_ready(log, 50001, 42, "abc");
+        let ready = "WSX_INPUT: listening port=50001 owner=42 instance=ABC\r\n";
+        for end in 0..ready.len() {
+            assert_eq!(check(&ready[..end]), Ok(false));
+        }
+        assert_eq!(check(ready), Ok(true));
+        assert_eq!(check(&format!("other {ready}")), Ok(false));
+        for wrong in [
+            ready.replace("50001", "50003"),
+            ready.replace("42", "43"),
+            ready.replace("ABC", "def"),
+            ready.repeat(2),
+            format!("{ready}WSX_INPUT: associated instance=abc\n"),
+            format!("{ready}WSX_INPUT: Input accept\n"),
+        ] {
+            assert!(check(&wrong).is_err());
+        }
+        assert!(check("WSX_INPUT: Input Hyper-V bind/listen\r\n")
+            .unwrap_err()
+            .contains("50001"));
+        for op in ["listen", "bind"] {
+            let log = format!("WSX_INPUT: Input Hyper-V {op} port=50001 error=10048\n");
+            assert!(check(&log).unwrap_err().contains("10048"));
+        }
+    }
+
+    #[test]
+    fn port_pairs_spread_across_instances_and_quantized_clock_ticks() {
+        let tick = 1_798_613_997_445_155_000;
+        for same_tick in [true, false] {
+            let mut pairs = std::collections::BTreeSet::new();
+            for i in 0..1024 {
+                let (id, time) = if same_tick {
+                    (i, tick)
+                } else {
+                    (0, tick + i * 100)
+                };
+                let port = super::candidate_port(&format!("instance-{id}"), time);
+                assert!(port >= 20_000 && port + 1 < 60_000 && port % 2 == 0);
+                pairs.insert(port);
+            }
+            assert!(pairs.len() > 900);
+        }
+    }
+
     #[test]
     fn generation_recovery_uses_current_authorities_not_historical_log() {
         let log="WSX_VM_EXIT_CONFIRMED instance=1234 source=owned-hcs-handle\nWSX_NATIVE: retaining native state and the original COM thread after failure";

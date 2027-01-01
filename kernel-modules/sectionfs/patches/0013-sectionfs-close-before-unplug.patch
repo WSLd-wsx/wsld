@@ -1,0 +1,37 @@
+--- a/gpu/virtgpu_drv.c
++++ b/gpu/virtgpu_drv.c
+@@ -28,4 +28,5 @@
+ 
+ #include <linux/aperture.h>
++#include <linux/iopoll.h>
+ #include <linux/module.h>
+ #include <linux/pci.h>
+@@ -141,6 +142,26 @@
+ 	struct drm_device *dev = vdev->priv;
+ 
+-	if (((struct virtio_gpu_device *)dev->dev_private)->wsx_query_only)
+-		virtio_gpu_wsx_cancel_queries(dev->dev_private);
++	struct virtio_gpu_device *vgdev = dev->dev_private;
++
++	if (vgdev->wsx_query_only)
++		virtio_gpu_wsx_cancel_queries(vgdev);
++	else if (vgdev->wsx_window && READ_ONCE(vgdev->wsx_window->admit)) {
++		int remaining;
++
++		/*
++		 * SectionFS STOP revokes admission before unregister. DRM drops
++		 * open_count after postclose queues CTX_DESTROY. Waiting until
++		 * after unplug would lose that command at drm_dev_enter().
++		 * This is a bounded grace period, never a retirement receipt.
++		 */
++		if (read_poll_timeout(atomic_read, remaining, !remaining,
++				      10000, 3000000, false, &dev->open_count))
++			drm_warn(dev, "SectionFS unplug with %d DRM opens remaining\n",
++				 remaining);
++		virtio_gpu_notify(vgdev);
++		virtio_synchronize_cbs(vdev);
++		flush_work(&vgdev->ctrlq.dequeue_work);
++		flush_work(&vgdev->obj_free_work);
++	}
+ 	drm_dev_unplug(dev);
+ 

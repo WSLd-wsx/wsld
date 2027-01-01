@@ -1,0 +1,56 @@
+--- a/gpu/virtgpu_display.c
++++ b/gpu/virtgpu_display.c
+@@ -410,6 +410,26 @@
+ 	return 0;
+ }
+ 
++/* A compositor can try LINEAR before registering the native framebuffer.
++ * Query the original backing before taking a linear reference. Never use
++ * pitch, offset or the order of ADDFB2 calls as proof of linear storage. */
++static int wsx_check_linear_layout(struct drm_device *dev, struct drm_gem_object *obj,
++				   u32 width, u32 height, u32 format)
++{
++	struct virtio_gpu_object *bo = gem_to_virtio_gpu_obj(obj);
++	int ret;
++
++	if (smp_load_acquire(&bo->wsx_opaque_valid))
++		return -EINVAL;
++	if (!format || !bo->host3d_blob ||
++	    !(bo->blob_flags & VIRTGPU_BLOB_FLAG_USE_SHAREABLE))
++		return 0;
++	ret = wsx_describe_fb(dev, obj, width, height, format);
++	if (!ret || ret == -ESTALE)
++		return -EINVAL;
++	return ret == -EREMOTEIO ? 0 : ret;
++}
++
+ static struct drm_framebuffer *
+ virtio_gpu_user_framebuffer_create(struct drm_device *dev,
+ 				   struct drm_file *file_priv,
+@@ -473,6 +493,15 @@
+ 		u64 end = (u64)(mode_cmd->height - 1) * mode_cmd->pitches[0] +
+ 			  mode_cmd->offsets[0] + row;
+ 
++		if (((mode_cmd->flags & DRM_MODE_FB_MODIFIERS) || mode_cmd->offsets[0]) &&
++		    mode_cmd->modifier[0] == DRM_FORMAT_MOD_LINEAR &&
++		    wsx_opaque_modifier_negotiated(vgdev)) {
++			ret = wsx_check_linear_layout(dev, obj, mode_cmd->width,
++						      mode_cmd->height,
++						      wsx_framebuffer_vk_format(vgdev, mode_cmd->pixel_format));
++			if (ret)
++				goto put;
++		}
+ 		/* A published optimal descriptor is immutable. A matching
+ 		 * logical row length cannot turn it into linear storage. */
+ 		if (smp_load_acquire(&bo->wsx_opaque_valid) ||
+--- a/gpu/kernel-vq.inc
++++ b/gpu/kernel-vq.inc
+@@ -77,6 +77,8 @@
+         reply->reserved || (reply->capabilities&7)!=7 || (reply->capabilities&~7)) ret=-EPROTO;
+     else if (request->op == WSX_OPAQUE_DESCRIBE && reply->status == 1)
+         ret = -EAGAIN; /* VK_NOT_READY: the renderer has not observed the bind. */
++    else if (request->op == WSX_OPAQUE_DESCRIBE && reply->status == -0x57535804)
++        ret = -ESTALE; /* Dedicated optimal export with incompatible metadata. */
+     else if (reply->status) ret=-EREMOTEIO;
+ out:
+     /* A timed-out response still owns its wait storage until the real callback.

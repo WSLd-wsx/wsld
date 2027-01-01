@@ -1,0 +1,55 @@
+--- a/gpu/virtgpu_display.c
++++ b/gpu/virtgpu_display.c
+@@ -427,7 +427,7 @@
+ 	ret = wsx_describe_fb(dev, obj, width, height, format);
+ 	if (!ret || ret == -ESTALE)
+ 		return -EINVAL;
+-	return ret == -EREMOTEIO ? 0 : ret;
++	return ret == -ENODATA ? 0 : ret;
+ }
+ 
+ static struct drm_framebuffer *
+@@ -478,7 +478,9 @@
+ 					implicit_mode.modifier[0] = DRM_FORMAT_MOD_INVALID;
+ 				mode = &implicit_mode;
+ 				opaque = true;
+-			} else if (explicit_opaque || ret != -EREMOTEIO) {
++			} else if (explicit_opaque || ret != -ENODATA) {
++				if (ret == -ENODATA)
++					ret = -EINVAL;
+ 				goto put;
+ 			}
+ 		}
+@@ -496,6 +498,12 @@
+ 		if (((mode_cmd->flags & DRM_MODE_FB_MODIFIERS) || mode_cmd->offsets[0]) &&
+ 		    mode_cmd->modifier[0] == DRM_FORMAT_MOD_LINEAR &&
+ 		    wsx_opaque_modifier_negotiated(vgdev)) {
++			/* Native linear images have a zero binding offset. */
++			if (mode_cmd->offsets[0] && bo->host3d_blob &&
++			    (bo->blob_flags & VIRTGPU_BLOB_FLAG_USE_SHAREABLE)) {
++				ret = -EINVAL;
++				goto put;
++			}
+ 			ret = wsx_check_linear_layout(dev, obj, mode_cmd->width,
+ 						      mode_cmd->height,
+ 						      wsx_framebuffer_vk_format(vgdev, mode_cmd->pixel_format));
+--- a/gpu/kernel-vq.inc
++++ b/gpu/kernel-vq.inc
+@@ -75,6 +75,17 @@
+     *reply=wait->reply;
+     if (reply->magic!=WSX_OPAQUE_MAGIC || reply->version!=1 || reply->op!=request->op ||
+         reply->reserved || (reply->capabilities&7)!=7 || (reply->capabilities&~7)) ret=-EPROTO;
++    else if (reply->status == -0x57535806) {
++        /* This is the only DESCRIBE result allowing linear registration.
++         * Never turn a failed query or a stale reply into a layout. */
++        if (request->op != WSX_OPAQUE_DESCRIBE ||
++            (request->format != 37 && request->format != 44) ||
++            memcmp(request->instance, reply->instance, sizeof(reply->instance)) ||
++            memchr_inv(&reply->contract, 0, sizeof(reply->contract)))
++            ret = -EPROTO;
++        else
++            ret = -ENODATA;
++    }
+     else if (request->op == WSX_OPAQUE_DESCRIBE && reply->status == 1)
+         ret = -EAGAIN; /* VK_NOT_READY: the renderer has not observed the bind. */
+     else if (request->op == WSX_OPAQUE_DESCRIBE && reply->status == -0x57535804)

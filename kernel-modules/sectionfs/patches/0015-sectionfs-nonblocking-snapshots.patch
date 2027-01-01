@@ -1,0 +1,193 @@
+--- a/gpu/virtgpu_plane.c
++++ b/gpu/virtgpu_plane.c
+@@ -30,6 +30,7 @@
+ #include <linux/virtio_dma_buf.h>
+ #include <drm/drm_managed.h>
+ #include <drm/drm_panic.h>
++#include <drm/drm_vblank.h>
+ 
+ #include "virtgpu_drv.h"
+ 
+@@ -264,6 +265,22 @@
+ 	}
+ }
+ 
++/* The commit tail cannot return an ioctl error. Propagate a rejected
++ * snapshot through OUT_FENCE_PTR before atomic_flush arms the event. */
++static void wsx_snapshot_error(struct drm_plane *plane, int ret)
++{
++	struct drm_crtc *crtc = plane->state->crtc;
++	struct drm_pending_vblank_event *event;
++
++	if (crtc) {
++		event = crtc->state->event;
++		if (event && event->base.fence)
++			dma_fence_set_error(event->base.fence, ret);
++	}
++	drm_err_ratelimited(plane->dev, "SectionFS plane %u snapshot failed: %d\n",
++			    plane->base.id, ret);
++}
++
+ static void virtio_gpu_primary_plane_update(struct drm_plane *plane,
+ 					    struct drm_atomic_state *state)
+ {
+@@ -303,6 +320,15 @@
+ 		};
+ 		int ret;
+ 
++		if (s->wsx_nonblock) {
++			ret = wsx_cpu_upload(vgdev, s);
++			if (ret) {
++				output->needs_modeset = true;
++				wsx_snapshot_error(plane, ret);
++				wsx_cpu_end(vgdev, s, 1);
++				return;
++			}
++		}
+ 		if (WARN_ON(!s->cpu_image))
+ 			return;
+ 		ret = wsx_opaque_scanout(vgdev, output->index, gem_to_virtio_gpu_obj(s->cpu_image),
+@@ -312,7 +338,7 @@
+ 			ret = wsx_cpu_flush(vgdev, s->cpu_image, plane->state);
+ 		output->needs_modeset = ret != 0;
+ 		if (ret)
+-			drm_err(dev, "CPU scanout retirement unconfirmed: %d\n", ret);
++			wsx_snapshot_error(plane, ret);
+ 		wsx_cpu_end(vgdev, s, ret);
+ 		return;
+ 	}
+@@ -413,40 +439,22 @@
+ 
+ static int wsx_cursor_prepare(struct drm_plane_state *s)
+ {
++	struct virtio_gpu_plane_state *next = to_virtio_gpu_plane_state(s);
+ 	struct drm_plane_state *old = s->plane->state;
+-	struct drm_framebuffer *fb = s->fb;
+-	struct drm_gem_object *obj = fb->obj[0];
+-	struct iosys_map map = {};
+-	void *pixels;
+-	int ret, y;
+-
+-	if (old && old->fb == fb && !s->fb_damage_clips && !s->fence &&
++	int ret;
++
++	if (old && old->fb == s->fb && !s->fb_damage_clips && !s->fence &&
+ 	    old->hotspot_x == s->hotspot_x && old->hotspot_y == s->hotspot_y &&
+ 	    (old->crtc_x != s->crtc_x || old->crtc_y != s->crtc_y))
+ 		return 0;
+-	if (s->fence) {
+-		long wait = dma_fence_wait_timeout(s->fence, true, 5 * HZ);
+-
+-		if (wait <= 0)
+-			return wait ? wait : -ETIMEDOUT;
+-		ret = dma_fence_get_status(s->fence);
+-		if (ret < 0)
+-			return ret;
+-	}
+-	pixels = kmalloc(WSX_CURSOR_BYTES, GFP_KERNEL);
+-	if (!pixels)
++	next->cursor_pixels = kmalloc(WSX_CURSOR_BYTES, GFP_KERNEL);
++	if (!next->cursor_pixels)
+ 		return -ENOMEM;
+-	ret = drm_gem_vmap(obj, &map);
+-	if (!ret) {
+-		for (y = 0; y < 64; y++)
+-			iosys_map_memcpy_from(pixels + y * 256, &map,
+-					      fb->offsets[0] + (size_t)y * fb->pitches[0], 256);
+-		drm_gem_vunmap(obj, &map);
+-	}
+-	if (ret)
+-		kfree(pixels);
+-	else
+-		to_virtio_gpu_plane_state(s)->cursor_pixels = pixels;
++	ret = wsx_cpu_pin(next);
++	if (ret) {
++		kfree(next->cursor_pixels);
++		next->cursor_pixels = NULL;
++	}
+ 	return ret;
+ }
+ 
+@@ -529,6 +537,7 @@
+ 	kfree(vgplane_st->cursor_pixels);
+ 	vgplane_st->cursor_pixels = NULL;
+ 	wsx_cpu_end(plane->dev->dev_private, vgplane_st, 1);
++	wsx_cpu_unpin(vgplane_st);
+ 	if (vgplane_st->fence) {
+ 		dma_fence_put(&vgplane_st->fence->f);
+ 		vgplane_st->fence = NULL;
+@@ -553,6 +562,12 @@
+ 	uint32_t handle;
+ 
+ 	if (vgdev->wsx_window) {
++		int ret = wsx_cursor_copy(to_virtio_gpu_plane_state(plane->state));
++
++		if (ret) {
++			wsx_snapshot_error(plane, ret);
++			return;
++		}
+ 		wsx_cursor_submit(vgdev, plane->state);
+ 		return;
+ 	}
+--- a/gpu/virtgpu_drv.h
++++ b/gpu/virtgpu_drv.h
+@@ -236,7 +236,7 @@
+ 	enum wsx_cpu_phase phase;
+ 	u32 flush_count;
+ 	u64 serial;
+-	struct drm_framebuffer *source;
++	struct wsx_cpu_source *source;
+ 	struct drm_gem_object *image;
+ };
+ 
+@@ -246,6 +246,8 @@
+ 	struct drm_gem_object *cpu_image;
+ 	u64 cpu_serial;
+ 	void *cursor_pixels;
++	bool wsx_nonblock;
++	struct wsx_cpu_source *source;
+ };
+ #define to_virtio_gpu_plane_state(x) \
+ 	container_of(x, struct virtio_gpu_plane_state, base)
+@@ -345,6 +347,10 @@
+ /* virtgpu_ioctl.c */
+ void wsx_cursor_submit(struct virtio_gpu_device *, struct drm_plane_state *);
+ void wsx_cpu_close(struct virtio_gpu_device *, struct drm_file *);
++int wsx_cpu_pin(struct virtio_gpu_plane_state *);
++void wsx_cpu_unpin(struct virtio_gpu_plane_state *);
++int wsx_cursor_copy(struct virtio_gpu_plane_state *);
++int wsx_cpu_upload(struct virtio_gpu_device *, struct virtio_gpu_plane_state *);
+ int wsx_cpu_prepare(struct virtio_gpu_device *, struct drm_plane_state *);
+ void wsx_cpu_end(struct virtio_gpu_device *, struct virtio_gpu_plane_state *, int);
+ int wsx_cpu_flush(struct virtio_gpu_device *, struct drm_gem_object *, struct drm_plane_state *);
+--- a/gpu/virtgpu_display.c
++++ b/gpu/virtgpu_display.c
+@@ -434,10 +434,27 @@
+ 	return ERR_PTR(ret);
+ }
+ 
++/* The generic helper passes nonblock only to this hook. Carry it in the
++ * transaction's private plane state, never in a per-device flag. */
++static int wsx_atomic_commit(struct drm_device *dev, struct drm_atomic_state *state,
++			     bool nonblock)
++{
++	struct virtio_gpu_device *vgdev = dev->dev_private;
++	struct drm_plane_state *next;
++	struct drm_plane *plane;
++	int i;
++
++	if (vgdev->wsx_window) {
++		for_each_new_plane_in_state(state, plane, next, i)
++			to_virtio_gpu_plane_state(next)->wsx_nonblock = nonblock;
++	}
++	return drm_atomic_helper_commit(dev, state, nonblock);
++}
++
+ static const struct drm_mode_config_funcs virtio_gpu_mode_funcs = {
+ 	.fb_create = virtio_gpu_user_framebuffer_create,
+ 	.atomic_check = drm_atomic_helper_check,
+-	.atomic_commit = drm_atomic_helper_commit,
++	.atomic_commit = wsx_atomic_commit,
+ };
+ 
+ int virtio_gpu_modeset_init(struct virtio_gpu_device *vgdev)

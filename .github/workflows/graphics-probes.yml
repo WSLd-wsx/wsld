@@ -7,9 +7,26 @@ on:
       - 'integration/venus-webgpu/canvas-regression.html'
       - 'integration/venus-webgpu/firefox-regression.py'
       - 'scripts/check-graphics-runs.py'
+      - 'scripts/prepare-graphics-matrix.py'
+      - 'tests/test_graphics_matrix.py'
+      - 'tests/test_graphics_startup.py'
       - 'tests/test_firefox_regression.py'
       - 'tests/test_graphics_runs.py'
+      - 'tests/test_wayland_session.py'
+      - 'tests/test_sectionfs_*.py'
+      - 'tests/sectionfs-*.c'
+      - 'core/guest/module-reuse.py'
+      - 'core/guest/module-group.py'
+      - 'tests/graphics-probe-ipc.c'
+      - 'tests/graphics-fb-recreate.c'
+      - 'tests/graphics-gbm-replay.c'
+      - 'tests/graphics-dumb-legacy.c'
+      - 'tests/graphics-dri3-grid.c'
+      - 'tests/graphics-wsi-readback.c'
+      - 'tests/graphics-sync2.c'
+      - 'tests/graphics-xcb-frames.c'
       - 'kernel-modules/sectionfs/**'
+      - 'kernel-modules/reference-6.18/**'
       - '.github/workflows/graphics-probes.yml'
 permissions:
   contents: read
@@ -21,8 +38,18 @@ jobs:
         with:
           persist-credentials: false
       - run: |
+          cc -std=c11 -Wall -Wextra -Werror tests/graphics-probe-ipc.c -o /tmp/graphics-probe-ipc
+          /tmp/graphics-probe-ipc
           python3 -m unittest discover -s tests -p test_graphics_runs.py
+          python3 -m unittest discover -s tests -p test_wayland_session.py
+          python3 -m unittest discover -s tests -p test_graphics_matrix.py
+          python3 -m unittest discover -s tests -p 'test_sectionfs_*.py'
           python3 -m unittest discover -s tests -p test_firefox_regression.py
+      - name: Check simulated DRM callbacks for memory and arithmetic errors
+        env:
+          HOSTCC: gcc -O1 -fsanitize=address,undefined -static-libasan -static-libubsan -no-pie -fno-sanitize-recover=all
+          ASAN_OPTIONS: detect_leaks=1
+        run: python3 -m unittest discover -s tests -p 'test_sectionfs_*.py'
   build:
     runs-on: ubuntu-24.04
     strategy:
@@ -37,25 +64,81 @@ jobs:
         run: |
           if command -v apt-get >/dev/null; then
             apt-get update
-            apt-get install -y --no-install-recommends gcc libc6-dev libdrm-dev libgbm-dev libvulkan-dev libxcb1-dev libxcb-dri3-dev pkg-config
+            apt-get install -y --no-install-recommends python3 patch gcc libc6-dev libdrm-dev libgbm-dev libvulkan-dev mesa-vulkan-drivers libxcb1-dev libxcb-dri3-dev pkg-config libwayland-dev libwayland-bin wayland-protocols
           else
-            dnf install -y gcc libdrm-devel mesa-libgbm-devel vulkan-loader-devel libxcb-devel pkgconf-pkg-config
+            dnf install -y python3 patch gcc libdrm-devel mesa-libgbm-devel vulkan-loader-devel mesa-vulkan-drivers libxcb-devel pkgconf-pkg-config wayland-devel wayland-protocols-devel /usr/bin/wayland-scanner
           fi
+      - name: Decode primary plane formats with distribution libdrm
+        run: |
+          set -eu
+          flags=$(pkg-config --cflags --libs libdrm)
+          LIBDRM_TEST_FLAGS="$flags" HOSTCC=gcc python3 -m unittest tests.test_sectionfs_unplug.SectionFSTests.test_primary_format_negotiation
       - name: Compile probes and reject invalid inputs without a GPU
         working-directory: integration/graphics-kms
         run: |
           set -eu
           cc -std=c11 -Wall -Wextra -Werror $(pkg-config --cflags libdrm) dumb.c -o dumb
+          cc -std=c11 -Wall -Wextra -Werror $(pkg-config --cflags libdrm) ../../tests/graphics-dumb-legacy.c -o /tmp/dumb-legacy
+          /tmp/dumb-legacy 2>/tmp/dumb-legacy.log || { cat /tmp/dumb-legacy.log; exit 1; }
           cc -std=c11 -Wall -Wextra -Werror $(pkg-config --cflags libdrm gbm) gbm-share.c -o gbm-share $(pkg-config --libs gbm)
-          cc -std=c11 -Wall -Wextra -Werror $(pkg-config --cflags libdrm) cpu-scanout.c -o cpu-scanout $(pkg-config --libs libdrm)
+          cc -std=c11 -Wall -Wextra -Werror $(pkg-config --cflags libdrm gbm) ../../tests/graphics-gbm-replay.c -o /tmp/gbm-replay $(pkg-config --libs gbm)
+          /tmp/gbm-replay 2>/tmp/gbm-replay.log || { cat /tmp/gbm-replay.log; exit 1; }
+          cc -std=c11 -Wall -Wextra -Werror -pthread $(pkg-config --cflags libdrm vulkan) cpu-scanout.c kms-gate.c -o cpu-scanout $(pkg-config --libs libdrm vulkan)
           cc -std=c11 -Wall -Wextra -Werror $(pkg-config --cflags libdrm gbm xcb-dri3 xcb) dri3.c -o dri3 $(pkg-config --libs libdrm gbm xcb-dri3 xcb)
+          cc -std=c11 -Wall -Wextra -Werror $(pkg-config --cflags libdrm gbm xcb-dri3 xcb) ../../tests/graphics-dri3-grid.c -o /tmp/dri3-grid $(pkg-config --libs libdrm gbm xcb-dri3 xcb)
+          /tmp/dri3-grid
           cc -std=c11 -Wall -Wextra -Werror $(pkg-config --cflags vulkan xcb) vulkan-xcb.c -o vulkan-xcb $(pkg-config --libs vulkan xcb)
-          cc -std=c11 -Wall -Wextra -Werror $(pkg-config --cflags vulkan) vulkan-dmabuf.c -o vulkan-dmabuf $(pkg-config --libs vulkan)
-          for probe in dri3 vulkan-xcb vulkan-dmabuf; do
+          cc -std=c11 -Wall -Wextra -Werror $(pkg-config --cflags vulkan xcb) ../../tests/graphics-xcb-frames.c -o /tmp/xcb-frames $(pkg-config --libs vulkan xcb)
+          /tmp/xcb-frames
+          result=0
+          /tmp/xcb-frames --stuck 2>/tmp/xcb-stuck.log || result=$?
+          test "$result" = 1
+          grep -q 'WSI FAIL XCB presented pixels' /tmp/xcb-stuck.log
+          sh build-wayland.sh
+          cc -std=c11 -Wall -Wextra -Werror $(pkg-config --cflags vulkan) ../../tests/graphics-wsi-readback.c -o /tmp/wsi-readback $(pkg-config --libs vulkan)
+          set -- /usr/share/vulkan/icd.d/lvp_icd*.json
+          test "$#" -eq 1 && test -f "$1" || exit 1
+          VK_DRIVER_FILES="$1" /tmp/wsi-readback
+          VK_DRIVER_FILES="$1" timeout 45s /tmp/wsi-readback --headless
+          cc -std=c11 -pthread -Wall -Wextra -Werror $(pkg-config --cflags libdrm vulkan) ../../tests/graphics-sync2.c kms-direct.c -o /tmp/graphics-sync2 $(pkg-config --libs libdrm vulkan)
+          VK_DRIVER_FILES="$1" /tmp/graphics-sync2
+          cc -std=c11 -pthread -Wall -Wextra -Werror $(pkg-config --cflags libdrm vulkan) vulkan-dmabuf.c kms-direct.c -o vulkan-dmabuf $(pkg-config --libs libdrm vulkan)
+          cc -std=c11 -Wall -Wextra -Werror $(pkg-config --cflags libdrm) ../../tests/graphics-fb-recreate.c -o /tmp/fb-recreate $(pkg-config --libs libdrm)
+          /tmp/fb-recreate
+          cc -std=c11 -Wall -Wextra -Werror $(pkg-config --cflags vulkan) vulkan-local-copy.c -o vulkan-local-copy $(pkg-config --libs vulkan)
+          # Container builds run as root. Drop credentials before loading test code.
+          WSX_TEST_PROBE_BIN="$PWD" python3 -I - <<'PYTHON'
+          import os, sys
+          if os.geteuid() == 0:
+              os.setgroups([])
+              os.setgid(65534)
+              os.setuid(65534)
+          os.execv(sys.executable, [sys.executable, '-I', '-B', '-m', 'unittest', 'discover',
+                                    '-s', '../../tests', '-p', 'test_graphics_startup.py'])
+          PYTHON
+          for probe in dri3 vulkan-xcb vulkan-wayland vulkan-dmabuf vulkan-local-copy; do
             result=0
-            env -u DISPLAY "./$probe" /dev/null || result=$?
+            env -u DISPLAY -u WAYLAND_DISPLAY "./$probe" /dev/null || result=$?
             test "$result" = 2
           done
+          result=0
+          ./vulkan-dmabuf /dev/null --linear --normal-fp16 || result=$?
+          test "$result" = 2
+          result=0
+          ./vulkan-dmabuf /dev/null --linear --delayed || result=$?
+          test "$result" = 2
+          result=0
+          ./vulkan-dmabuf /dev/null --layouts || result=$?
+          test "$result" = 2
+          result=0
+          ./vulkan-dmabuf /dev/null --isolated-inactive-card /dev/null || result=$?
+          test "$result" = 2
+          result=0
+          ./vulkan-dmabuf /dev/null --isolated-inactive-card /dev/null --rgb30 || result=$?
+          test "$result" = 2
+          result=0
+          ./vulkan-dmabuf /dev/null --isolated-inactive-card /dev/null --rgb30 --after-exit --late-import || result=$?
+          test "$result" = 2
           result=0
           ./cpu-scanout --isolated-inactive-card /dev/null || result=$?
           test "$result" = 1
@@ -65,3 +148,23 @@ jobs:
           result=0
           ./gbm-share /dev/null invalid || result=$?
           test "$result" = 2
+          result=0
+          ./gbm-share /dev/null 7f57535800000001 --rgb30 || result=$?
+          test "$result" = 1
+          result=0
+          ./gbm-share /dev/null 0 --framebuffers || result=$?
+          test "$result" = 1
+          result=0
+          ./cpu-scanout --isolated-inactive-card /dev/null --handoff || result=$?
+          test "$result" = 1
+          result=0
+          ./cpu-scanout --isolated-inactive-card /dev/null --channels || result=$?
+          test "$result" = 1
+          for suite in unorm16 rgb4444 rgb5551; do
+            result=0
+            ./cpu-scanout --isolated-inactive-card /dev/null --"$suite" || result=$?
+            test "$result" = 1
+          done
+          result=0
+          ./cpu-scanout --isolated-inactive-card /dev/null --rgb30 || result=$?
+          test "$result" = 1

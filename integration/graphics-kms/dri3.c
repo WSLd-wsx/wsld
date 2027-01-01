@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: MIT
 // A real DRI3 pixmap exchange through the admitted X server and render node.
 #define _GNU_SOURCE
+#include "pattern.h"
+#include "x11-layout.h"
 #include <drm_fourcc.h>
 #include <fcntl.h>
 #include <gbm.h>
@@ -58,6 +60,54 @@ static int same_device(int fd, int render)
            S_ISDIR(actual.st_mode) && actual.st_dev == expected.st_dev && actual.st_ino == expected.st_ino;
 }
 
+// Use an odd extent so that the color boundaries are not evenly spaced.
+// Only read back private pixmaps created by this probe.
+enum { w = 257, h = 129 };
+
+static xcb_rectangle_t grid_rectangle(unsigned col, unsigned row)
+{
+    unsigned x = (col * w + 2) / 3, y = (row * h + 2) / 3;
+    unsigned right = ((col + 1) * w + 2) / 3, bottom = ((row + 1) * h + 2) / 3;
+    return (xcb_rectangle_t){x, y, right - x, bottom - y};
+}
+
+static int draw_grid(xcb_connection_t *c, xcb_pixmap_t pixmap, struct x11_layout layout, unsigned phase)
+{
+    xcb_gcontext_t gc = xcb_generate_id(c);
+    if (checked(c, xcb_create_gc_checked(c, gc, pixmap, 0, NULL))) return -1;
+    for (unsigned row = 0; row < 3; row++) {
+        for (unsigned col = 0; col < 3; col++) {
+            xcb_rectangle_t rect = grid_rectangle(col, row);
+            uint32_t color = x11_color(layout, pattern(phase, rect.x, rect.y, w, h));
+            if (checked(c, xcb_change_gc_checked(c, gc, XCB_GC_FOREGROUND, &color)) ||
+                checked(c, xcb_poly_fill_rectangle_checked(c, pixmap, gc, 1, &rect))) return -1;
+        }
+    }
+    return checked(c, xcb_free_gc_checked(c, gc));
+}
+
+static int matches_grid(const uint32_t *data, struct x11_layout layout, unsigned phase)
+{
+    for (unsigned y = 0; y < h; y++)
+        for (unsigned x = 0; x < w; x++)
+            if (!x11_matches(layout, data[y * w + x], pattern(phase, x, y, w, h))) return 0;
+    return 1;
+}
+
+static int verify_grid(xcb_connection_t *c, xcb_pixmap_t pixmap, struct x11_layout layout, unsigned phase)
+{
+    int rc = -1;
+    xcb_get_image_reply_t *pixels = xcb_get_image_reply(c, xcb_get_image(c,
+        XCB_IMAGE_FORMAT_Z_PIXMAP, pixmap, 0, 0, w, h, UINT32_MAX), NULL);
+    CHECK(pixels && pixels->depth == layout.depth && xcb_get_image_data_length(pixels) == 4 * w * h);
+    const uint32_t *data = (void *)xcb_get_image_data(pixels);
+    CHECK(matches_grid(data, layout, phase));
+    rc = 0;
+out:
+    free(pixels);
+    return rc;
+}
+
 int main(int argc, char **argv)
 {
     if (argc != 2 || !getenv("DISPLAY")) {
@@ -72,7 +122,8 @@ int main(int argc, char **argv)
     xcb_dri3_get_supported_modifiers_reply_t *mods = NULL;
     xcb_dri3_open_reply_t *open_reply = NULL;
     xcb_dri3_buffers_from_pixmap_reply_t *exported = NULL;
-    xcb_get_image_reply_t *pixels = NULL;
+    xcb_connection_t *peer = NULL;
+    xcb_dri3_query_version_reply_t *peer_version = NULL;
     struct gbm_device *producer = NULL, *consumer = NULL;
     struct gbm_bo *source = NULL, *imported = NULL;
     second = open(argv[1], O_RDWR | O_CLOEXEC | O_NOFOLLOW);
@@ -82,7 +133,11 @@ int main(int argc, char **argv)
     CHECK(c && !xcb_connection_has_error(c));
     xcb_screen_iterator_t it = xcb_setup_roots_iterator(xcb_get_setup(c));
     while (screen-- > 0 && it.rem) xcb_screen_next(&it);
-    CHECK(it.rem && it.data->root_depth == 24);
+    struct x11_layout layout, peer_layout;
+    CHECK(it.rem && x11_screen_layout(c, it.data, &layout));
+    const uint32_t format = layout.depth == 30 ?
+        (layout.bgr ? GBM_FORMAT_XBGR2101010 : GBM_FORMAT_XRGB2101010) :
+        (layout.bgr ? GBM_FORMAT_XBGR8888 : GBM_FORMAT_XRGB8888);
     xcb_window_t root = it.data->root;
     version = xcb_dri3_query_version_reply(c, xcb_dri3_query_version(c, 1, 2), NULL);
     CHECK(version && version->major_version == 1 && version->minor_version >= 2);
@@ -90,7 +145,7 @@ int main(int argc, char **argv)
     CHECK(open_reply);
     opened = xcb_dri3_open_reply_fds(c, open_reply);
     CHECK(open_reply->nfd == 1 && opened && same_device(opened[0], second));
-    mods = xcb_dri3_get_supported_modifiers_reply(c, xcb_dri3_get_supported_modifiers(c, root, 24, 32), NULL);
+    mods = xcb_dri3_get_supported_modifiers_reply(c, xcb_dri3_get_supported_modifiers(c, root, layout.depth, 32), NULL);
     CHECK(mods);
     CHECK(includes(xcb_dri3_get_supported_modifiers_screen_modifiers(mods),
                    xcb_dri3_get_supported_modifiers_screen_modifiers_length(mods), modifier) ||
@@ -99,8 +154,8 @@ int main(int argc, char **argv)
     producer = gbm_create_device(opened[0]);
     consumer = gbm_create_device(second);
     CHECK(producer && consumer);
-    const uint32_t w = 257, h = 129, usage = GBM_BO_USE_RENDERING;
-    source = gbm_bo_create_with_modifiers2(producer, w, h, GBM_FORMAT_XRGB8888, &modifier, 1, usage);
+    const uint32_t usage = GBM_BO_USE_RENDERING;
+    source = gbm_bo_create_with_modifiers2(producer, w, h, format, &modifier, 1, usage);
     CHECK(source && gbm_bo_get_plane_count(source) == 1 && gbm_bo_get_modifier(source) == modifier);
     uint32_t stride = gbm_bo_get_stride(source);
     CHECK(stride >= w * 4 && stride <= INT_MAX && !gbm_bo_get_offset(source, 0));
@@ -108,36 +163,73 @@ int main(int argc, char **argv)
     CHECK(fd >= 0);
     xcb_pixmap_t pixmap = xcb_generate_id(c);
     xcb_void_cookie_t pix = xcb_dri3_pixmap_from_buffers_checked(c, pixmap, root, 1, w, h,
-        stride, 0, 0, 0, 0, 0, 0, 0, 24, 32, modifier, &fd);
+        stride, 0, 0, 0, 0, 0, 0, 0, layout.depth, 32, modifier, &fd);
     fd = -1; // XCB owns the transmitted descriptor.
     CHECK(!checked(c, pix));
     gbm_bo_destroy(source);
     source = NULL;
-    const uint32_t color = 0x36ba71;
-    xcb_gcontext_t gc = xcb_generate_id(c);
-    CHECK(!checked(c, xcb_create_gc_checked(c, gc, pixmap, XCB_GC_FOREGROUND, &color)));
-    const xcb_rectangle_t rect = {0, 0, w, h};
-    CHECK(!checked(c, xcb_poly_fill_rectangle_checked(c, pixmap, gc, 1, &rect)));
-    pixels = xcb_get_image_reply(c, xcb_get_image(c, XCB_IMAGE_FORMAT_Z_PIXMAP, pixmap,
-        0, 0, w, h, UINT32_MAX), NULL);
-    CHECK(pixels && pixels->depth == 24 && xcb_get_image_data_length(pixels) == (int)(4 * w * h));
-    const uint32_t *data = (void *)xcb_get_image_data(pixels);
-    for (uint32_t i = 0; i < w * h; ++i) CHECK((data[i] & 0xffffff) == color);
+    CHECK(!draw_grid(c, pixmap, layout, 0) && !verify_grid(c, pixmap, layout, 0));
     exported = xcb_dri3_buffers_from_pixmap_reply(c, xcb_dri3_buffers_from_pixmap(c, pixmap), NULL);
     CHECK(exported);
     fds = xcb_dri3_buffers_from_pixmap_reply_fds(c, exported);
-    CHECK(exported->nfd == 1 && fds && exported->modifier == modifier && exported->depth == 24 &&
+    CHECK(exported->nfd == 1 && fds && fds[0] >= 0 && exported->modifier == modifier && exported->depth == layout.depth &&
           exported->bpp == 32 && exported->width == w && exported->height == h &&
+          xcb_dri3_buffers_from_pixmap_strides_length(exported) == 1 &&
+          xcb_dri3_buffers_from_pixmap_offsets_length(exported) == 1 &&
           xcb_dri3_buffers_from_pixmap_strides(exported)[0] == stride &&
           !xcb_dri3_buffers_from_pixmap_offsets(exported)[0]);
-    CHECK(!checked(c, xcb_free_gc_checked(c, gc)));
     CHECK(!checked(c, xcb_free_pixmap_checked(c, pixmap)));
+    // Keep a second client connected across producer shutdown. The DMA-BUF
+    // must survive loss of the first client, pixmap and GBM device.
+    peer = xcb_connect(NULL, &screen);
+    CHECK(peer && !xcb_connection_has_error(peer));
+    it = xcb_setup_roots_iterator(xcb_get_setup(peer));
+    while (screen-- > 0 && it.rem) xcb_screen_next(&it);
+    CHECK(it.rem && it.data->root == root && x11_screen_layout(peer, it.data, &peer_layout) &&
+          peer_layout.depth == layout.depth && peer_layout.bgr == layout.bgr);
+    peer_version = xcb_dri3_query_version_reply(peer, xcb_dri3_query_version(peer, 1, 2), NULL);
+    CHECK(peer_version && peer_version->major_version == version->major_version &&
+          peer_version->minor_version == version->minor_version);
+    gbm_device_destroy(producer);
+    producer = NULL;
+    int closed = close(opened[0]);
+    opened = NULL;
+    CHECK(!closed);
+    fd = fds[0];
+    fds = NULL;
+    xcb_disconnect(c);
+    c = NULL;
     struct gbm_import_fd_modifier_data desc = {
-        .width = w, .height = h, .format = GBM_FORMAT_XRGB8888, .num_fds = 1,
-        .fds = {fds[0]}, .strides = {(int)stride}, .modifier = modifier,
+        .width = w, .height = h, .format = format, .num_fds = 1,
+        .fds = {fd}, .strides = {(int)stride}, .modifier = modifier,
     };
     imported = gbm_bo_import(consumer, GBM_BO_IMPORT_FD_MODIFIER, &desc, usage);
-    CHECK(imported && gbm_bo_get_modifier(imported) == modifier && gbm_bo_get_stride(imported) == stride);
+    CHECK(imported && gbm_bo_get_modifier(imported) == modifier && gbm_bo_get_stride(imported) == stride &&
+          gbm_bo_get_width(imported) == w && gbm_bo_get_height(imported) == h &&
+          gbm_bo_get_format(imported) == format &&
+          gbm_bo_get_plane_count(imported) == 1 && !gbm_bo_get_offset(imported, 0));
+    closed = close(fd);
+    fd = -1;
+    CHECK(!closed);
+    fd = gbm_bo_get_fd(imported);
+    CHECK(fd >= 0);
+    gbm_bo_destroy(imported);
+    imported = NULL;
+    gbm_device_destroy(consumer);
+    consumer = NULL;
+    closed = close(second);
+    second = -1;
+    CHECK(!closed);
+    pixmap = xcb_generate_id(peer);
+    pix = xcb_dri3_pixmap_from_buffers_checked(peer, pixmap, root, 1, w, h,
+        stride, 0, 0, 0, 0, 0, 0, 0, layout.depth, 32, modifier, &fd);
+    fd = -1;
+    CHECK(!checked(peer, pix));
+    CHECK(!verify_grid(peer, pixmap, layout, 0));
+    CHECK(!draw_grid(peer, pixmap, layout, 1) && !verify_grid(peer, pixmap, layout, 1));
+    CHECK(!checked(peer, xcb_free_pixmap_checked(peer, pixmap)));
+    printf("DRI3 clients=2 size=%ux%u producer_closed=1 retained=%u rewritten=%u format=%s\n",
+           w, h, w * h, w * h, x11_format_name(layout));
     printf("PASS DRI3 %u.%u pixmap write/read and GBM reimport modifier=%016" PRIx64 " stride=%u\n",
            version->major_version, version->minor_version, modifier, stride);
     rc = 0;
@@ -149,7 +241,8 @@ out:
     if (consumer) gbm_device_destroy(consumer);
     if (fds) for (int i = 0; i < exported->nfd; i++) close(fds[i]);
     if (opened) for (int i = 0; i < open_reply->nfd; i++) close(opened[i]);
-    free(pixels);
+    free(peer_version);
+    if (peer) xcb_disconnect(peer);
     free(exported);
     free(mods);
     free(open_reply);

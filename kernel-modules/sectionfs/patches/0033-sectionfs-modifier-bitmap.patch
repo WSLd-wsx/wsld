@@ -1,0 +1,60 @@
+--- a/gpu/virtgpu_plane.c
++++ b/gpu/virtgpu_plane.c
+@@ -46,10 +46,17 @@
+ MODULE_PARM_DESC(wsx_cpu_rgb30, "Advertise CPU-only RGB30 primary formats for isolated KMS tests");
+ 
++/* Some libdrm iterators evaluate the modifier bitmap with a signed
++ * 32-bit shift. Keep identical modifier sets at i and i+32 and make
++ * index 31 support the union of all higher bits. XRGB8888 stays first.
++ * Only slots 7..30 may vary independently with this 39-format table.
++ */
+ static const uint32_t wsx_primary_formats[] = {
+-	DRM_FORMAT_XRGB8888, DRM_FORMAT_ARGB8888,
++	DRM_FORMAT_XRGB8888, DRM_FORMAT_BGR888,
+ 	DRM_FORMAT_RGB565, DRM_FORMAT_XRGB1555, DRM_FORMAT_RGB888,
+-	DRM_FORMAT_XBGR8888, DRM_FORMAT_ABGR8888, DRM_FORMAT_BGR888,
+-	DRM_FORMAT_C8, DRM_FORMAT_RGB332, DRM_FORMAT_BGR233, DRM_FORMAT_BGR565,
+-	DRM_FORMAT_XBGR1555, DRM_FORMAT_ARGB1555, DRM_FORMAT_ABGR1555,
++	DRM_FORMAT_XRGB16161616, DRM_FORMAT_ARGB16161616,
++	DRM_FORMAT_ARGB8888, DRM_FORMAT_C8,
++	DRM_FORMAT_RGB332, DRM_FORMAT_BGR233,
++	DRM_FORMAT_BGR565, DRM_FORMAT_XBGR1555,
++	DRM_FORMAT_ARGB1555, DRM_FORMAT_ABGR1555,
+ 	DRM_FORMAT_XRGB4444, DRM_FORMAT_XBGR4444,
+ 	DRM_FORMAT_ARGB4444, DRM_FORMAT_ABGR4444,
+@@ -60,5 +67,5 @@
+ 	DRM_FORMAT_RGBX8888, DRM_FORMAT_RGBA8888,
+ 	DRM_FORMAT_BGRX8888, DRM_FORMAT_BGRA8888,
+-	DRM_FORMAT_XRGB16161616, DRM_FORMAT_ARGB16161616,
++	DRM_FORMAT_XBGR8888, DRM_FORMAT_ABGR8888,
+ 	DRM_FORMAT_XBGR16161616, DRM_FORMAT_ABGR16161616,
+ 	DRM_FORMAT_XRGB2101010, DRM_FORMAT_ARGB2101010,
+@@ -751,4 +758,5 @@
+ 	int nformats;
+ 	const u64 *modifiers = NULL;
++	u32 extended[ARRAY_SIZE(wsx_primary_formats)];
+ 	static const u64 wsx_modifiers[] = {
+ 		WSX_OPAQUE_DRM_MODIFIER_EGL, WSX_OPAQUE_DRM_MODIFIER,
+@@ -770,9 +778,17 @@
+ 		if (vgdev->wsx_window && type == DRM_PLANE_TYPE_PRIMARY) {
+ 			formats = wsx_primary_formats;
+-			nformats = ARRAY_SIZE(wsx_primary_formats);
+-			/* Advertise the last four formats only with a paired GPU
+-			 * path or explicit isolated CPU test configuration. */
+-			if (!wsx_cpu_rgb30 && !wsx_rgb30_negotiated(vgdev))
+-				nformats -= 4;
++			nformats = ARRAY_SIZE(wsx_primary_formats) - 4;
++			if (wsx_cpu_rgb30 || wsx_rgb30_negotiated(vgdev)) {
++				/* Keep RGB30 out of the aliased high bits. DRM copies
++				 * this list during plane initialization.
++				 */
++				memcpy(extended, formats, sizeof(extended));
++				for (unsigned int i = 0; i < 4; i++) {
++					extended[nformats + i] = formats[8 + i];
++					extended[8 + i] = formats[nformats + i];
++				}
++				nformats += 4;
++				formats = extended;
++			}
+ 		}
+ 		funcs = &virtio_gpu_primary_helper_funcs;

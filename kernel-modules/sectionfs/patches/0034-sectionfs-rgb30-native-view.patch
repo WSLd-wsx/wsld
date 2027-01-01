@@ -1,0 +1,11 @@
+--- a/gpu/kernel-ioctl.inc
++++ b/gpu/kernel-ioctl.inc
+@@ -38,6 +38,8 @@
+     if (memcmp(reply.instance,req.instance,16) || c->version!=1 || c->struct_size!=sizeof(*c) ||
+         c->reserved || c->resource_id!=bo->hw_res_handle || c->width!=width ||
+         c->height!=height || c->format!=format || c->tiling || c->view_count>16 ||
++        /* The paired presenter accepts packed RGB30 only with its exact native view. */
++        ((format==58 || format==64) && (c->view_count!=1 || c->view_formats[0]!=format)) ||
+         !c->context_epoch || !c->image_generation || !c->image_id || !c->memory_id ||
+         c->depth!=1 || c->samples!=1 || c->mip_levels!=1 || c->array_layers!=1 ||
+         c->sharing_mode || c->requires_dedicated>1 || c->prefers_dedicated>1 ||

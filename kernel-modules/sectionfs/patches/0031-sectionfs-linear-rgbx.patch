@@ -1,0 +1,21 @@
+--- a/gpu/virtgpu_plane.c
++++ b/gpu/virtgpu_plane.c
+@@ -53,6 +53,8 @@
+ 	DRM_FORMAT_XBGR1555, DRM_FORMAT_ARGB1555, DRM_FORMAT_ABGR1555,
+ 	DRM_FORMAT_XRGB4444, DRM_FORMAT_XBGR4444,
+ 	DRM_FORMAT_ARGB4444, DRM_FORMAT_ABGR4444,
++	DRM_FORMAT_RGBX8888, DRM_FORMAT_RGBA8888,
++	DRM_FORMAT_BGRX8888, DRM_FORMAT_BGRA8888,
+ 	DRM_FORMAT_XRGB16161616, DRM_FORMAT_ARGB16161616,
+ 	DRM_FORMAT_XBGR16161616, DRM_FORMAT_ABGR16161616,
+ 	DRM_FORMAT_XRGB2101010, DRM_FORMAT_ARGB2101010,
+@@ -760,7 +762,8 @@
+ 	} else {
+ 		formats = virtio_gpu_formats;
+ 		nformats = ARRAY_SIZE(virtio_gpu_formats);
+-		if (vgdev->wsx_window && type == DRM_PLANE_TYPE_PRIMARY && modifiers) {
++		/* CPU scanout does not depend on the negotiated GPU modifiers. */
++		if (vgdev->wsx_window && type == DRM_PLANE_TYPE_PRIMARY) {
+ 			formats = wsx_primary_formats;
+ 			nformats = ARRAY_SIZE(wsx_primary_formats);
+ 			/* Advertise the last four formats only with a paired GPU

@@ -1,0 +1,39 @@
+--- a/gpu/virtgpu_display.c
++++ b/gpu/virtgpu_display.c
+@@ -367,6 +367,25 @@
+ 	return 0;
+ }
+ 
++/* A PRIME importer can outlive the Vulkan image used to describe this
++ * allocation. ADDFB2 only registers metadata. Scanout still requires the
++ * original instance, a matching live allocation and a submitted release.
++ */
++static int wsx_describe_fb(struct drm_device *dev, struct drm_gem_object *obj,
++			   u32 width, u32 height, u32 format)
++{
++	struct virtio_gpu_object *bo = gem_to_virtio_gpu_obj(obj);
++	const struct wsx_image_contract *c = &bo->wsx_contract;
++
++	if (!smp_load_acquire(&bo->wsx_opaque_valid))
++		return wsx_opaque_describe_gem(dev, obj, width, height, format);
++	if (c->resource_id != bo->hw_res_handle || c->width != width ||
++	    c->height != height || c->format != format ||
++	    c->allocation_size > obj->size)
++		return -ESTALE;
++	return 0;
++}
++
+ static struct drm_framebuffer *
+ virtio_gpu_user_framebuffer_create(struct drm_device *dev,
+ 				   struct drm_file *file_priv,
+@@ -417,8 +436,8 @@
+ 		}
+ 
+ 		if (native_format) {
+-			ret = wsx_opaque_describe_gem(dev, obj, mode_cmd->width,
+-						      mode_cmd->height, native_format);
++			ret = wsx_describe_fb(dev, obj, mode_cmd->width,
++				      mode_cmd->height, native_format);
+ 			if (!ret) {
+ 				implicit_mode = *mode_cmd;
+ 				if (!explicit_opaque)

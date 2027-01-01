@@ -143,7 +143,15 @@ Serve this directory on guest loopback with
 `http://127.0.0.1:8765/canvas-regression.html` with the original browser
 launcher. This exercises the compatibility adapter by default. Use
 `?featureLevel=core` for the core adapter. Each case reports pixel readback
-where the canvas permits it. Verify that the visible canvas tiles are green.
+where the canvas permits it. The solid-color tests should be green.
+The indirect mesh tile should show a small red triangle over a larger
+green triangle on blue. The red triangle moves right in the second frame.
+Use `?case=Indirect%20mesh&featureLevel=core` to isolate this case.
+It uses compute-generated draw arguments, a nonzero first vertex, a
+zero-instance draw, depth testing and an R32Uint visibility texture.
+The test samples four object IDs and four resolved canvas colors per frame
+to detect missing geometry, stale frames and channel swaps. It uses local
+geometry and does not test network delivery or a site's model parser.
 The presentation-only case deliberately has no readback. A lost GPU device
 can affect later cases in the same browser process. Reproduce individual
 cases with `?case=RGBA8%20presentation%20only` and a fresh browser process
@@ -153,7 +161,9 @@ For an automated run, launch the installed Firefox from the admitted desktop
 user's graphical environment. Use `--firefox` to select the distribution's
 executable when its path differs. The runner serves the local page on an
 ephemeral loopback port and starts a new instance with a temporary profile.
-It leaves browser preferences and the user's normal profile alone.
+The temporary profile routes background HTTP and HTTPS requests to an
+unused loopback proxy. It leaves graphics preferences and the user's
+normal profile alone.
 
 ```sh
 python3 -I integration/venus-webgpu/firefox-regression.py

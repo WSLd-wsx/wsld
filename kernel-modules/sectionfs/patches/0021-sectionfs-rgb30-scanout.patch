@@ -1,0 +1,177 @@
+--- a/gpu/wsx-opaque-uapi.h
++++ b/gpu/wsx-opaque-uapi.h
+@@ -12,6 +12,7 @@
+  * below copies these fixed-width layouts to/from the control queue. */
+ #define WSX_OPAQUE_FEATURE 15
+ #define WSX_IMPLICIT_SCANOUT_FEATURE 16
++#define WSX_RGB30_FEATURE 18
+ /* Device-local experimental token, carried by the existing modifier ABI. */
+ #define WSX_OPAQUE_DRM_MODIFIER 0xff57535800000001ULL
+ /* Both 32-bit halves must fit in a signed EGLint. */
+--- a/gpu/virtgpu_drv.c
++++ b/gpu/virtgpu_drv.c
+@@ -209,6 +209,7 @@
+ 	WSX_OPAQUE_FEATURE,
+ 	WSX_IMPLICIT_SCANOUT_FEATURE,
+ 	WSX_CURSOR_FEATURE,
++	WSX_RGB30_FEATURE,
+ };
+ static struct virtio_driver virtio_gpu_driver = {
+ 	.feature_table = features,
+--- a/gpu/virtgpu_drv.h
++++ b/gpu/virtgpu_drv.h
+@@ -605,6 +605,38 @@
+ 	       virtio_has_feature(vgdev->vdev, WSX_IMPLICIT_SCANOUT_FEATURE);
+ }
+ 
++static inline bool wsx_rgb30_negotiated(struct virtio_gpu_device *vgdev)
++{
++	return vgdev->wsx_window && wsx_opaque_modifier_negotiated(vgdev) &&
++	       virtio_has_feature(vgdev->vdev, WSX_RGB30_FEATURE);
++}
++
++static inline bool wsx_scanout_vk_format(struct virtio_gpu_device *vgdev, u32 format)
++{
++	return format == 37 || format == 44 ||
++	       ((format == 58 || format == 64) && wsx_rgb30_negotiated(vgdev));
++}
++
++static inline u32 wsx_framebuffer_vk_format(struct virtio_gpu_device *vgdev, u32 format)
++{
++	switch (format) {
++	case DRM_FORMAT_XRGB8888:
++	case DRM_FORMAT_ARGB8888:
++		return 44; /* VK_FORMAT_B8G8R8A8_UNORM */
++	case DRM_FORMAT_XBGR8888:
++	case DRM_FORMAT_ABGR8888:
++		return 37; /* VK_FORMAT_R8G8B8A8_UNORM */
++	case DRM_FORMAT_XRGB2101010:
++	case DRM_FORMAT_ARGB2101010:
++		return wsx_rgb30_negotiated(vgdev) ? 58 : 0; /* A2R10G10B10 */
++	case DRM_FORMAT_XBGR2101010:
++	case DRM_FORMAT_ABGR2101010:
++		return wsx_rgb30_negotiated(vgdev) ? 64 : 0; /* A2B10G10R10 */
++	default:
++		return 0;
++	}
++}
++
+ int wsx_opaque_describe_gem(struct drm_device *dev, struct drm_gem_object *obj,
+                             u32 width, u32 height, u32 format);
+ int wsx_opaque_scanout(struct virtio_gpu_device *, unsigned, struct virtio_gpu_object *, struct drm_framebuffer *, unsigned, unsigned, unsigned, unsigned);
+--- a/gpu/kernel-ioctl.inc
++++ b/gpu/kernel-ioctl.inc
+@@ -15,7 +15,7 @@
+ 
+     if (!virtio_has_feature(vgdev->vdev, WSX_OPAQUE_FEATURE))
+         return -EOPNOTSUPP;
+-    if (!width || !height || (format != 37 && format != 44) ||
++    if (!width || !height || !wsx_scanout_vk_format(vgdev, format) ||
+         !bo->host3d_blob || !(bo->blob_flags & VIRTGPU_BLOB_FLAG_USE_SHAREABLE))
+         return -EINVAL;
+     ret=wsx_opaque_exchange(vgdev,&req,&reply,obj);
+@@ -75,7 +75,7 @@
+     if (!virtio_has_feature(vgdev->vdev, WSX_OPAQUE_FEATURE))
+         return -EOPNOTSUPP;
+     if (q->version != 1 || q->reserved || !q->handle || !q->width || !q->height ||
+-        (q->format != 37 && q->format != 44))
++        !wsx_scanout_vk_format(vgdev, q->format))
+         return -EINVAL;
+     obj = drm_gem_object_lookup(file, q->handle);
+     if (!obj)
+--- a/gpu/kernel-fb.inc
++++ b/gpu/kernel-fb.inc
+@@ -20,8 +20,7 @@
+     if (!smp_load_acquire(&bo->wsx_opaque_valid)) { ret = -ENODATA; goto put; }
+     if (memcmp(q->instance, bo->wsx_instance, 16) || q->context_epoch != c->context_epoch ||
+         q->image_generation != c->image_generation) { ret = -ESTALE; goto put; }
+-    if (!((c->format == 44 && (q->format == DRM_FORMAT_XRGB8888 || q->format == DRM_FORMAT_ARGB8888)) ||
+-          (c->format == 37 && (q->format == DRM_FORMAT_XBGR8888 || q->format == DRM_FORMAT_ABGR8888)))) {
++    if (!c->format || c->format != wsx_framebuffer_vk_format(vgdev, q->format)) {
+         ret = -EINVAL; goto put;
+     }
+     if (!c->width || !c->height || c->width > dev->mode_config.max_width ||
+--- a/gpu/kernel-vq.inc
++++ b/gpu/kernel-vq.inc
+@@ -96,9 +96,8 @@
+     if (fb->width!=c->width || fb->height!=c->height || fb->offsets[0] ||
+         fb->format->num_planes!=1 || !w || !h || x>=c->width || y>=c->height ||
+         w>c->width-x || h>c->height-y) return -EINVAL;
+-    if ((c->format==44 && fb->format->format!=DRM_FORMAT_ARGB8888 && fb->format->format!=DRM_FORMAT_XRGB8888) ||
+-        (c->format==37 && fb->format->format!=DRM_FORMAT_ABGR8888 && fb->format->format!=DRM_FORMAT_XBGR8888) ||
+-        (c->format!=37 && c->format!=44)) return -EINVAL;
++    if (!c->format || c->format != wsx_framebuffer_vk_format(vgdev, fb->format->format))
++        return -EINVAL;
+     req.resource=bo->hw_res_handle;req.width=c->width;req.height=c->height;req.format=c->format;
+     req.crop[0]=x;req.crop[1]=y;req.crop[2]=w;req.crop[3]=h;req.contract=*c;
+     memcpy(req.instance,bo->wsx_instance,16);
+--- a/gpu/virtgpu_display.c
++++ b/gpu/virtgpu_display.c
+@@ -424,17 +424,7 @@
+ 	    wsx_opaque_modifier_negotiated(vgdev) &&
+ 	    bo->host3d_blob && (bo->blob_flags & VIRTGPU_BLOB_FLAG_USE_SHAREABLE) &&
+ 	    info->num_planes == 1 && !mode_cmd->offsets[0]) {
+-		switch (mode_cmd->pixel_format) {
+-		case DRM_FORMAT_XRGB8888:
+-		case DRM_FORMAT_ARGB8888:
+-			native_format = 44; /* VK_FORMAT_B8G8R8A8_UNORM */
+-			break;
+-		case DRM_FORMAT_XBGR8888:
+-		case DRM_FORMAT_ABGR8888:
+-			native_format = 37; /* VK_FORMAT_R8G8B8A8_UNORM */
+-			break;
+-		}
+-
++		native_format = wsx_framebuffer_vk_format(vgdev, mode_cmd->pixel_format);
+ 		if (native_format) {
+ 			ret = wsx_describe_fb(dev, obj, mode_cmd->width,
+ 				      mode_cmd->height, native_format);
+--- a/gpu/kernel-plane.inc
++++ b/gpu/kernel-plane.inc
+@@ -4,14 +4,16 @@
+ static bool wsx_plane_format_supported(struct drm_plane *plane, u32 format, u64 modifier)
+ {
+     struct virtio_gpu_device *vgdev = plane->dev->dev_private;
+-    if (modifier == DRM_FORMAT_MOD_LINEAR) return true;
++    u32 native = wsx_framebuffer_vk_format(vgdev, format);
++    /* Never advertise a CPU-only linear surface for GPU allocation. */
++    if (modifier == DRM_FORMAT_MOD_LINEAR)
++        return (native != 58 && native != 64) || wsx_cpu_rgb30;
+     return (modifier == DRM_FORMAT_MOD_INVALID ||
+             (WSX_IS_OPAQUE_DRM_MODIFIER(modifier) &&
+              wsx_opaque_modifier_negotiated(vgdev))) &&
+         plane->type == DRM_PLANE_TYPE_PRIMARY &&
+         virtio_has_feature(vgdev->vdev, WSX_OPAQUE_FEATURE) &&
+-        (format == DRM_FORMAT_XRGB8888 || format == DRM_FORMAT_ARGB8888 ||
+-         format == DRM_FORMAT_XBGR8888 || format == DRM_FORMAT_ABGR8888);
++        native != 0;
+ }
+ static int wsx_plane_check_opaque(struct drm_plane *plane, struct drm_framebuffer *fb)
+ {
+--- a/gpu/virtgpu_plane.c
++++ b/gpu/virtgpu_plane.c
+@@ -39,10 +39,8 @@
+ 	DRM_FORMAT_HOST_ARGB8888,
+ };
+ 
+-/* CPU upload can convert RGB30, but GBM scanout cannot allocate it yet.
+- * Keep the plane and IN_FORMATS immutable for the lifetime of the device.
+- * Only isolated CPU tests should opt in when loading this module.
+- */
++/* Only isolated CPU tests should request LINEAR RGB30. GPU capability
++ * is separately negotiated per device before creating the primary. */
+ static bool wsx_cpu_rgb30;
+ module_param(wsx_cpu_rgb30, bool, 0444);
+ MODULE_PARM_DESC(wsx_cpu_rgb30, "Advertise CPU-only RGB30 primary formats for isolated KMS tests");
+@@ -760,8 +758,9 @@
+ 		if (vgdev->wsx_window && type == DRM_PLANE_TYPE_PRIMARY && modifiers) {
+ 			formats = wsx_primary_formats;
+ 			nformats = ARRAY_SIZE(wsx_primary_formats);
+-			/* The last four entries require the CPU conversion path. */
+-			if (!wsx_cpu_rgb30)
++			/* Advertise the last four formats only with a paired GPU
++			 * path or explicit isolated CPU test configuration. */
++			if (!wsx_cpu_rgb30 && !wsx_rgb30_negotiated(vgdev))
+ 				nformats -= 4;
+ 		}
+ 		funcs = &virtio_gpu_primary_helper_funcs;

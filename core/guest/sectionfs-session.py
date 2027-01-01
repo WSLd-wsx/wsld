@@ -119,6 +119,7 @@ def monitor(instance, owner, relay, call, root=ROOT):
     started = False
     unavailable_since = None
     descriptor = RUN / (instance.hex + '.json')
+    prepared = False
     while True:
         if owner.poll() is not None or relay.poll() is not None:
             if descriptor.exists():
@@ -129,7 +130,22 @@ def monitor(instance, owner, relay, call, root=ROOT):
             raise RuntimeError('Transport exited before desktop shutdown')
         stop_requested = (root / 'sectionfs.stop').is_file()
         status_known = False
+        # A failed input listener can cancel startup before Guest preparation.
+        # Never infer this from a missing descriptor, or accept a cancellation
+        # after observing one. The transport must still drain in serve().
+        cancel = root / 'sectionfs.cancel-before-prepare'
+        if stop_requested and not prepared and cancel.is_file():
+            if cancel.read_bytes() == str(instance).encode('ascii'):
+                for path in (descriptor, RUN / (instance.hex + '.owner.json')):
+                    try:
+                        path.lstat()
+                    except FileNotFoundError:
+                        continue
+                    break
+                else:
+                    return
         if descriptor.exists():
+            prepared = True
             state = call('session.status', {'instance': str(instance)})
             if state.get('instance') != str(instance):
                 raise RuntimeError('Guest returned another session')

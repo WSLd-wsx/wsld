@@ -61,6 +61,35 @@ class SectionFsSession(unittest.TestCase):
         call.assert_called_with('session.stop', self.identity)
         self.assertEqual(call.call_count, len(states) + 1)
 
+    def test_input_cancel_needs_stop_and_exact_identity_before_prepare(self):
+        (self.root / (self.instance.hex + '.json')).unlink()
+        cancel = self.root / 'sectionfs.cancel-before-prepare'
+        stop = self.root / 'sectionfs.stop'
+        owner = self.root / (self.instance.hex + '.owner.json')
+        call = Mock()
+        with patch.dict(monitor.__globals__, RUN=self.root), patch('time.sleep'):
+            for identity, stopped, owned in [(self.instance, False, False),
+                                             (uuid.uuid4(), True, False),
+                                             (self.instance, True, True)]:
+                cancel.write_text(str(identity))
+                if stopped:
+                    stop.touch()
+                if owned:
+                    owner.touch()
+                with self.subTest(identity=identity, stopped=stopped, owned=owned), \
+                        patch('time.monotonic', side_effect=[0, 151]):
+                    with self.assertRaisesRegex(TimeoutError, 'transition timed out'):
+                        monitor(self.instance, self.child, self.child, call, self.root)
+            owner.unlink()
+            with patch('time.monotonic', side_effect=[0, 151]):
+                monitor(self.instance, self.child, self.child, call, self.root)
+        call.assert_not_called()
+
+    def test_input_cancel_cannot_skip_prepared_session(self):
+        (self.root / 'sectionfs.stop').touch()
+        (self.root / 'sectionfs.cancel-before-prepare').write_text(str(self.instance))
+        self.exercise(['running'])
+
     def test_logout_after_initial_inactive(self):
         self.exercise(['stopped', 'starting', 'running', 'stopped'])
 
@@ -70,6 +99,7 @@ class SectionFsSession(unittest.TestCase):
 
     def test_descriptor_lost_while_stopping(self):
         def lose_descriptor(_):
+            (self.root / 'sectionfs.cancel-before-prepare').write_text(str(self.instance))
             (self.root / (self.instance.hex + '.json')).unlink(missing_ok=True)
             (self.root / 'sectionfs.stop').touch()
 

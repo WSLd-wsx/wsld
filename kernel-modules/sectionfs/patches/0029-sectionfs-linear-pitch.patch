@@ -1,0 +1,133 @@
+--- a/gpu/virtgpu_display.c
++++ b/gpu/virtgpu_display.c
+@@ -396,13 +396,21 @@
+  * original instance, a matching live allocation and a submitted release.
+  */
+ static int wsx_describe_fb(struct drm_device *dev, struct drm_gem_object *obj,
+-			   u32 width, u32 height, u32 format)
++			   u32 width, u32 height, u32 format, u32 pitch)
+ {
+ 	struct virtio_gpu_object *bo = gem_to_virtio_gpu_obj(obj);
+ 	const struct wsx_image_contract *c = &bo->wsx_contract;
+ 
+-	if (!smp_load_acquire(&bo->wsx_opaque_valid))
+-		return wsx_opaque_describe_gem(dev, obj, width, height, format);
++	if (!smp_load_acquire(&bo->wsx_opaque_valid)) {
++		u32 observed = 0;
++		int ret = wsx_opaque_describe_gem(dev, obj, width, height, format, &observed);
++
++		/* Both implicit and explicit LINEAR views must match the
++		 * image's native row pitch, even when a smaller pitch fits. */
++		if (ret == -ENODATA && (!observed || observed != pitch))
++			return -EINVAL;
++		return ret;
++	}
+ 	if (c->resource_id != bo->hw_res_handle || c->width != width ||
+ 	    c->height != height || c->format != format ||
+ 	    c->allocation_size > obj->size)
+@@ -414,7 +422,7 @@
+  * Query the original backing before taking a linear reference. Never use
+  * pitch, offset or the order of ADDFB2 calls as proof of linear storage. */
+ static int wsx_check_linear_layout(struct drm_device *dev, struct drm_gem_object *obj,
+-				   u32 width, u32 height, u32 format)
++				   u32 width, u32 height, u32 format, u32 pitch)
+ {
+ 	struct virtio_gpu_object *bo = gem_to_virtio_gpu_obj(obj);
+ 	int ret;
+@@ -424,7 +432,7 @@
+ 	if (!format || !bo->host3d_blob ||
+ 	    !(bo->blob_flags & VIRTGPU_BLOB_FLAG_USE_SHAREABLE))
+ 		return 0;
+-	ret = wsx_describe_fb(dev, obj, width, height, format);
++	ret = wsx_describe_fb(dev, obj, width, height, format, pitch);
+ 	if (!ret || ret == -ESTALE)
+ 		return -EINVAL;
+ 	return ret == -ENODATA ? 0 : ret;
+@@ -471,7 +479,7 @@
+ 		native_format = wsx_framebuffer_vk_format(vgdev, mode_cmd->pixel_format);
+ 		if (native_format) {
+ 			ret = wsx_describe_fb(dev, obj, mode_cmd->width,
+-				      mode_cmd->height, native_format);
++				      mode_cmd->height, native_format, mode_cmd->pitches[0]);
+ 			if (!ret) {
+ 				implicit_mode = *mode_cmd;
+ 				if (!explicit_opaque)
+@@ -506,7 +514,8 @@
+ 			}
+ 			ret = wsx_check_linear_layout(dev, obj, mode_cmd->width,
+ 						      mode_cmd->height,
+-						      wsx_framebuffer_vk_format(vgdev, mode_cmd->pixel_format));
++						      wsx_framebuffer_vk_format(vgdev, mode_cmd->pixel_format),
++						      mode_cmd->pitches[0]);
+ 			if (ret)
+ 				goto put;
+ 		}
+--- a/gpu/kernel-vq.inc
++++ b/gpu/kernel-vq.inc
+@@ -74,11 +74,14 @@
+     if (ret) goto out;
+     *reply=wait->reply;
+     if (reply->magic!=WSX_OPAQUE_MAGIC || reply->version!=1 || reply->op!=request->op ||
+-        reply->reserved || (reply->capabilities&7)!=7 || (reply->capabilities&~7)) ret=-EPROTO;
++        (reply->status != -0x57535806 && reply->reserved) ||
++        (reply->capabilities&7)!=7 || (reply->capabilities&~7)) ret=-EPROTO;
+     else if (reply->status == -0x57535806) {
+         /* This is the only DESCRIBE result allowing linear registration.
+          * Never turn a failed query or a stale reply into a layout. */
+         if (request->op != WSX_OPAQUE_DESCRIBE ||
++            !request->width || !request->height ||
++            (u64)request->width * 4 > reply->linear_pitch ||
+             (request->format != 37 && request->format != 44) ||
+             memcmp(request->instance, reply->instance, sizeof(reply->instance)) ||
+             memchr_inv(&reply->contract, 0, sizeof(reply->contract)))
+--- a/gpu/kernel-ioctl.inc
++++ b/gpu/kernel-ioctl.inc
+@@ -2,7 +2,7 @@
+ /* GEM ownership and standard PRIME fds stay in the original DRM driver. */
+ /* Caller holds a GEM reference through describe, publication and consumption. */
+ int wsx_opaque_describe_gem(struct drm_device *dev, struct drm_gem_object *obj,
+-                           u32 width, u32 height, u32 format)
++                           u32 width, u32 height, u32 format, u32 *linear_pitch)
+ {
+     struct virtio_gpu_device *vgdev = dev->dev_private;
+     struct virtio_gpu_object *bo = gem_to_virtio_gpu_obj(obj);
+@@ -32,6 +32,8 @@
+         usleep_range(1000, 2000);
+         ret = wsx_opaque_exchange(vgdev, &req, &reply, obj);
+     }
++    if (ret == -ENODATA && linear_pitch)
++        *linear_pitch = reply.linear_pitch;
+     if (ret) return ret;
+     if (memcmp(reply.instance,req.instance,16) || c->version!=1 || c->struct_size!=sizeof(*c) ||
+         c->reserved || c->resource_id!=bo->hw_res_handle || c->width!=width ||
+@@ -80,7 +82,7 @@
+     obj = drm_gem_object_lookup(file, q->handle);
+     if (!obj)
+         return -ENOENT;
+-    ret = wsx_opaque_describe_gem(dev, obj, q->width, q->height, q->format);
++    ret = wsx_opaque_describe_gem(dev, obj, q->width, q->height, q->format, NULL);
+     if (!ret) {
+         const struct virtio_gpu_object *bo = gem_to_virtio_gpu_obj(obj);
+ 
+--- a/gpu/virtgpu_drv.h
++++ b/gpu/virtgpu_drv.h
+@@ -638,5 +638,5 @@
+ }
+ 
+ int wsx_opaque_describe_gem(struct drm_device *dev, struct drm_gem_object *obj,
+-                            u32 width, u32 height, u32 format);
++                            u32 width, u32 height, u32 format, u32 *linear_pitch);
+ int wsx_opaque_scanout(struct virtio_gpu_device *, unsigned, struct virtio_gpu_object *, struct drm_framebuffer *, unsigned, unsigned, unsigned, unsigned);
+--- a/gpu/wsx-opaque-uapi.h
++++ b/gpu/wsx-opaque-uapi.h
+@@ -51,7 +51,9 @@
+     __u32 magic, version, op;
+     __s32 status;
+     __u8 instance[16];
+-    __u32 capabilities, reserved;
++    __u32 capabilities;
++    /* Only a confirmed linear DESCRIBE reply carries a byte pitch. */
++    union { __u32 reserved; __u32 linear_pitch; };
+     struct wsx_image_contract contract;
+ };
+ /* Native-endian ioctl; handle is owned in the calling DRM file namespace.

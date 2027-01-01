@@ -1,0 +1,22 @@
+--- a/gpu/virtgpu_display.c
++++ b/gpu/virtgpu_display.c
+@@ -116,6 +116,19 @@
+ 
+ 	drm_helper_mode_fill_fb_struct(dev, &vgfb->base, info, mode_cmd);
+ 
++	/* GETFB2 exposes the stored modifier even for implicit ADDFB2.
++	 * Resolve descriptor-backed images to the advertised opaque layout
++	 * before publishing the framebuffer. The pitch is logical, never
++	 * a byte stride for accessing the underlying optimal-tiled image.
++	 * Preserve explicit tokens and legacy devices without modifiers.
++	 */
++	if (vgfb->wsx_opaque && vgfb->base.modifier == DRM_FORMAT_MOD_INVALID &&
++	    wsx_opaque_modifier_negotiated(dev->dev_private)) {
++		vgfb->base.modifier = WSX_OPAQUE_DRM_MODIFIER_EGL;
++		vgfb->base.pitches[0] = vgfb->base.width * 4;
++		vgfb->base.flags |= DRM_MODE_FB_MODIFIERS;
++	}
++
+ 	ret = drm_framebuffer_init(dev, &vgfb->base, &virtio_gpu_fb_funcs);
+ 	if (ret) {
+ 		vgfb->base.obj[0] = NULL;

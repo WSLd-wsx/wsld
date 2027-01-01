@@ -1,0 +1,116 @@
+--- a/gpu/virtgpu_drv.h
++++ b/gpu/virtgpu_drv.h
+@@ -111,6 +111,10 @@
+ #include "wsx-cursor.h"
+ struct virtio_gpu_object {
+ 	struct drm_gem_shmem_object base;
++	/* Zero-initialized. New linear users and descriptor publication
++	 * serialize on the GEM reservation. Final puts may run unlocked.
++	 */
++	atomic_t wsx_linear_fbs;
+ 	bool wsx_opaque_valid;
+ 	u8 wsx_instance[16];
+ 	struct wsx_image_contract wsx_contract;
+@@ -218,6 +222,7 @@
+ 
+ struct virtio_gpu_framebuffer {
+ 	struct drm_framebuffer base;
++	bool wsx_linear_held;
+ 	bool wsx_opaque;
+ 	struct virtio_gpu_fence *fence;
+ };
+--- a/gpu/virtgpu_display.c
++++ b/gpu/virtgpu_display.c
+@@ -61,9 +61,45 @@
+ 	.atomic_destroy_state   = drm_atomic_helper_crtc_destroy_state,
+ };
+ 
++static int wsx_hold_linear_fb(struct drm_gem_object *obj,
++			      struct virtio_gpu_framebuffer *fb)
++{
++	struct virtio_gpu_object *bo = gem_to_virtio_gpu_obj(obj);
++	int ret;
++
++	/* Only shareable host blobs can also acquire an image contract. */
++	if (!bo->host3d_blob || !(bo->blob_flags & VIRTGPU_BLOB_FLAG_USE_SHAREABLE))
++		return 0;
++	ret = dma_resv_lock(obj->resv, NULL);
++	if (ret)
++		return ret;
++	if (bo->wsx_opaque_valid) {
++		ret = -EINVAL;
++	} else {
++		atomic_inc(&bo->wsx_linear_fbs);
++		fb->wsx_linear_held = true;
++	}
++	dma_resv_unlock(obj->resv);
++	return ret;
++}
++
++static void wsx_put_linear_fb(struct drm_gem_object *obj,
++			      struct virtio_gpu_framebuffer *fb)
++{
++	if (fb->wsx_linear_held)
++		atomic_dec(&gem_to_virtio_gpu_obj(obj)->wsx_linear_fbs);
++}
++
++static void virtio_gpu_fb_destroy(struct drm_framebuffer *fb)
++{
++	/* RMFB can precede the last scanout or nonblocking commit reference. */
++	wsx_put_linear_fb(fb->obj[0], to_virtio_gpu_framebuffer(fb));
++	drm_gem_fb_destroy(fb);
++}
++
+ static const struct drm_framebuffer_funcs virtio_gpu_fb_funcs = {
+ 	.create_handle = drm_gem_fb_create_handle,
+-	.destroy = drm_gem_fb_destroy,
++	.destroy = virtio_gpu_fb_destroy,
+ 	.dirty = drm_atomic_helper_dirtyfb,
+ };
+ 
+@@ -430,11 +466,18 @@
+ 		ret = -ENOMEM;
+ 		goto put;
+ 	}
++	if (vgdev->wsx_window && !opaque) {
++		ret = wsx_hold_linear_fb(obj, fb);
++		if (ret)
++			goto free_fb;
++	}
+ 	fb->wsx_opaque = opaque;
+ 	ret = virtio_gpu_framebuffer_init(dev, fb, info, mode, obj);
+ 	if (!ret)
+ 		return &fb->base;
+ 
++	wsx_put_linear_fb(obj, fb);
++free_fb:
+ 	kfree(fb);
+ put:
+ 	drm_gem_object_put(obj);
+--- a/gpu/kernel-ioctl.inc
++++ b/gpu/kernel-ioctl.inc
+@@ -50,7 +50,10 @@
+     }
+     ret=dma_resv_lock(obj->resv,NULL);
+     if (ret) return ret;
+-    if (smp_load_acquire(&bo->wsx_opaque_valid)) {
++    /* Linear framebuffers retain their layout until final destruction. */
++    if (atomic_read(&bo->wsx_linear_fbs)) {
++        ret = -EBUSY;
++    } else if (smp_load_acquire(&bo->wsx_opaque_valid)) {
+         if (memcmp(&bo->wsx_contract,c,sizeof(*c)) || memcmp(bo->wsx_instance,reply.instance,16))
+             ret=-ESTALE;
+     } else {
+--- a/gpu/kernel-fb.inc
++++ b/gpu/kernel-fb.inc
+@@ -35,9 +35,9 @@
+     mode.width = c->width; mode.height = c->height; mode.pixel_format = q->format;
+     mode.modifier[0] = DRM_FORMAT_MOD_INVALID;
+     /* The typed scanout gets its image layout from the verified descriptor. */
++    fb->wsx_opaque = true;
+     ret = virtio_gpu_framebuffer_init(dev, fb, format, &mode, obj);
+     if (ret) { kfree(fb); goto put; }
+-    fb->wsx_opaque = true;
+     q->fb_id = fb->base.base.id;
+     mutex_lock(&file->fbs_lock);
+     list_add(&fb->base.filp_head, &file->fbs);

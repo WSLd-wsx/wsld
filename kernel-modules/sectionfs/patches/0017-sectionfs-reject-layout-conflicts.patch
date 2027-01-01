@@ -1,0 +1,32 @@
+--- a/gpu/virtgpu_display.c
++++ b/gpu/virtgpu_display.c
+@@ -415,7 +415,10 @@
+ 		u64 end = (u64)(mode_cmd->height - 1) * mode_cmd->pitches[0] +
+ 			  mode_cmd->offsets[0] + row;
+ 
+-		if (!mode_cmd->width || !mode_cmd->height || info->num_planes != 1 ||
++		/* A published optimal descriptor is immutable. A matching
++		 * logical row length cannot turn it into linear storage. */
++		if (smp_load_acquire(&bo->wsx_opaque_valid) ||
++		    !mode_cmd->width || !mode_cmd->height || info->num_planes != 1 ||
+ 		    mode_cmd->modifier[0] != DRM_FORMAT_MOD_LINEAR ||
+ 		    row > mode_cmd->pitches[0] || end > obj->size) {
+ 			ret = -EINVAL;
+--- a/gpu/kernel-plane.inc
++++ b/gpu/kernel-plane.inc
+@@ -18,7 +18,14 @@
+     struct virtio_gpu_framebuffer *vgfb = to_virtio_gpu_framebuffer(fb);
+     struct virtio_gpu_object *bo;
+     const struct wsx_image_contract *c;
+-    if (!vgfb->wsx_opaque) return fb->modifier == DRM_FORMAT_MOD_INVALID ? -EINVAL : 0;
++    if (!vgfb->wsx_opaque) {
++        /* A descriptor may have been published since ADDFB2. */
++        if (fb->modifier == DRM_FORMAT_MOD_INVALID || !fb->obj[0]) return -EINVAL;
++        bo = gem_to_virtio_gpu_obj(fb->obj[0]);
++        if (((struct virtio_gpu_device *)plane->dev->dev_private)->wsx_window &&
++            smp_load_acquire(&bo->wsx_opaque_valid)) return -EINVAL;
++        return 0;
++    }
+     if (plane->type != DRM_PLANE_TYPE_PRIMARY || !fb->obj[0] ||
+         (fb->modifier != DRM_FORMAT_MOD_INVALID && !WSX_IS_OPAQUE_DRM_MODIFIER(fb->modifier)) ||
+         fb->offsets[0]) return -EINVAL;

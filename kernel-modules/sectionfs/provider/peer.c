@@ -4,6 +4,8 @@
 #include <linux/ctype.h>
 #include "gpu/wsx-opaque-uapi.h"
 #include "wsx-cursor.h"
+static unsigned int rgb30_abi = 1;
+module_param(rgb30_abi, uint, 0444);
 static bool d1_opaque;
 module_param(d1_opaque, bool, 0444);
 #include <drm/drm_gem.h>
@@ -90,7 +92,7 @@ struct wsx_peer {
 	u32 pending_map[SFS_MAPPING_LIMIT];
 	u32 gpu_only[SFS_MAPPING_LIMIT];
 	struct pid *client, *seat, *render_pid;
-	bool cursor, opaque, attempted, active, stopping, draining, retained;
+	bool cursor, opaque, rgb30, attempted, active, stopping, draining, retained;
 	int stop_result;
 	struct file *owner;
 	struct file *session_file;
@@ -734,6 +736,7 @@ static int transfer(struct virtio_msg_device *d, struct virtio_msg *q, struct vi
 		((struct get_features_resp *)out)->num=2;
 		memcpy(((struct get_features_resp *)out)->features,
 		       &(u64){BIT_ULL(VIRTIO_F_VERSION_1) | BIT_ULL(VIRTIO_GPU_F_VIRGL) |
+		       (peer->rgb30 ? BIT_ULL(WSX_RGB30_FEATURE) : 0) |
 		       (peer->cursor ? BIT_ULL(WSX_CURSOR_FEATURE) : 0) |
 		       (peer->opaque ? BIT_ULL(WSX_OPAQUE_FEATURE) | BIT_ULL(WSX_IMPLICIT_SCANOUT_FEATURE) : 0) |
                BIT_ULL(VIRTIO_GPU_F_CONTEXT_INIT) | BIT_ULL(VIRTIO_GPU_F_RESOURCE_BLOB)},sizeof(u64));
@@ -1229,7 +1232,7 @@ static long dispatch(struct file *file, unsigned int cmd, unsigned long arg)
 			return -EOPNOTSUPP;
 		if (copy_from_user(&req, (void __user *)arg, sizeof(req)))
 			return -EFAULT;
-		if (req.flags > 3 || req.gpu.pid != task_tgid_vnr(current) ||
+		if (req.flags > 7 || ((req.flags & 4) && !(req.flags & 1)) || req.gpu.pid != task_tgid_vnr(current) ||
 		    !memcmp(req.instance, "00000000000000000000000000000000", 32))
 			return -EINVAL;
 		for (unsigned int i = 0; i < 32; i++)
@@ -1277,6 +1280,7 @@ static long dispatch(struct file *file, unsigned int cmd, unsigned long arg)
 		p->slot = slot;
 		p->opaque = create ? (req.flags & 1) : d1_opaque;
 		p->cursor = create && (req.flags & 2);
+		p->rgb30 = create && (req.flags & 4);
 		init_completion(&p->done);
 		init_waitqueue_head(&p->progress);
 		INIT_WORK(&p->worker, serve);

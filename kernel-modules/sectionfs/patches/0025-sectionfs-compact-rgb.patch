@@ -1,0 +1,24 @@
+--- a/gpu/virtgpu_gem.c
++++ b/gpu/virtgpu_gem.c
+@@ -76,7 +76,7 @@
+ 		u32 bytes;
+ 
+ 		if (args->flags || !args->width || !args->height ||
+-		    (args->bpp != 16 && args->bpp != 24 && args->bpp != 32) ||
++		    (args->bpp != 8 && args->bpp != 16 && args->bpp != 24 && args->bpp != 32) ||
+ 		    check_mul_overflow(args->width, args->bpp / 8U, &pitch) ||
+ 		    check_mul_overflow(pitch, args->height, &bytes) ||
+ 		    bytes > U32_MAX - (PAGE_SIZE - 1))
+--- a/gpu/virtgpu_plane.c
++++ b/gpu/virtgpu_plane.c
+@@ -49,6 +49,10 @@
+ 	DRM_FORMAT_XRGB8888, DRM_FORMAT_ARGB8888,
+ 	DRM_FORMAT_RGB565, DRM_FORMAT_XRGB1555, DRM_FORMAT_RGB888,
+ 	DRM_FORMAT_XBGR8888, DRM_FORMAT_ABGR8888, DRM_FORMAT_BGR888,
++	DRM_FORMAT_RGB332, DRM_FORMAT_BGR233, DRM_FORMAT_BGR565,
++	DRM_FORMAT_XBGR1555, DRM_FORMAT_ARGB1555, DRM_FORMAT_ABGR1555,
++	DRM_FORMAT_XRGB4444, DRM_FORMAT_XBGR4444,
++	DRM_FORMAT_ARGB4444, DRM_FORMAT_ABGR4444,
+ 	DRM_FORMAT_XRGB2101010, DRM_FORMAT_ARGB2101010,
+ 	DRM_FORMAT_XBGR2101010, DRM_FORMAT_ABGR2101010,
+ };

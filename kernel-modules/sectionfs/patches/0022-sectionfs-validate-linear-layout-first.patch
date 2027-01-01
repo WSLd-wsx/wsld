@@ -1,0 +1,46 @@
+--- a/gpu/virtgpu_display.c
++++ b/gpu/virtgpu_display.c
+@@ -444,6 +444,21 @@
+ 		ret = -EINVAL;
+ 		goto put;
+ 	}
++	if (vgdev->wsx_window && !opaque) {
++		u64 row = (u64)mode_cmd->width * info->cpp[0];
++		u64 end = (u64)(mode_cmd->height - 1) * mode_cmd->pitches[0] +
++			  mode_cmd->offsets[0] + row;
++
++		/* A published optimal descriptor is immutable. A matching
++		 * logical row length cannot turn it into linear storage. */
++		if (smp_load_acquire(&bo->wsx_opaque_valid) ||
++		    !mode_cmd->width || !mode_cmd->height || info->num_planes != 1 ||
++		    mode_cmd->modifier[0] != DRM_FORMAT_MOD_LINEAR ||
++		    row > mode_cmd->pitches[0] || end > obj->size) {
++			ret = -EINVAL;
++			goto put;
++		}
++	}
+ 	if (!opaque && mode_cmd->pixel_format != DRM_FORMAT_HOST_XRGB8888 &&
+ 	    mode_cmd->pixel_format != DRM_FORMAT_HOST_ARGB8888 &&
+ 	    !(vgdev->wsx_window && bo->dumb && !bo->hw_res_handle &&
+@@ -455,21 +470,6 @@
+ 		ret = -ENOENT;
+ 		goto put;
+ 	}
+-	if (vgdev->wsx_window && !opaque) {
+-		u64 row = (u64)mode_cmd->width * info->cpp[0];
+-		u64 end = (u64)(mode_cmd->height - 1) * mode_cmd->pitches[0] +
+-			  mode_cmd->offsets[0] + row;
+-
+-		/* A published optimal descriptor is immutable. A matching
+-		 * logical row length cannot turn it into linear storage. */
+-		if (smp_load_acquire(&bo->wsx_opaque_valid) ||
+-		    !mode_cmd->width || !mode_cmd->height || info->num_planes != 1 ||
+-		    mode_cmd->modifier[0] != DRM_FORMAT_MOD_LINEAR ||
+-		    row > mode_cmd->pitches[0] || end > obj->size) {
+-			ret = -EINVAL;
+-			goto put;
+-		}
+-	}
+ 	fb = kzalloc(sizeof(*fb), GFP_KERNEL);
+ 	if (!fb) {
+ 		ret = -ENOMEM;

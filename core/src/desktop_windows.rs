@@ -1630,6 +1630,13 @@ fn start_inner(
         let base = executable
             .parent()
             .ok_or("Product executable has no directory")?;
+        // The launcher embeds the Guest lifecycle scripts. Record its identity
+        // independently of the runtime and adapter so release runs cannot mix
+        // launchers. Missing diagnostics must not prevent normal startup.
+        let launcher_sha256 = executable
+            .metadata()
+            .ok()
+            .and_then(|meta| crate::catalog::hash_file(&executable, meta.len()).ok());
         let bundle = base.join("guest-adapters").join(implementation);
         let (manifest, files) =
             crate::guest_adapter::load_admitted_bundle(&bundle, implementation)?;
@@ -1644,7 +1651,8 @@ fn start_inner(
         write_new(
             &dir.join("guest-adapter.json"),
             &serde_json::to_vec(
-                &json!({"instance":pinned_instance,"sha256":pin,"implementation":implementation}),
+                &json!({"instance":pinned_instance,"sha256":pin,"implementation":implementation,
+                    "launcher_sha256":launcher_sha256}),
             )
             .map_err(|e| e.to_string())?,
         )?;
@@ -1774,7 +1782,7 @@ fn start_inner(
         report
     };
     // Allocate a fresh candidate port pair; native exclusive bind remains authoritative.
-    let carrier = json!({"port":20000+(nonce%20000) as u64*2,"vendor_id":0x1af4,"device_id":0x1050,"device_number":1,"aperture_size":1073741824u64,"max_guest_pages":262144});
+    let carrier = json!({"port":candidate_port(&pinned_instance, nonce),"vendor_id":0x1af4,"device_id":0x1050,"device_number":1,"aperture_size":1073741824u64,"max_guest_pages":262144});
     let mut profile = crate::graphics::direct_profile(&selected, reg, &carrier)?;
     profile["guest_protocol"] = json!(compatibility["source"] == "release-declaration");
     if use_v2 {
@@ -2200,7 +2208,7 @@ fn start_inner(
                 return Err("Guest sharing path differs from the selected graphics route".into());
             }
             let selected_directory = product_root.join(mode);
-            let (_, manifest) = crate::runtime_bundle::verify_packaged_directory(
+            let (verified_bytes, manifest) = crate::runtime_bundle::verify_packaged_directory(
                 &selected_directory,
                 mode,
                 major,
@@ -2257,10 +2265,14 @@ fn start_inner(
                 }
             }
             native_executable = selected_directory.join("wsx-native-host.exe");
+            // Preserve the exact verified bytes even if the installation is later replaced.
+            let verified_manifest = std::str::from_utf8(&verified_bytes)
+                .map_err(|_| "Invalid Native manifest encoding")?;
             write_new(
                 &dir.join("component-source.json"),
                 &serde_json::to_vec_pretty(&json!({
-                    "directory": selected_directory, "mode": mode
+                    "directory": selected_directory, "mode": mode,
+                    "instance": pinned_instance, "verified_manifest": verified_manifest
                 }))
                 .map_err(|e| e.to_string())?,
             )?;
@@ -2437,6 +2449,7 @@ fn start_inner(
         OwnerRenderingPath::StockOpaque(abi) => abi,
         _ => 0,
     };
+    let input_port = profile["port"].as_u64().ok_or("Missing desktop port")? + 1;
     let mut native = launch_native(
         dir,
         &native_executable,
@@ -2451,6 +2464,25 @@ fn start_inner(
         native["guest_protocol_major"] = json!(2);
     }
     let log = Path::new(field(&native, "log")?);
+    let check_listener = |text: &str, expired: bool| {
+        let owner = native["pid"].as_u64().ok_or("Missing native PID")?;
+        match input_listener_ready(text, input_port, owner, &pinned_instance) {
+            Ok(false) if expired => Err(format!("Input listener timed out on port {input_port}")),
+            result => result,
+        }
+    };
+    let cancel = |error: String| {
+        let stop = write_new(
+            &dir.join("sectionfs.cancel-before-prepare"),
+            pinned_instance.as_bytes(),
+        )
+        .and_then(|_| adapter(dir, "SignalStop", &[]).map(|_| ()));
+        let detail = match stop {
+            Ok(()) => "stop requested, retirement unconfirmed".to_string(),
+            Err(reason) => format!("stop unconfirmed: {reason}"),
+        };
+        format!("{error}; {detail}; inspect {}", log.display())
+    };
     let deadline = Instant::now() + Duration::from_secs(if sectionfs { 120 } else { 45 });
     loop {
         let text = log_tail(log);
@@ -2467,13 +2499,18 @@ fn start_inner(
             }
             return Err(format!("Native Host failed; inspect {}", log.display()));
         }
+        let expired = Instant::now() >= deadline;
+        // Registration may finish before the input process has even started.
+        // Cancel only once the SectionFS monitor can consume the request.
         if sectionfs && dir.join("sectionfs.ready").is_file() {
-            break;
+            if check_listener(&text, expired).map_err(&cancel)? {
+                break;
+            }
         }
         if !sectionfs && text.contains("WSX_PCI_RUNTIME: HDV Start HRESULT=0x00000000 phase=3") {
             break;
         }
-        if Instant::now() >= deadline {
+        if expired {
             return Err(format!(
                 "Native readiness timed out; retained log {}",
                 log.display()
@@ -2492,6 +2529,10 @@ fn start_inner(
         audio = None;
     }
     audio::record(dir, &audio_status);
+    // Audio setup can take time. Catch listener exits before creating an owner.
+    if sectionfs {
+        check_listener(&log_tail(log), true).map_err(cancel)?;
+    }
     let prepared = guest_control(
         reg,
         dir,

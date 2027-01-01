@@ -38,8 +38,9 @@ int wsx_cpu_flush(struct virtio_gpu_device *vgdev, struct drm_gem_object *image,
 	cmd = virtio_gpu_alloc_cmd_cb(vgdev, &vbuf, sizeof(*cmd), wsx_cpu_response);
 	cmd->hdr.type = cpu_to_le32(VIRTIO_GPU_CMD_RESOURCE_FLUSH);
 	cmd->resource_id = cpu_to_le32(gem_to_virtio_gpu_obj(image)->hw_res_handle);
-	cmd->r.x = cpu_to_le32(state->src_x >> 16);
-	cmd->r.y = cpu_to_le32(state->src_y >> 16);
+	/* The worker image already starts at the viewport origin. */
+	cmd->r.x = 0;
+	cmd->r.y = 0;
 	cmd->r.width = cpu_to_le32(state->src_w >> 16);
 	cmd->r.height = cpu_to_le32(state->src_h >> 16);
 	vbuf->resp_cb_data = wait;

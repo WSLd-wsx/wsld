@@ -1,0 +1,23 @@
+--- a/gpu/virtgpu_plane.c
++++ b/gpu/virtgpu_plane.c
+@@ -329,8 +329,8 @@
+ 	if (bo->dumb && !bo->hw_res_handle) {
+ 		struct virtio_gpu_plane_state *s = to_virtio_gpu_plane_state(plane->state);
+ 		struct drm_framebuffer packed = {
+-			.width = plane->state->fb->width,
+-			.height = plane->state->fb->height,
++			.width = plane->state->src_w >> 16,
++			.height = plane->state->src_h >> 16,
+ 			.format = drm_format_info(DRM_FORMAT_XRGB8888),
+ 		};
+ 		int ret;
+@@ -347,8 +347,7 @@
+ 		if (WARN_ON(!s->cpu_image))
+ 			return;
+ 		ret = wsx_opaque_scanout(vgdev, output->index, gem_to_virtio_gpu_obj(s->cpu_image),
+-					 &packed, plane->state->src_w >> 16, plane->state->src_h >> 16,
+-					 plane->state->src_x >> 16, plane->state->src_y >> 16);
++					 &packed, packed.width, packed.height, 0, 0);
+ 		if (!ret)
+ 			ret = wsx_cpu_flush(vgdev, s->cpu_image, plane->state);
+ 		output->needs_modeset = ret != 0;

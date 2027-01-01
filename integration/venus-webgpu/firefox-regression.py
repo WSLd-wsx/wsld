@@ -9,13 +9,29 @@ from pathlib import Path
 import secrets
 import shutil
 import subprocess
+import sys
 import tempfile
 import time
 
 EXPECTED = {
+    'Indirect mesh',
     'RGBA8 opaque', 'RGBA8 transparent', 'RGBA8 presentation only', 'RGBA8 sRGB view',
     'BGRA8 opaque', 'BGRA8 sRGB view', 'RGBA8 resized', 'RGBA8 storage', 'BGRA8 storage',
 }
+
+
+def verify_mesh(row):
+    if (row.get('status') != 'pass' or row.get('format') not in ('rgba8unorm', 'bgra8unorm')
+            or not isinstance(row.get('frames'), list) or len(row['frames']) != 2):
+        return False
+    palette = [[0, 0, 255, 255], [0, 255, 0, 255], [255, 0, 0, 255]]
+    for frame, ids in zip(row['frames'], ([2, 1, 1, 0], [1, 2, 1, 0])):
+        if (not isinstance(frame, dict) or frame.get('objects') != ids
+                or frame.get('pixels') != [palette[i] for i in ids]
+                or any(type(i) is not int for i in frame['objects'])
+                or any(type(c) is not int for pixel in frame['pixels'] for c in pixel)):
+            return False
+    return True
 
 
 def verify(report, level):
@@ -31,6 +47,10 @@ def verify(report, level):
         name = row['name']
         if 'error' in row:
             return False
+        if name == 'Indirect mesh':
+            if not verify_mesh(row):
+                return False
+            continue
         if row.get('status') == 'unavailable':
             if name == 'BGRA8 storage' and row.get('feature') == 'bgra8unorm-storage':
                 continue
@@ -66,7 +86,8 @@ def run(executable, level):
     const timer = setInterval(() => {
       if (!window.wsxCanvasRegression) return;
       clearInterval(timer);
-      fetch(location.pathname, {method:'POST', body: JSON.stringify(window.wsxCanvasRegression)});
+      fetch(location.pathname, {method:'POST', body: JSON.stringify(window.wsxCanvasRegression)})
+        .then(response => { if (response.ok) window.close(); });
     }, 100);
     </script>"""
     ticket = '/' + secrets.token_hex(20)
@@ -109,18 +130,33 @@ def run(executable, level):
         profile = tempfile.mkdtemp(prefix='wsx-webgpu-')
         child = None
         try:
+            # Keep browser background HTTP(S) requests off the network.
+            # The local test origin bypasses the unused loopback proxy.
+            prefs = {'network.proxy.type': 1, 'network.proxy.http': '127.0.0.1',
+                     'network.proxy.http_port': 1, 'network.proxy.ssl': '127.0.0.1',
+                     'network.proxy.ssl_port': 1, 'network.proxy.no_proxies_on': '127.0.0.1',
+                     'network.captive-portal-service.enabled': False,
+                     'network.connectivity-service.enabled': False,
+                     'network.dns.disablePrefetch': True, 'network.prefetch-next': False,
+                     'dom.allow_scripts_to_close_windows': True, 'browser.shell.checkDefaultBrowser': False,
+                     'browser.startup.homepage_override.mstone': 'ignore'}
+            Path(profile, 'user.js').write_text(''.join(
+                f'user_pref({json.dumps(k)}, {json.dumps(v)});\n' for k, v in prefs.items()))
             child = subprocess.Popen([executable, '--no-remote', '--new-instance', '--profile', profile,
-                                      origin + ticket + '?featureLevel=' + level], stdin=subprocess.DEVNULL)
+                                      origin + ticket + '?featureLevel=' + level], stdin=subprocess.DEVNULL,
+                                     stdout=sys.stderr)
             deadline = time.monotonic() + 60
             while not received and time.monotonic() < deadline and child.poll() is None:
                 server.handle_request()
             if not received:
                 raise RuntimeError(f'No Firefox WebGPU receipt, browser status={child.poll()}')
             report = json.loads(received[0])
-            print(json.dumps(report, separators=(',', ':')), flush=True)
             if not verify(report, level):
+                print(json.dumps(report, separators=(',', ':')), file=sys.stderr, flush=True)
                 raise RuntimeError('Firefox WebGPU checks failed')
-            print('PASS Firefox WebGPU canvas, resize, storage texture and pixel readback')
+            if child.wait(timeout=15) != 0:
+                raise RuntimeError('Firefox exited unsuccessfully')
+            return report
         finally:
             if child and child.poll() is None:
                 child.terminate()
@@ -133,4 +169,5 @@ if __name__ == '__main__':
     parser.add_argument('--firefox', default='/usr/bin/firefox-esr')
     parser.add_argument('--level', choices=['core', 'compatibility'], default='core')
     args = parser.parse_args()
-    run(args.firefox, args.level)
+    print(json.dumps(run(args.firefox, args.level), separators=(',', ':')))
+    print('PASS Firefox WebGPU indirect mesh, canvas, resize, storage texture and pixel readback')
